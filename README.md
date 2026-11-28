@@ -1,207 +1,185 @@
 # gitgud
 
-`gitgud.py` picks random Codeforces problems based on:
-- your handle
-- rating range
-- contest year range
-- contest divisions
+A command-line training buddy for [Codeforces](https://codeforces.com). It picks
+a problem you haven't solved yet and keeps it as your **active problem** until you
+solve it. Along the way it tracks how your practice goes.
 
-It keeps local cache so repeated runs are fast and avoids suggesting already solved problems.
+- **Never repeats a solved problem**, even when you solved the other division's copy
+  (solving 1694E also rules out 1693C).
+- **No spoilers by default**: ratings, solve counts and tags stay hidden unless you ask for them.
+- **Practice log**: time from suggestion to Accepted, give-ups, and topics you struggle with.
+- **Smart mode**: optionally favors topics where you've done worse than usual.
+- **Virtual contest reports**: rebuilds your score and estimates your performance rating.
 
-## Prerequisites
+```
+$ python3 gitgud.py --handle your_handle
+2023 | 1858D
+Trees and Segments
+Codeforces Round 893 (Div. 2)
+https://codeforces.com/contest/1858/problem/D
 
-- Python 3.10+
-- `requests` package
-
-Install:
-
-```bash
-pip3 install requests
+Unsolved problems matching your filters: 238
 ```
 
-## Quick usage
+## Install
+
+You need Python 3.10+.
 
 ```bash
-python3 gitgud.py --handle perchuts --min-rating 2200 --max-rating 2400 --from-year 2024 --count 1
+git clone https://github.com/perchuts/gitgud.git
+cd gitgud
+pip3 install -r requirements.txt
 ```
 
-The script will:
-- load / refresh cached problem catalog and your submission cache
-- filter candidate problems by your criteria
-- remove already solved problems
-- print `--count` random unsolved problems
-- store the first selected problem as **active**
+The first run reads your whole submission history, which takes a few seconds per
+thousand submissions. After that, runs are fast, because only new submissions are fetched.
 
-## What it prints
-
-For each selected problem:
-- `rating | year | contestId+index | solved=<solvedCount>`
-- problem name
-- contest name
-- direct URL
-
-It also prints:
-- total candidate count matching your filters
-- unsolved candidates returned (equals `--count` unless constrained by pool size)
-
-## Core workflow (active problem)
-
-When you request problems, the script stores a single "active" unsolved problem for your handle:
-- The first suggested problem becomes active automatically.
-- Future runs return that active problem unless you:
-  - solve it (detected by checking your submissions), or
-  - explicitly mark it as given up (`--give-up`), or
-  - force replacement (`--force-new`).
-
-### View active problem only
+## Daily workflow
 
 ```bash
-python3 gitgud.py --handle perchuts --active-only
+python3 gitgud.py --handle your_handle      # get a problem (or see your current one)
+# ...solve it on Codeforces...
+python3 gitgud.py --handle your_handle      # detects the AC and gives you the next one
 ```
 
-### Give up on active problem
+Your active problem stays put until you get Accepted on it. Two flags change it:
+
+| Command | Effect |
+|---|---|
+| `--give-up` | Records a give-up and picks a different problem. |
+| `--force-new` | Replaces the active problem without counting it as a give-up. |
+| `--active-only` | Shows the active problem without changing anything. |
+
+## Save your defaults
+
+Put the flags you always use in `~/.config/gitgud/config`, written exactly as on the
+command line:
 
 ```bash
-python3 gitgud.py --handle perchuts --give-up
+# ~/.config/gitgud/config
+--handle your_handle
+--min-rating 2000 --max-rating 2200
+--divs 2
 ```
 
-Then run your normal command again to get a new problem.
+After that, `python3 gitgud.py` is enough. Flags on the command line override the
+file, e.g. `python3 gitgud.py --max-rating 2400`. Report flags like `--stats` don't belong
+in the file.
 
-### Replace active problem anyway
+To get a short `gitgud` command, link the script into a folder on your `PATH`:
 
 ```bash
-python3 gitgud.py --handle perchuts --force-new --count 1
+ln -s "$PWD/gitgud.py" ~/.local/bin/gitgud
+gitgud --give-up
 ```
 
-## Caching behavior (important)
+## Choosing problems
 
-All cache files are under:
+| Option | Default | Meaning |
+|---|---|---|
+| `--min-rating`, `--max-rating` | 2200, 2500 | Problem rating range |
+| `--from-year`, `--to-year` | 2022, none | Contest year range |
+| `--divs` | `1,2` | Divisions, e.g. `2` or `1,2` or `3,4` |
+| `--count N` | 1 | Suggest N problems; the first becomes active |
+| `--smart` | off | Favor weak topics (see below) |
+| `--seed N` | random | Reproducible picks |
 
-- `~/.cache/gitgud/solved_cache.json`
-- `~/.cache/gitgud/catalog_cache.json`
+Combined rounds (Div. 1 + Div. 2, Global Rounds, Good Bye, Hello) count as both
+Div. 1 and Div. 2. Educational rounds count as Div. 2.
 
-Current cache behavior:
-- `catalog_cache.json` stores Codeforces problemset + contest metadata.
-  - Defaults to refresh every 24 hours (`--catalog-ttl-hours`)
-  - Can be forced with `--refresh-catalog`
-- `solved_cache.json` stores per-handle:
-  - solved problem keys you’ve already gotten on your handle
-  - last checked submission timestamp (to do incremental update)
-  - active problem state
-  - optional solved and suggestion history
-  - optional solved-by-rating stats
+To reveal more about the suggested problems:
 
-On each run, solved status is updated starting from the last known timestamp (`last_checked`) and stops once it reaches already known territory. This keeps most calls incremental and much faster.
+- `--show-details` shows the rating and the number of people who solved it.
+- `--show-topics` shows the problem's tags.
 
-### Useful cache options
-
-- `--refresh-solved-cache`: ignore cached solved list and rescan your submissions from latest.
-- `--max-status-pages N`: cap pages read from `user.status` (0 = no cap).
-- `--no-progress`: silence incremental logs to stdout.
-- `--cache-stats`: print cache metadata (hit/miss and file sizes/ages).
-
-## CLI options
-
-### Required / main filters
-
-- `--handle <str>`: Codeforces handle (required).
-- `--min-rating <int>`: minimum problem rating (default: `2200`).
-- `--max-rating <int>`: maximum problem rating (default: `2500`).
-- `--from-year <int>`: earliest contest year (default: `2022`).
-- `--to-year <int>`: latest contest year (default: `2100`).
-- `--divs <1,2>`: division filter, examples: `1`, `2`, `1,2`.
-- `--count <int>`: number of problems to return (default: `10`).
-
-### Session control
-
-- `--active-only`: show active problem and exit.
-- `--force-new`: ignore current active unsolved and pick new problems.
-- `--give-up`: clear active unsolved and allow new suggestion.
-- `--seed <int>`: deterministic sampling seed for reproducible random selection.
-
-### Cache / API controls
-
-- `--max-status-pages <int>`: safety cap when scanning `user.status`, `0` means no cap.
-- `--refresh-solved-cache`: discard solved cache for this handle and rescan.
-- `--refresh-catalog`: force catalog refresh.
-- `--catalog-ttl-hours <hours>`: set catalog refresh TTL (default `24.0`).
-- `--no-progress`: hide progress logs.
-- `--cache-stats`: print cache hit/miss and cache file stats at end.
-
-### Stats and history
-
-- `--show-stats`: print solved counts by exact rating.
-- `--solved-history`: show solved/suggestion history and exit.
-- `--history-window <days>`: with `--solved-history`, filter to last N days (`0` = all history).
-
-## Stats and history details
-
-- `--show-stats` uses your cached solved set and prints:
-  - total solved in filtered rating/year/division pool
-  - per-rating solved counts
-- `--solved-history` prints:
-  - active problem
-  - solved history grouped by year/month/day/rating
-  - suggestion history by month
-  - current candidate pool sizes
-
-## Notes and edge cases
-
-- The solved cache grows from your past accepted submissions and is reused across runs.
-- The candidate pool is built from official contest/problem metadata, then narrowed by your constraints.
-- If you have very old first run + huge activity, the first solved scan can still take longer; subsequent runs should be faster.
-- For best repeatability with `--seed`, keep `--count` and all filter options unchanged.
-
-## Example commands
-
-### One random Div.1/2 problem in 2200–2400 from 2024–2026
+## Smart picks
 
 ```bash
-python3 gitgud.py --handle perchuts --min-rating 2200 --max-rating 2400 --from-year 2024 --to-year 2026 --divs 1,2 --count 1
+python3 gitgud.py --handle your_handle --smart
+python3 gitgud.py --handle your_handle --training-stats --show-topics   # see what it learned
 ```
 
-### Show only active problem and stats
+`--smart` keeps all your filters but biases the random pick toward topics where your
+attempts went worse than your other attempts at similar ratings. It learns from your
+gitgud sessions and your solo contests and virtual contests over the last 180 days
+(`--training-window DAYS`, `0` = all), with recent results weighted more.
+Unsolved attempts and give-ups count most, and wrong submissions before an AC count a little.
+Every problem keeps some chance of being picked, and problems suggested in the last
+14 days are less likely to come up again.
+
+## Stats
 
 ```bash
-python3 gitgud.py --handle perchuts --active-only --show-stats
+python3 gitgud.py --handle your_handle --stats                  # all your solves by year, month, rating
+python3 gitgud.py --handle your_handle --training-stats         # your gitgud sessions
+python3 gitgud.py --handle your_handle --stats --history-window 30
 ```
 
-### Force replace active problem (if you want to switch now)
+- `--stats` counts every problem you've solved on Codeforces. Problems shared between
+  divisions are counted once.
+- `--training-stats` covers problems gitgud gave you: solved, given up and replaced
+  counts, completion rate, and time to AC. Time to AC is wall-clock time from
+  suggestion to first Accepted, **including breaks**.
+
+## Virtual contest reports
+
+Do a virtual contest on Codeforces as usual, then:
 
 ```bash
-python3 gitgud.py --handle perchuts --force-new --count 3
+python3 gitgud.py --handle your_handle --vc-report 1975   # your latest virtual in contest 1975
+python3 gitgud.py --handle your_handle --sync-vcs         # your last 5 virtuals (--vc-limit N)
+python3 gitgud.py --handle your_handle --vc-history       # list saved reports
 ```
 
-### Give up current and request a fresh one
+A report shows which problems you solved and when, how many submissions each took,
+and which problem to review. It also gives an **estimated performance rating**, compared
+with your current rating and your last three rated contests.
+
+The estimate rebuilds your score from your submissions during the virtual. Upsolves
+afterwards don't count. It then ranks you among the official participants and inverts
+the Elo expected-rank formula. This is an approximation, not Codeforces' official
+performance. It is only shown when the result can be trusted:
+
+- the contest is solo, public, and uses standard CF or ICPC scoring,
+- at least 20 rated participants are in the field,
+- the virtual has finished and nothing is still being judged.
+
+If you had already submitted to one of the contest's problems before the virtual,
+the report says so.
+
+## All options
+
+Run `python3 gitgud.py --help` for the full list. The rest are:
+
+| Option | Meaning |
+|---|---|
+| `--history-window DAYS` | Limit `--stats` / `--training-stats` to recent days |
+| `--refresh-catalog` | Re-download the problem list now (normally refreshed daily) |
+| `--refresh-solved-cache` | Re-read your full submission history (e.g. after rejudges) |
+| `--no-progress` | Hide the `[gitgud] ...` progress messages |
+
+## How it works
+
+- **Data** comes from the public [Codeforces API](https://codeforces.com/apiHelp).
+  You don't need a login or an API key. Requests are spaced 2 seconds apart, as the API requires.
+- **Caches** live in `~/.cache/gitgud/`:
+  - `catalog_cache.json`: all problems and contests, refreshed every 24 hours.
+  - `solved_cache.json`: your submissions, active problem, and practice sessions.
+    Only new submissions are fetched on each run.
+  - `contest_analysis/`: standings for virtual contest reports, which never change once a contest is over.
+
+  Delete the folder to start from scratch.
+- **Shared Div. 1/Div. 2 problems** are matched by identical title in rounds with the
+  same start time and the same name apart from the division label.
+
+## Tests
 
 ```bash
-python3 gitgud.py --handle perchuts --give-up
-python3 gitgud.py --handle perchuts --count 1
+python3 -m unittest
 ```
 
-### See last 30 days history
+The tests use mocked API responses and temporary caches. They need no network access.
 
-```bash
-python3 gitgud.py --handle perchuts --solved-history --history-window 30
-```
+## License
 
-### See cache information
-
-```bash
-python3 gitgud.py --handle perchuts --count 0 --cache-stats
-```
-
-## Output format for cache stats
-
-With `--cache-stats`, you will get:
-- catalog cache hit/miss and age
-- solved cache file size/age
-- solved cache hit for handle
-
-## Performance suggestions
-
-- Keep `--count` small for interactive runs.
-- keep default cache TTL unless you need fresh contest metadata quickly.
-- use `--show-stats`/`--solved-history` for visibility without changing selection behavior.
-- use `--history-window` when your history grows and you want recent trend slices.
-
+[MIT](LICENSE)

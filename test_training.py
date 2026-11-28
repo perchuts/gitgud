@@ -1,0 +1,290 @@
+import io
+import random
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import gitgud
+import gitgud_training as training
+import gitgud_virtual as virtual
+
+
+START = 1700000000
+
+
+def make_problem(index="A", tags=None, rating=2300, contest_id=100):
+    return {"contestId": contest_id, "index": index, "name": f"Task {index}",
+            "type": "PROGRAMMING", "rating": rating, "tags": tags or ["graphs"], "points": 1000}
+
+
+def make_submission(identifier, elapsed, verdict="OK", p=None, mode="VIRTUAL", start=START):
+    return {"id": identifier, "creationTimeSeconds": start + elapsed, "relativeTimeSeconds": elapsed,
+            "verdict": verdict, "problem": p or make_problem(),
+            "author": {"participantType": mode, "startTimeSeconds": start, "members": [{"handle": "tester"}]}}
+
+
+def make_tracker():
+    contests = {
+        100: {"id": 100, "name": "Codeforces Round 100 (Div. 1)", "startTimeSeconds": START - 100000,
+              "durationSeconds": 7200, "type": "CF", "phase": "FINISHED"},
+        101: {"id": 101, "name": "Codeforces Round 100 (Div. 2)", "startTimeSeconds": START - 100000,
+              "durationSeconds": 7200, "type": "CF", "phase": "FINISHED"},
+    }
+    return training.Tracker({}, [make_problem(), make_problem("B"), make_problem("C")],
+                            contests, lambda p: gitgud.problem_identity(p, contests), START + 10000)
+
+
+def make_standings(contest_type="CF"):
+    tracker = make_tracker()
+    contest = {**tracker.contests[100], "type": contest_type}
+    problems = [make_problem(), make_problem("B"), make_problem("C")]
+    rows, changes = [], []
+    for i in range(40):
+        handle = f"opponent{i}"
+        points = 960 if contest_type == "CF" else 1
+        rows.append({
+            "party": {"participantType": "CONTESTANT", "members": [{"handle": handle}]},
+            "points": points, "penalty": 0 if contest_type == "CF" else 10,
+            "problemResults": [
+                {"points": points, "bestSubmissionTimeSeconds": 600, "rejectedAttemptCount": 0, "type": "FINAL"},
+                {"points": 0, "rejectedAttemptCount": 0, "type": "FINAL"},
+                {"points": 0, "rejectedAttemptCount": 0, "type": "FINAL"},
+            ],
+        })
+        changes.append({"handle": handle, "oldRating": 2000, "rank": 1})
+    return {"contest": contest, "problems": problems, "rows": rows}, changes
+
+
+class PracticeTests(unittest.TestCase):
+    def test_interrupted_cache_write_preserves_previous_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cache.json"
+            training.save_json(path, {"sessions": [1]})
+            original = path.read_bytes()
+            with patch.object(training.os, "replace", side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    training.save_json(path, {"sessions": [1, 2]})
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_solve_time_uses_first_ac_and_shared_problem_identity(self):
+        tracker = make_tracker()
+        active = {**make_problem(), "picked_at": START}
+        tracker.ensure_session(active)
+        alternate = {**make_problem("E", contest_id=101), "name": "Task A"}
+        attempts = [make_submission(1, 100, "WRONG_ANSWER", alternate),
+                    make_submission(2, 200, "OK", alternate), make_submission(3, 300, "OK", alternate)]
+        tracker.observe(attempts)
+        tracker.observe(attempts)
+        tracker.update_active(active, already_solved=True)
+        tracker.update_active(active, already_solved=True)
+        self.assertEqual(len(tracker.data["submissions"]), 3)
+        self.assertEqual(len(tracker.data["sessions"]), 1)
+        session = tracker.data["sessions"][0]
+        self.assertEqual(session["status"], "solved")
+        self.assertEqual(session["elapsed_seconds"], 200)
+        self.assertEqual(session["submission_span_seconds"], 100)
+        self.assertEqual(session["attempts"], 2)
+
+    def test_first_accepts_merge_shared_copies_and_keep_earliest(self):
+        tracker = make_tracker()
+        alternate = {**make_problem("E", contest_id=101), "name": "Task A"}
+        tracker.observe([make_submission(1, 300, "OK"), make_submission(2, 200, "OK", alternate),
+                         make_submission(3, 100, "WRONG_ANSWER", make_problem("B"))])
+        first = tracker.first_accepts()
+        self.assertEqual(len(first), 1)
+        self.assertEqual(next(iter(first.values()))["id"], 2)
+
+    def test_old_solve_is_not_negative_time_and_missing_solve_time_not_invented(self):
+        tracker = make_tracker()
+        active = {**make_problem(), "picked_at": START}
+        tracker.observe([make_submission(1, -100)])
+        tracker.update_active(active, already_solved=True)
+        session = tracker.data["sessions"][0]
+        self.assertEqual(session["status"], "already_solved")
+        self.assertNotIn("elapsed_seconds", session)
+
+    def test_give_up_and_replace_preserve_outcomes_after_later_solve(self):
+        for status in ("given_up", "replaced"):
+            with self.subTest(status=status):
+                tracker = make_tracker()
+                active = {**make_problem(), "picked_at": START}
+                tracker.update_active(active, close_as=status)
+                tracker.observe([make_submission(1, 11000)])
+                tracker.now = START + 12000
+                tracker.update_active(active, already_solved=True)
+                self.assertEqual(tracker.data["sessions"][0]["status"], status)
+
+    def test_team_acceptance_is_not_used_as_personal_solve_time(self):
+        tracker = make_tracker()
+        s = make_submission(1, 100)
+        s["author"]["teamId"] = 77
+        tracker.observe([s])
+        tracker.update_active({**make_problem(), "picked_at": START})
+        self.assertEqual(tracker.data["sessions"][0]["status"], "active")
+
+    def test_training_stats_hide_rating_and_label_elapsed_time(self):
+        tracker = make_tracker()
+        tracker.observe([make_submission(1, 120)])
+        tracker.update_active({**make_problem(), "picked_at": START})
+        output = io.StringIO()
+        with redirect_stdout(output):
+            tracker.print_stats()
+        text = output.getvalue()
+        self.assertIn("median 2m 0s", text)
+        self.assertIn("including breaks", text)
+        self.assertNotIn("2300", text)
+        self.assertIn("completion rate: 100%", text)
+
+    def test_smart_profile_favors_failures_at_similar_difficulty(self):
+        tracker = make_tracker()
+        for i in range(6):
+            for tag, verdict in (("graphs", "WRONG_ANSWER"), ("math", "OK")):
+                p = make_problem(f"{tag}{i}", tags=[tag])
+                tracker.observe([make_submission(i * 2 + (tag == "math"), 600, verdict, p)])
+        profile = tracker.topic_profile(2200, 2400)
+        self.assertGreater(profile["graphs"]["priority"], profile["math"]["priority"])
+        candidates = [make_problem("G", ["graphs"]), make_problem("M", ["math"])]
+        random.seed(7)
+        picks = [tracker.choose(candidates, 1, profile, [])[0]["index"] for _ in range(300)]
+        self.assertGreater(picks.count("G"), picks.count("M"))
+        self.assertGreater(picks.count("M"), 30, "exploration should remain possible")
+        random.seed(9)
+        first = tracker.choose(candidates, 2, profile, [])
+        random.seed(9)
+        self.assertEqual(first, tracker.choose(candidates, 2, profile, []))
+        self.assertEqual(len({p["index"] for p in first}), 2)
+
+    def test_practice_upsolves_late_submissions_and_pending_are_not_contest_successes(self):
+        tracker = make_tracker()
+        tracker.observe([
+            make_submission(1, 100, "WRONG_ANSWER"),
+            make_submission(2, 7200, "OK"),  # Exactly at the exclusive end.
+            make_submission(3, 8000, "OK", mode="PRACTICE"),
+            make_submission(4, 200, "TESTING", make_problem("B", ["math"])),
+        ])
+        groups = tracker.contest_groups()
+        self.assertEqual(sum(map(len, groups.values())), 2)
+        profile = tracker.topic_profile(2200, 2400)
+        self.assertEqual(profile["graphs"]["evidence"], 1)
+        self.assertNotIn("math", profile)
+        self.assertEqual(tracker.topic_profile(800, 1200), {})
+        tracker.now += 181 * training.DAY
+        self.assertEqual(tracker.topic_profile(2200, 2400), {})
+
+
+class VirtualTests(unittest.TestCase):
+    def report(self, submissions, contest_type="CF"):
+        tracker = make_tracker()
+        tracker.observe(submissions)
+        standings, changes = make_standings(contest_type)
+        return virtual.analyze_virtual(tracker, 100, START, submissions, standings, changes, "tester")
+
+    def test_equal_score_ties_get_middle_rank_and_expected_performance(self):
+        report = self.report([make_submission(1, 600)])
+        self.assertEqual(report["score"], 960)
+        self.assertEqual(report["rank"], 21)
+        self.assertEqual(report["performance"], {"rating": 2000, "bound": "~"})
+
+    def test_cf_score_uses_floor_on_decay_and_ce_has_no_penalty(self):
+        self.assertEqual(virtual.cf_score(1250, 6749, 4, 10800), 677)
+        report = self.report([make_submission(1, 60, "COMPILATION_ERROR"), make_submission(2, 600)])
+        self.assertEqual(report["score"], 960)
+        report = self.report([make_submission(1, 60, "WRONG_ANSWER"), make_submission(2, 600)])
+        self.assertEqual(report["score"], 910)
+
+    def test_cf_resubmission_uses_last_accepted_and_icpc_uses_first(self):
+        submissions = [make_submission(1, 600), make_submission(2, 1200)]
+        self.assertEqual(self.report(submissions)["score"], 870)
+        report = self.report(submissions, "ICPC")
+        self.assertEqual((report["score"], report["penalty"]), (1, 10))
+        report = self.report([make_submission(1, 60, "WRONG_ANSWER"), make_submission(2, 600)], "ICPC")
+        self.assertEqual(report["penalty"], 30)
+
+    def test_upsolves_do_not_turn_virtual_failures_into_solves(self):
+        report = self.report([make_submission(1, 600, "WRONG_ANSWER"), make_submission(2, 7300)])
+        self.assertEqual(report["score"], 0)
+        self.assertEqual(report["problems"][0]["status"], "attempted, unsolved")
+        self.assertEqual(report["problems"][1]["status"], "unattempted")
+
+    def test_pending_and_nonstandard_scoring_suppress_performance(self):
+        report = self.report([make_submission(1, 600), make_submission(2, 700, "TESTING", make_problem("B"))])
+        self.assertIsNone(report["performance"])
+        tracker = make_tracker()
+        standings, changes = make_standings()
+        for row in standings["rows"]:
+            row["problemResults"][0]["points"] = 123
+        report = virtual.analyze_virtual(tracker, 100, START, [make_submission(1, 600)], standings, changes, "tester")
+        self.assertIsNone(report["performance"])
+        self.assertTrue(any("Scoring" in note for note in report["notes"]))
+
+    def test_live_virtual_and_unrated_contests_do_not_invent_performance(self):
+        tracker = make_tracker()
+        tracker.now = START + 1000
+        standings, changes = make_standings()
+        report = virtual.analyze_virtual(tracker, 100, START, [make_submission(1, 600)], standings, changes, "tester")
+        self.assertFalse(report["finished"])
+        self.assertIsNone(report["performance"])
+        tracker.now = START + 10000
+        report = virtual.analyze_virtual(tracker, 100, START, [make_submission(1, 600)], standings, [], "tester")
+        self.assertIsNone(report["performance"])
+
+    def test_prior_exposure_is_flagged_and_topics_are_opt_in(self):
+        tracker = make_tracker()
+        tracker.observe([make_submission(1, -1000, mode="PRACTICE")])
+        standings, changes = make_standings()
+        report = virtual.analyze_virtual(tracker, 100, START, [make_submission(2, 600)], standings, changes, "tester")
+        self.assertEqual(report["prior_exposure"], ["A"])
+        for show_topics in (False, True):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                virtual.print_virtual_report(report, {}, show_topics=show_topics)
+            self.assertEqual("topics=graphs" in output.getvalue(), show_topics)
+            self.assertNotIn("rating=2300", output.getvalue())
+
+    def test_multiple_virtual_starts_and_team_sessions_are_distinguished(self):
+        tracker = make_tracker()
+        submissions = [make_submission(1, 600), make_submission(2, 600, start=START + 100000)]
+        team = make_submission(3, 600, start=START + 200000)
+        team["author"]["teamId"] = 77
+        tracker.observe(submissions + [team])
+        self.assertEqual(len(tracker.contest_groups()), 2)
+
+    def test_performance_is_monotonic_and_extremes_are_bounds(self):
+        ratings = [2000] * 40
+        values = [virtual.estimate_performance(rank, ratings) for rank in (1, 10, 21, 30, 41)]
+        self.assertEqual(values[0]["bound"], ">=")
+        self.assertEqual(values[-1]["bound"], "<=")
+        self.assertEqual([p["rating"] for p in values], sorted([p["rating"] for p in values], reverse=True))
+        self.assertIsNone(virtual.estimate_performance(10, [2000] * 19))
+
+    def test_real_performance_uses_same_model_and_excludes_self(self):
+        changes = [{"handle": f"u{i}", "oldRating": 2000, "rank": 1} for i in range(41)]
+        self.assertEqual(virtual.real_performance(changes[0], changes, "U0"), {"rating": 2000, "bound": "~"})
+
+    def test_public_standings_request_and_repeated_sync_are_cached_and_idempotent(self):
+        tracker = make_tracker()
+        tracker.observe([make_submission(1, 600)])
+        standings, changes = make_standings()
+        def response(method, params=None, verbose=False):
+            if method == "user.rating":
+                return []
+            self.assertEqual(params, {"contestId": 100})
+            if method == "contest.standings":
+                return standings
+            if method == "contest.ratingChanges":
+                return changes
+            self.fail(method)
+        api = Mock(side_effect=response)
+        with tempfile.TemporaryDirectory() as directory:
+            for _ in range(2):
+                reports = virtual.sync_virtuals(tracker, "tester", api, directory, contest_id=100)
+                self.assertEqual(len(reports), 1)
+        self.assertEqual(len(tracker.data["virtual_reports"]), 1)
+        self.assertEqual(sum(c.args[0] == "contest.standings" for c in api.call_args_list), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

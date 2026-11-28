@@ -1,24 +1,46 @@
 #!/usr/bin/env python3
+"""gitgud: pick unsolved Codeforces problems and track your practice."""
 import argparse
 import json
 import os
 import random
-import requests
+import re
+import shlex
 import sys
+import time
+from collections import Counter
 from datetime import datetime, timezone
+
+import requests
+
+import gitgud_training as training
+import gitgud_virtual as virtual
 
 API = "https://codeforces.com/api"
 USER_AGENT = "gitgud-script/1.0"
 SUBMISSION_PAGE_SIZE = 1000
-MAX_USER_STATUS_PAGES = 0
+API_REQUEST_INTERVAL_SECONDS = 2.0  # Codeforces allows one request every two seconds.
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "gitgud")
-SOLVED_KEY_CACHE = os.path.join(CACHE_DIR, "solved_cache.json")
+USER_CACHE = os.path.join(CACHE_DIR, "solved_cache.json")
 CATALOG_CACHE = os.path.join(CACHE_DIR, "catalog_cache.json")
 CATALOG_TTL_SECONDS = 24 * 60 * 60
+CONFIG_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"),
+                           "gitgud", "config")
+
+DIVISION = re.compile(r"\bdiv\.?\s*([1-4])\b", re.IGNORECASE)
+# Rated rounds open to both divisions whose names carry no division label.
+COMBINED_ROUND = re.compile(
+    r"global round|good bye 20\d\d|hello 20\d\d|think-cell round|codeforces round", re.IGNORECASE
+)
+# Fields written by earlier versions; everything they held is now derived from submissions.
+OBSOLETE_USER_FIELDS = ("solved", "solved_problems", "solved_scan_complete", "stats", "updated_at")
+OBSOLETE_TRAINING_FIELDS = ("calls", "first_used_at", "last_used_at", "history_complete")
+
+_last_api_request_at = None
 
 
 def now_ts():
-    return int(datetime.now(timezone.utc).timestamp())
+    return int(time.time())
 
 
 def progress(message, verbose):
@@ -26,761 +48,391 @@ def progress(message, verbose):
         print(f"[gitgud] {message}", file=sys.stderr, flush=True)
 
 
-def load_catalog_cache():
+def load_json(path):
     try:
-        with open(CATALOG_CACHE, "r", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
 
 
-def save_catalog_cache(cache):
-    os.makedirs(os.path.dirname(CATALOG_CACHE), exist_ok=True)
-    with open(CATALOG_CACHE, "w", encoding="utf-8") as f:
-        json.dump(cache, f, ensure_ascii=False, indent=2, sort_keys=True)
-
-
-def cache_file_info(path):
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
-        return {
-            "exists": False,
-            "size": 0,
-            "age_seconds": None,
-        }
-
-    return {
-        "exists": True,
-        "size": st.st_size,
-        "age_seconds": now_ts() - int(st.st_mtime),
-    }
-
-
-def load_problemset_and_contests(verbose, refresh=False, ttl_seconds=CATALOG_TTL_SECONDS):
-    cache = load_catalog_cache()
-
-    updated_at = int(cache.get("updated_at", 0) or 0)
-    has_cache = bool(cache.get("problemset")) and bool(cache.get("contests"))
-    is_fresh = updated_at > 0 and (now_ts() - updated_at) <= ttl_seconds
-
-    if not refresh and has_cache and is_fresh:
-        progress(f"using cached problemset/contest list (updated {now_ts() - updated_at} seconds ago)", verbose)
-        return cache["problemset"], cache["contests"], True
-
-    if has_cache and not refresh:
-        if updated_at > 0:
-            age_hours = round((now_ts() - updated_at) / 3600, 1)
-            progress(f"problemset/contest cache is stale ({age_hours}h old), refreshing", verbose)
-        else:
-            progress("problemset/contest cache incomplete, refreshing", verbose)
-    else:
-        progress("refreshing problemset/contest cache", verbose)
-
-    try:
-        problems_data = get_json("problemset.problems", verbose=verbose)
-        contests = get_json("contest.list", verbose=verbose)
-    except Exception as e:
-        if has_cache:
-            progress(
-                f"unable to refresh catalog ({e}); using cached copy from disk",
-                verbose,
-            )
-            return cache["problemset"], cache["contests"], True
-        raise
-
-    cache["problemset"] = problems_data
-    cache["contests"] = contests
-    cache["updated_at"] = now_ts()
-    save_catalog_cache(cache)
-    progress("saved refreshed problemset/contest cache", verbose)
-
-    return problems_data, contests, False
-
-
-def solved_cache_key(contest_id, index):
-    return f"{contest_id}:{index}"
-
-
-def load_solved_cache():
-    try:
-        with open(SOLVED_KEY_CACHE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
-
-
-def save_solved_cache(cache):
-    os.makedirs(os.path.dirname(SOLVED_KEY_CACHE), exist_ok=True)
-    with open(SOLVED_KEY_CACHE, "w", encoding="utf-8") as f:
-        json.dump(cache, f, ensure_ascii=False, indent=2, sort_keys=True)
-
-
-def load_user_cache(cache, handle):
-    if not cache:
-        return set(), 0, None, {}, {}
-
-    entry = cache.get(handle.lower(), {})
-    solved = set(entry.get("solved", []))
-    last_checked = int(entry.get("last_checked", 0) or 0)
-    active = entry.get("active")
-    if active and not isinstance(active, dict):
-        active = None
-    stats = entry.get("stats") or {}
-    history = entry.get("history") or {}
-    return solved, last_checked, active, stats, history
-
-
-def write_user_cache(
-    cache,
-    handle,
-    solved,
-    last_checked,
-    active=None,
-    solved_by_rating=None,
-    solved_events=None,
-    suggestion_events=None,
-):
-    handle_key = handle.lower()
-    entry = cache.get(handle_key, {})
-    history = {}
-    if isinstance(entry, dict):
-        history = entry.get("history", {})
-    if not isinstance(history, dict):
-        history = {}
-
-    cache[handle_key] = {
-        "solved": sorted(solved),
-        "last_checked": int(last_checked),
-        "active": active,
-        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S%z"),
-    }
-
-    merged_solved = merge_history_entries(history.get("solved", []), solved_events, "key")
-    merged_suggestions = history.get("suggestions", [])
-    if not isinstance(merged_suggestions, list):
-        merged_suggestions = []
-    if suggestion_events:
-        merged_suggestions.extend(suggestion_events)
-
-    if merged_solved:
-        cache[handle_key]["history"] = {
-            "solved": sorted(merged_solved, key=lambda event: event.get("solved_at", 0) if isinstance(event, dict) else 0),
-            "suggestions": sorted(
-                merged_suggestions,
-                key=lambda event: event.get("picked_at", 0) if isinstance(event, dict) else 0,
-            ),
-        }
-    elif merged_suggestions:
-        cache[handle_key]["history"] = {
-            "solved": [],
-            "suggestions": sorted(
-                merged_suggestions,
-                key=lambda event: event.get("picked_at", 0) if isinstance(event, dict) else 0,
-            ),
-        }
-
-    if solved_by_rating is not None:
-        cache[handle_key]["stats"] = {
-            "solved_by_rating": solved_by_rating,
-            "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S%z"),
-        }
-
+# --- Codeforces API ---------------------------------------------------------
 
 def get_json(method, params=None, verbose=False):
-    headers = {"User-Agent": USER_AGENT}
+    """Call a Codeforces API method, spacing requests to respect the rate limit."""
+    global _last_api_request_at
+    if _last_api_request_at is not None:
+        delay = API_REQUEST_INTERVAL_SECONDS - (time.monotonic() - _last_api_request_at)
+        if delay > 0:
+            time.sleep(delay)
     progress(f"requesting {method} ...", verbose)
-    r = requests.get(f"{API}/{method}", params=params, headers=headers, timeout=20)
-    r.raise_for_status()
-    data = r.json()
-    if data["status"] != "OK":
-        raise RuntimeError(data.get("comment", "Codeforces API error"))
+    _last_api_request_at = time.monotonic()
+    r = requests.get(f"{API}/{method}", params=params, headers={"User-Agent": USER_AGENT}, timeout=20)
+    try:
+        data = r.json()
+    except ValueError:
+        r.raise_for_status()
+        raise
+    if data.get("status") != "OK":
+        raise RuntimeError(data.get("comment") or f"Codeforces API error (HTTP {r.status_code})")
     return data["result"]
 
 
-def get_solved_candidates(
-    handle,
-    known_solved,
-    min_new_from_ts,
-    max_pages,
-    verbose,
-    min_candidate_ts=0,
-):
-    solved = set(known_solved)
-    new_solved = []
+def load_catalog(verbose, refresh=False):
+    """Return (problemset, contests). Cached for a day: the problemset is several MB."""
+    cache = load_json(CATALOG_CACHE)
+    has_cache = bool(cache.get("problemset")) and bool(cache.get("contests"))
+    age = now_ts() - int(cache.get("updated_at", 0) or 0)
+    if has_cache and not refresh and age <= CATALOG_TTL_SECONDS:
+        progress(f"using cached problem catalog ({age // 3600}h old)", verbose)
+        return cache["problemset"], cache["contests"]
 
-    if not handle:
-        return solved, int(min_new_from_ts or 0), []
+    progress("downloading problem catalog ...", verbose)
+    try:
+        problemset = get_json("problemset.problems", verbose=verbose)
+        contests = get_json("contest.list", verbose=verbose)
+    except (requests.RequestException, RuntimeError, ValueError) as error:
+        if not has_cache:
+            raise
+        progress(f"catalog refresh failed ({error}); using the cached copy", verbose)
+        return cache["problemset"], cache["contests"]
+    training.save_json(CATALOG_CACHE, {"problemset": problemset, "contests": contests, "updated_at": now_ts()})
+    return problemset, contests
 
-    pages = 0
-    start = 1
-    latest_seen = int(min_new_from_ts or 0)
 
+def sync_submissions(handle, since, observe, verbose):
+    """Pass the user's submissions to `observe`, newest first.
+
+    Stops at the first page that reaches `since` (the newest submission already
+    cached), so after the first run this is usually a single request. `since=0`
+    reads the full history. Returns the newest submission timestamp seen.
+    """
+    newest, start = since, 1
     while True:
-        pages += 1
-        if max_pages > 0 and pages > max_pages:
-            progress(f"status scan stopped at page limit ({max_pages})", verbose)
-            break
-
-        batch = get_json(
-            "user.status",
-            {"handle": handle, "from": start, "count": SUBMISSION_PAGE_SIZE},
-            verbose=verbose,
-        )
-
-        if not batch:
-            progress("status scan finished: no more submissions", verbose)
-            break
-
-        oldest_ts = None
-        newest_ts = None
-
-        for submission in batch:
-            ts = submission.get("creationTimeSeconds")
-            if ts is None:
-                continue
-
-            if oldest_ts is None or ts < oldest_ts:
-                oldest_ts = ts
-            if newest_ts is None or ts > newest_ts:
-                newest_ts = ts
-            if ts > latest_seen:
-                latest_seen = ts
-
-        if oldest_ts is None and newest_ts is None:
-            period = "no timestamps"
-        else:
-            def _fmt(ts):
-                return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
-            period = f"{_fmt(newest_ts)} -> {_fmt(oldest_ts)}"
-
-        progress(
-            f"scanning user.status page {pages} from={start} size={len(batch)} period={period}",
-            verbose,
-        )
-
-        for submission in batch:
-            if submission.get("verdict") != "OK":
-                continue
-
-            problem = submission.get("problem", {})
-            contest_id = problem.get("contestId")
-            index = problem.get("index")
-            if contest_id is None or index is None:
-                continue
-
-            key = solved_cache_key(contest_id, index)
-            if key not in solved:
-                solved.add(key)
-                new_solved.append(
-                    {
-                        "key": key,
-                        "solved_at": ts,
-                        "rating": problem.get("rating"),
-                        "contestId": contest_id,
-                        "index": index,
-                    }
-                )
-
-        if len(batch) < SUBMISSION_PAGE_SIZE:
-            progress("status scan finished: reached end of submissions", verbose)
-            break
-
-        if oldest_ts is not None and min_new_from_ts and oldest_ts <= min_new_from_ts:
-            progress(
-                f"status scan reached cached boundary (oldest in page <= {min_new_from_ts})",
-                verbose,
-            )
-            break
-
-        if oldest_ts is not None and min_candidate_ts and oldest_ts < min_candidate_ts:
-            cutoff = datetime.fromtimestamp(min_candidate_ts, tz=timezone.utc).strftime("%Y-%m-%d")
-            progress(
-                f"status scan reached year lower bound ({cutoff}); stopping",
-                verbose,
-            )
-            break
-
+        batch = get_json("user.status", {"handle": handle, "from": start, "count": SUBMISSION_PAGE_SIZE},
+                         verbose=verbose)
+        observe(batch)
+        times = [s["creationTimeSeconds"] for s in batch if isinstance(s.get("creationTimeSeconds"), int)]
+        if times:
+            newest = max(newest, max(times))
+            progress(f"read submissions {start}-{start + len(batch) - 1} "
+                     f"({day_label(max(times))} back to {day_label(min(times))})", verbose)
+        if len(batch) < SUBMISSION_PAGE_SIZE or (since and times and min(times) <= since):
+            return newest
         start += SUBMISSION_PAGE_SIZE
 
-    return solved, latest_seen, new_solved
+
+# --- Problems and contests --------------------------------------------------
+
+def day_label(timestamp):
+    return datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%d")
 
 
 def problem_key(p):
-    return solved_cache_key(p["contestId"], p["index"])
+    return f"{p['contestId']}:{p['index']}"
 
 
-def contest_division(name):
-    name = name.lower()
-    if "div. 1" in name or "div 1" in name:
-        return 1
-    if "div. 2" in name or "div 2" in name:
-        return 2
-    return None
+def problem_url(p):
+    return f"https://codeforces.com/contest/{p['contestId']}/problem/{p['index']}"
 
+
+def contest_divisions(name):
+    """Divisions a contest is for: {1}, {2}, {1, 2} for combined rounds, {3}, ..."""
+    divisions = {int(d) for d in DIVISION.findall(name)}
+    if not divisions and COMBINED_ROUND.search(name):
+        divisions = {1, 2}
+    return divisions
+
+
+def problem_identity(p, contest_by_id):
+    """Identify a problem so the Div. 1 and Div. 2 copies of a shared task compare equal.
+
+    Shared tasks have the same title in rounds that start at the same time and whose
+    names differ only in the division label. Reused titles in other rounds stay distinct.
+    """
+    contest = contest_by_id.get(p["contestId"], {})
+    name = contest.get("name", "").casefold()
+    if p.get("name") and contest.get("startTimeSeconds") and DIVISION.search(name):
+        return ("round", DIVISION.sub("div", name), contest["startTimeSeconds"], p["name"],
+                p.get("type", "PROGRAMMING"))
+    return ("key", problem_key(p))
+
+
+def build_candidates(problemset, contest_by_id, args):
+    """Problems matching the rating, year, and division filters."""
+    solved_counts = {(s["contestId"], s["index"]): s["solvedCount"] for s in problemset["problemStatistics"]}
+    candidates = []
+    for p in problemset["problems"]:
+        contest = contest_by_id.get(p.get("contestId"), {})
+        if "rating" not in p or "startTimeSeconds" not in contest:
+            continue
+        year = datetime.fromtimestamp(contest["startTimeSeconds"], timezone.utc).year
+        if (args.min_rating <= p["rating"] <= args.max_rating
+                and args.from_year <= year <= args.to_year
+                and contest_divisions(contest["name"]) & args.divs):
+            candidates.append({
+                "contestId": p["contestId"], "index": p["index"], "name": p["name"],
+                "type": p.get("type", "PROGRAMMING"), "rating": p["rating"], "tags": p.get("tags", []),
+                "year": year, "contest": contest["name"],
+                "solvedCount": solved_counts.get((p["contestId"], p["index"]), 0),
+            })
+    return candidates
+
+
+# --- Output -----------------------------------------------------------------
+
+def problem_header(p, show_details=False):
+    fields = [str(p.get("year", "n/a")), f"{p['contestId']}{p['index']}"]
+    if show_details:
+        fields = [str(p.get("rating", "n/a")), *fields, f"solved={p.get('solvedCount', 'n/a')}"]
+    return " | ".join(fields)
+
+
+def print_problem(p, args):
+    print(problem_header(p, args.show_details))
+    print(p["name"])
+    print(p.get("contest", ""))
+    print(problem_url(p))
+    if args.show_topics:
+        print("Topics: " + (", ".join(p.get("tags", [])) or "unknown"))
+
+
+def print_active(active, args):
+    if not active:
+        print("No active problem.")
+        return
+    picked = f" (picked {training.date_label(active['picked_at'])})" if active.get("picked_at") else ""
+    print(f"Active problem{picked}:")
+    print_problem(active, args)
+
+
+def print_counts(title, counts, order):
+    print(f"  {title}:")
+    peak = max(counts.values())
+    for label in order:
+        bar = "#" * max(1, round(24 * counts[label] / peak))
+        print(f"    {label:>8}  {bar} {counts[label]}")
+
+
+def print_solved_stats(tracker, window_days):
+    cutoff = tracker.now - window_days * training.DAY if window_days else None
+    solves = [s for s in tracker.first_accepts().values()
+              if cutoff is None or s["creationTimeSeconds"] >= cutoff]
+    label = f"last {window_days} days" if window_days else "all time"
+    print(f"Solved problems ({label}): {len(solves)}")
+    if not solves:
+        return
+    by_year, by_month, by_rating = Counter(), Counter(), Counter()
+    for s in solves:
+        when = datetime.fromtimestamp(s["creationTimeSeconds"], timezone.utc)
+        by_year[when.year] += 1
+        by_month[when.strftime("%Y-%m")] += 1
+        by_rating[tracker.enrich(s["problem"]).get("rating")] += 1
+    print_counts("by year", by_year, sorted(by_year))
+    print_counts("last 12 active months", by_month, sorted(by_month)[-12:])
+    unrated = by_rating.pop(None, 0)
+    if by_rating:
+        print_counts("by rating", by_rating, sorted(by_rating))
+    if unrated:
+        print(f"  unrated (gym, new, or special problems): {unrated}")
+
+
+# --- CLI --------------------------------------------------------------------
 
 def parse_divs(raw):
-    return {int(v) for v in raw.replace(" ", "").split(",") if v}
-
-
-def compute_solved_by_rating(solved, problems_by_key):
-    by_rating = {}
-    for key in solved:
-        info = problems_by_key.get(key, {})
-        rating = info.get("rating")
-        if isinstance(rating, int):
-            by_rating[rating] = by_rating.get(rating, 0) + 1
-    return by_rating
-
-
-def _safe_ts_to_datetime(ts):
-    if not isinstance(ts, int):
-        return None
     try:
-        return datetime.fromtimestamp(ts, tz=timezone.utc)
-    except (OSError, ValueError):
-        return None
+        divs = {int(v) for v in raw.split(",") if v.strip()}
+    except ValueError:
+        divs = set()
+    if not divs or not divs <= {1, 2, 3, 4}:
+        raise argparse.ArgumentTypeError("expected divisions between 1 and 4, e.g. 1,2")
+    return divs
 
 
-def merge_history_entries(existing, incoming, key_field):
-    if not incoming:
-        return existing
-
-    existing = existing or []
-    if not isinstance(existing, list):
-        existing = []
-
-    existing_keys = {entry.get(key_field) for entry in existing if isinstance(entry, dict)}
-    out = list(existing)
-    for entry in incoming:
-        if not isinstance(entry, dict):
-            continue
-        key = entry.get(key_field)
-        if not key or key in existing_keys:
-            continue
-        existing_keys.add(key)
-        out.append(entry)
-    return out
+def config_args():
+    """Default flags from the config file, written exactly as on the command line."""
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            return shlex.split(f.read(), comments=True)
+    except FileNotFoundError:
+        return []
 
 
-def print_solved_history(cache_entry, history_window_days=0):
-    history = cache_entry.get("history", {}) if isinstance(cache_entry, dict) else {}
-    solved_events = history.get("solved", []) if isinstance(history, dict) else []
-    suggestion_events = history.get("suggestions", []) if isinstance(history, dict) else []
-
-    history_window_days = max(0, int(history_window_days or 0))
-    cutoff_ts = None if history_window_days == 0 else now_ts() - (history_window_days * 86400)
-    if cutoff_ts is not None:
-        solved_events = [
-            event
-            for event in solved_events
-            if isinstance(event, dict)
-            and isinstance(event.get("solved_at"), int)
-            and event.get("solved_at") >= cutoff_ts
-        ]
-        suggestion_events = [
-            event
-            for event in suggestion_events
-            if isinstance(event, dict)
-            and isinstance(event.get("picked_at"), int)
-            and event.get("picked_at") >= cutoff_ts
-        ]
-    else:
-        solved_events = [event for event in solved_events if isinstance(event, dict)]
-        suggestion_events = [event for event in suggestion_events if isinstance(event, dict)]
-
-    if cutoff_ts is not None:
-        start_date = datetime.fromtimestamp(cutoff_ts, tz=timezone.utc).strftime("%Y-%m-%d")
-        window_label = f"last {history_window_days} days (since {start_date})"
-    else:
-        window_label = "all history"
-
-    print(f"Solved history ({window_label}):")
-    if not solved_events:
-        print("  no solved events tracked yet.")
-    else:
-        per_year = {}
-        per_month = {}
-        per_day = {}
-        by_rating = {}
-
-        for event in solved_events:
-            ts = _safe_ts_to_datetime(event.get("solved_at"))
-            if ts:
-                per_year[ts.year] = per_year.get(ts.year, 0) + 1
-                month_key = f"{ts.year:04d}-{ts.month:02d}"
-                per_month[month_key] = per_month.get(month_key, 0) + 1
-                day_key = ts.strftime("%Y-%m-%d")
-                per_day[day_key] = per_day.get(day_key, 0) + 1
-            rating = event.get("rating")
-            if isinstance(rating, int):
-                by_rating[rating] = by_rating.get(rating, 0) + 1
-
-        print(f"  total solved tracked: {len(solved_events)}")
-        print("  solved by year:")
-        for year in sorted(per_year):
-            print(f"  {year}: {per_year[year]}")
-        print("  solved by month (latest):")
-        for month in sorted(per_month.keys(), reverse=True)[:12]:
-            print(f"  {month}: {per_month[month]}")
-        print("  solved by day (latest 7):")
-        for day in sorted(per_day.keys(), reverse=True)[:7]:
-            print(f"  {day}: {per_day[day]}")
-        print("  solved by rating:")
-        if by_rating:
-            for rating in sorted(by_rating):
-                print(f"  {rating}: {by_rating[rating]}")
-        else:
-            print("  no rating tags found")
-
-    print("Suggestion history:")
-    if not suggestion_events:
-        print("  no suggestions tracked yet.")
-    else:
-        by_month = {}
-        for event in suggestion_events:
-            ts = _safe_ts_to_datetime(event.get("picked_at"))
-            if not ts:
-                continue
-            month_key = f"{ts.year:04d}-{ts.month:02d}"
-            by_month[month_key] = by_month.get(month_key, 0) + 1
-        print(f"  total suggestions tracked: {len(suggestion_events)}")
-        print("  suggestions by month (latest):")
-        for month in sorted(by_month.keys(), reverse=True)[:12]:
-            print(f"  {month}: {by_month[month]}")
-
-
-def print_active_block(active, verbose):
-    if not active:
-        print("No active problem is being tracked.")
-        return
-    picked = active.get("picked_at")
-    picked_label = (
-        datetime.fromtimestamp(picked, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
-        if picked
-        else "unknown"
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Pick unsolved Codeforces problems and track your practice.",
+        epilog=f"Flags you always use (like --handle) can go in {CONFIG_FILE}; "
+               "flags given on the command line override them.",
     )
-    print("Active problem:")
-    print(f"  {active.get('rating', 'n/a')} | {active.get('year', 'n/a')} | {active.get('contestId', 'n/a')}{active.get('index', 'n/a')} | picked_at={picked_label}")
-    print(f"  {active.get('name', '')}")
-    print(f"  {active.get('contest', '')}")
-    print(f"  {active.get('url', '')}")
-    print("  status: active (solve it or mark as given up before fetching another)")
-    if verbose:
+    ap.add_argument("--handle", required=True, help="your Codeforces handle")
+
+    filters = ap.add_argument_group("problem filters")
+    filters.add_argument("--min-rating", type=int, default=2200, help="default: 2200")
+    filters.add_argument("--max-rating", type=int, default=2500, help="default: 2500")
+    filters.add_argument("--from-year", type=int, default=2022, help="earliest contest year (default: 2022)")
+    filters.add_argument("--to-year", type=int, default=2100, help="latest contest year (default: no limit)")
+    filters.add_argument("--divs", type=parse_divs, default="1,2",
+                         help="comma-separated divisions; combined rounds count as 1 and 2 (default: 1,2)")
+
+    picking = ap.add_argument_group("picking")
+    picking.add_argument("--count", type=int, default=1, help="problems to suggest (default: 1)")
+    picking.add_argument("--give-up", action="store_true", help="give up on the active problem and pick a new one")
+    picking.add_argument("--force-new", action="store_true", help="replace the active problem with a new one")
+    picking.add_argument("--smart", action="store_true", help="favor topics you have struggled with")
+    picking.add_argument("--training-window", type=int, default=180, metavar="DAYS",
+                         help="days of history --smart learns from (default: 180, 0 = all)")
+    picking.add_argument("--seed", type=int, help="random seed for reproducible picks")
+
+    display = ap.add_argument_group("display")
+    display.add_argument("--show-details", action="store_true", help="show problem ratings and solve counts")
+    display.add_argument("--show-topics", action="store_true", help="show problem tags and topic analysis")
+    display.add_argument("--no-progress", action="store_true", help="hide progress messages")
+
+    reports = ap.add_argument_group("reports (print and exit without picking a problem)")
+    modes = reports.add_mutually_exclusive_group()
+    modes.add_argument("--active-only", action="store_true", help="show the active problem")
+    modes.add_argument("--stats", "--solved-history", dest="stats", action="store_true",
+                       help="show your solved problems by year, month, and rating")
+    modes.add_argument("--training-stats", action="store_true", help="show your gitgud practice sessions")
+    modes.add_argument("--vc-report", type=int, metavar="CONTEST_ID",
+                       help="analyze your latest virtual contest in this contest")
+    modes.add_argument("--sync-vcs", action="store_true", help="analyze your recent virtual contests")
+    modes.add_argument("--vc-history", action="store_true", help="list saved virtual contest reports")
+    reports.add_argument("--history-window", type=int, default=0, metavar="DAYS",
+                         help="limit --stats/--training-stats to the last DAYS days (default: 0 = all)")
+    reports.add_argument("--vc-limit", type=int, default=5, help="virtual contests for --sync-vcs (default: 5)")
+
+    cache = ap.add_argument_group("cache")
+    cache.add_argument("--refresh-catalog", action="store_true", help="re-download the problem catalog now")
+    cache.add_argument("--refresh-solved-cache", action="store_true",
+                       help="re-read your full submission history")
+
+    # Config flags come first so that command-line flags override them.
+    args = ap.parse_args(config_args() + (sys.argv[1:] if argv is None else list(argv)))
+    if args.count < 1:
+        ap.error("--count must be at least 1")
+    if args.training_window < 0 or args.history_window < 0:
+        ap.error("--training-window and --history-window must be nonnegative")
+    if args.vc_limit < 1 or (args.vc_report is not None and args.vc_report < 1):
+        ap.error("--vc-limit and --vc-report must be positive")
+    return args
+
+
+def load_user(cache, handle):
+    """Return the cache entry for `handle`, dropping fields older versions stored."""
+    user = cache.setdefault(handle.lower(), {})
+    history = user.pop("history", None) or {}
+    user.setdefault("suggestions", history.get("suggestions", []))
+    for field in OBSOLETE_USER_FIELDS:
+        user.pop(field, None)
+    training_data = user.setdefault("training", {})
+    for field in OBSOLETE_TRAINING_FIELDS:
+        training_data.pop(field, None)
+    return user
+
+
+def pick(args, tracker, unsolved, active, previous, profile, suggestions):
+    """Suggest problems; the first becomes the active one. Returns the active problem.
+
+    `previous` is the problem being given up or replaced; it is not suggested again
+    unless nothing else matches.
+    """
+    if active and not args.force_new:
+        print("You already have an active problem. Solve it, or use --give-up or --force-new.")
+        print_active(active, args)
+        return active
+    pool = unsolved
+    if previous:
+        pool = [p for p in unsolved if tracker.identify(p) != tracker.identify(previous)] or unsolved
+    if args.smart:
+        selected = tracker.choose(pool, args.count, profile, suggestions)
+    else:
+        selected = random.sample(pool, min(args.count, len(pool)))
+    if not selected:
+        print("No unsolved problems match your filters.")
+        return active
+
+    if active:
+        tracker.update_active(active, close_as="replaced")
+    picked_at = now_ts()
+    active = {**selected[0], "picked_at": picked_at}
+    tracker.ensure_session(active)
+    suggestions.extend({"picked_at": picked_at, **{f: p[f] for f in ("contestId", "index", "name", "rating")}}
+                       for p in selected)
+    for p in selected:
+        print_problem(p, args)
         print()
+    if args.smart and args.show_topics:
+        training.print_topics(profile)
+    print(f"Unsolved problems matching your filters: {len(unsolved)}")
+    return active
 
 
-def print_stats_block(solved_by_rating, candidates_total):
-    if not solved_by_rating:
-        print("Solved stats: no solved-count data available.")
-        print(f"Total solved candidates in cache: 0 / {candidates_total}")
-        return
-
-    total = sum(solved_by_rating.values())
-    print(f"Solved stats: total solved={total}")
-    print("Solved by rating:")
-    for rating in sorted(solved_by_rating):
-        print(f"  {rating}: {solved_by_rating[rating]}")
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--handle", required=True)
-    ap.add_argument("--min-rating", type=int, default=2200)
-    ap.add_argument("--max-rating", type=int, default=2500)
-    ap.add_argument("--from-year", type=int, default=2022)
-    ap.add_argument("--to-year", type=int, default=2100)
-    ap.add_argument("--divs", default="1,2", help="1,2 or 1 or 2")
-    ap.add_argument("--count", type=int, default=10)
-    ap.add_argument("--seed", type=int, default=None, help="Seed random generator for reproducible output")
-    ap.add_argument(
-        "--max-status-pages",
-        type=int,
-        default=MAX_USER_STATUS_PAGES,
-        help="Safety cap for API pages when reading user.status (0 means no cap)",
-    )
-    ap.add_argument("--refresh-catalog", action="store_true", help="Refresh problemset and contest list cache")
-    ap.add_argument(
-        "--catalog-ttl-hours",
-        type=float,
-        default=24.0,
-        help="Refresh problemset cache if older than this many hours",
-    )
-    ap.add_argument("--no-progress", action="store_true", help="Disable progress logs")
-    ap.add_argument(
-        "--refresh-solved-cache",
-        action="store_true",
-        help="Ignore cached solved submissions for this handle and rescan from newest",
-    )
-    ap.add_argument("--active-only", action="store_true", help="Show active problem and exit.")
-    ap.add_argument(
-        "--force-new",
-        action="store_true",
-        help="Ignore current active unsolved problem and select a new one anyway.",
-    )
-    ap.add_argument(
-        "--give-up",
-        action="store_true",
-        help="Mark current active problem as given up and allow a new suggestion.",
-    )
-    ap.add_argument("--show-stats", action="store_true", help="Print solved statistics by exact rating.")
-    ap.add_argument("--solved-history", action="store_true", help="Show solved/active/suggestion history for this handle and exit.")
-    ap.add_argument(
-        "--history-window",
-        type=int,
-        default=0,
-        metavar="DAYS",
-        help="Window in days for --solved-history. 0 means all history, >0 filters to that window.",
-    )
-    ap.add_argument("--cache-stats", action="store_true", help="Print cache hit/miss and file stats before output")
-    args = ap.parse_args()
-
+def run(args):
     if args.seed is not None:
         random.seed(args.seed)
-
     verbose = not args.no_progress
-    allowed_divs = parse_divs(args.divs)
-    min_candidate_ts = (
-        0
-        if args.solved_history
-        else int(datetime(args.from_year, 1, 1, tzinfo=timezone.utc).timestamp())
-    )
 
-    progress("loading problemset and contest list...", verbose)
-    problems_data, contests, catalog_cache_hit = load_problemset_and_contests(
-        verbose,
-        refresh=args.refresh_catalog,
-        ttl_seconds=int(args.catalog_ttl_hours * 3600),
-    )
-    problems = problems_data["problems"]
-    stats = {
-        (s["contestId"], s["index"]): s["solvedCount"]
-        for s in problems_data["problemStatistics"]
-    }
-
+    problemset, contests = load_catalog(verbose, refresh=args.refresh_catalog)
     contest_by_id = {c["id"]: c for c in contests}
 
-    candidates = []
-    all_problem_meta = {}
+    def identify(p):
+        return problem_identity(p, contest_by_id)
 
-    progress("building candidate pool from constraints...", verbose)
-    for p in problems:
-        if "contestId" not in p or "rating" not in p:
-            continue
-
-        key = problem_key(p)
-        all_problem_meta[key] = {
-            "rating": p["rating"],
-            "contestId": p["contestId"],
-            "index": p["index"],
-        }
-        rating = p["rating"]
-        if not (args.min_rating <= rating <= args.max_rating):
-            continue
-
-        c = contest_by_id.get(p["contestId"])
-        if not c or "startTimeSeconds" not in c:
-            continue
-
-        year = datetime.fromtimestamp(c["startTimeSeconds"], timezone.utc).year
-        if not (args.from_year <= year <= args.to_year):
-            continue
-
-        div = contest_division(c["name"])
-        if div not in allowed_divs:
-            continue
-
-        candidates.append(
-            {
-                "contestId": p["contestId"],
-                "index": p["index"],
-                "name": p["name"],
-                "rating": rating,
-                "year": year,
-                "contest": c["name"],
-                "solvedCount": stats.get((p["contestId"], p["index"]), 0),
-                "url": f"https://codeforces.com/problemset/problem/{p['contestId']}/{p['index']}",
-                "key": key,
-            }
-        )
-
-    progress(f"candidate pool size before solved filtering: {len(candidates)}", verbose)
-
-    cache = load_solved_cache()
-    cached_solved, last_checked, active_problem, _cached_stats, _user_history = load_user_cache(cache, args.handle)
+    cache = load_json(USER_CACHE)
+    user = load_user(cache, args.handle)
+    tracker = training.Tracker(user["training"], problemset["problems"], contest_by_id, identify, now_ts())
     if args.refresh_solved_cache:
-        last_checked = 0
-        progress("refreshing solved cache from scratch", verbose)
-    elif cached_solved:
-        progress(f"loaded {len(cached_solved)} solved keys from cache", verbose)
+        user["last_checked"] = 0
+        tracker.data["submissions"].clear()
+    if not user.get("last_checked"):
+        progress("reading your full submission history (only needed once)", verbose)
+    user["last_checked"] = sync_submissions(args.handle, user.get("last_checked", 0), tracker.observe, verbose)
+    tracker.now = now_ts()
+    solved = set(tracker.first_accepts())
 
-    if active_problem and "key" not in active_problem:
-        contest_id = active_problem.get("contestId")
-        index = active_problem.get("index")
-        if contest_id is not None and index is not None:
-            active_problem["key"] = solved_cache_key(contest_id, index)
+    active = user.get("active")
+    active_solved = bool(active) and identify(active) in solved
+    tracker.update_active(active, already_solved=active_solved, close_as="given_up" if args.give_up else None)
+    if active_solved or args.give_up:
+        active = None
 
-    scan_seed = set()
-    if not args.refresh_solved_cache:
-        scan_seed = cached_solved
-
-    solved, refreshed_at, new_solved_events = get_solved_candidates(
-        args.handle,
-        scan_seed,
-        last_checked,
-        args.max_status_pages,
-        verbose,
-        min_candidate_ts,
-    )
-
-    solved_by_rating = compute_solved_by_rating(solved, all_problem_meta)
-    solved_cache_hit = args.handle.lower() in cache
-    suggestion_events = []
-
-    if active_problem and active_problem.get("key") in solved:
-        progress("active problem is already solved; clearing active state", verbose)
-        active_problem = None
-    elif args.give_up:
-        if active_problem:
-            progress("giving up on active problem", verbose)
-        active_problem = None
-
-    unsolved = [p for p in candidates if p["key"] not in solved]
-
-    if args.solved_history:
-        print_active_block(active_problem, verbose)
-        write_user_cache(
-            cache,
-            args.handle,
-            solved,
-            refreshed_at,
-            active_problem,
-            solved_by_rating,
-            solved_events=new_solved_events,
-        )
-        save_solved_cache(cache)
-        cache_entry = cache[args.handle.lower()]
-        print_solved_history(cache_entry, history_window_days=args.history_window)
-        print(f"Current candidate pool: {len(candidates)} total")
-        print(f"Current candidate unsolved in filter: {len(unsolved)}")
-        return
+    unsolved = [p for p in build_candidates(problemset, contest_by_id, args) if identify(p) not in solved]
+    profile = (tracker.topic_profile(args.min_rating, args.max_rating, args.training_window)
+               if args.smart or args.show_topics else {})
 
     if args.active_only:
-        print_active_block(active_problem, verbose)
-        if args.show_stats:
-            print_stats_block(solved_by_rating, len(unsolved))
-        write_user_cache(
-            cache,
-            args.handle,
-            solved,
-            refreshed_at,
-            active_problem,
-            solved_by_rating,
-            solved_events=new_solved_events,
-        )
-        save_solved_cache(cache)
-        print(f"Total candidates: {len(unsolved)}")
-        return
-
-    if args.count <= 0:
-        print(f"Total candidates: {len(unsolved)}")
-        if args.show_stats:
-            print_stats_block(solved_by_rating, len(solved_by_rating))
-        write_user_cache(
-            cache,
-            args.handle,
-            solved,
-            refreshed_at,
-            active_problem,
-            solved_by_rating,
-            solved_events=new_solved_events,
-        )
-        save_solved_cache(cache)
-        return
-
-    if active_problem and not args.force_new:
-        print("You already have an active problem. Solve it, use --give-up, or use --force-new to replace it.")
-        print_active_block(active_problem, verbose)
-        write_user_cache(
-            cache,
-            args.handle,
-            solved,
-            refreshed_at,
-            active_problem,
-            solved_by_rating,
-            solved_events=new_solved_events,
-        )
-        save_solved_cache(cache)
-        if args.show_stats:
-            print_stats_block(solved_by_rating, len(solved_by_rating))
-        print(f"Total candidates: {len(unsolved)}")
-        print(f"Unsolved candidates returned: 0")
-        return
-
-    if args.count >= len(unsolved):
-        selected = unsolved
+        print_active(active, args)
+        print(f"Unsolved problems matching your filters: {len(unsolved)}")
+    elif args.stats:
+        print_solved_stats(tracker, args.history_window)
+    elif args.training_stats:
+        tracker.print_stats(args.history_window, args.show_details)
+        if args.show_topics:
+            training.print_topics(profile)
+    elif args.sync_vcs or args.vc_report is not None:
+        progress("analyzing virtual contests; the first sync can take tens of seconds", verbose)
+        reports = virtual.sync_virtuals(tracker, args.handle, get_json, os.path.dirname(USER_CACHE),
+                                         contest_id=args.vc_report, limit=args.vc_limit, verbose=verbose)
+        for report in reports:
+            virtual.print_virtual_report(report, tracker.data.get("baseline", {}),
+                                          args.show_topics, args.show_details)
+    elif args.vc_history:
+        virtual.print_virtual_history(tracker.data)
     else:
-        selected = random.sample(unsolved, args.count)
+        previous = user.get("active") if args.give_up or args.force_new else None
+        active = pick(args, tracker, unsolved, active, previous, profile, user["suggestions"])
 
-    if selected:
-        active_payload = dict(selected[0])
-        active_payload["picked_at"] = now_ts()
-        active_payload["handle"] = args.handle.lower()
-        active_problem = active_payload
-        suggestion_events = [
-            {
-                "picked_at": item.get("picked_at", now_ts()),
-                "key": item["key"],
-                "contestId": item["contestId"],
-                "index": item["index"],
-                "rating": item["rating"],
-                "year": item["year"],
-                "name": item["name"],
-                "contest": item["contest"],
-                "url": item["url"],
-            }
-            for item in selected
-        ]
+    user["active"] = active
+    training.save_json(USER_CACHE, cache)
 
-    for p in selected:
-        print(f"{p['rating']} | {p['year']} | {p['contestId']}{p['index']} | solved={p['solvedCount']}")
-        print(p["name"])
-        print(p["contest"])
-        print(p["url"])
-        print()
 
-    write_user_cache(
-        cache,
-        args.handle,
-        solved,
-        refreshed_at,
-        active_problem,
-        solved_by_rating,
-        solved_events=new_solved_events,
-        suggestion_events=suggestion_events,
-    )
-    save_solved_cache(cache)
-
-    if args.cache_stats:
-        catalog_info = cache_file_info(CATALOG_CACHE)
-        solved_info = cache_file_info(SOLVED_KEY_CACHE)
-        print("---- cache stats ----")
-        print(f"catalog cache hit: {catalog_cache_hit}")
-        if catalog_info["exists"]:
-            print(f"catalog cache size: {catalog_info['size']} bytes")
-            print(f"catalog cache age: {catalog_info['age_seconds']}s")
-        else:
-            print("catalog cache: missing")
-
-        print(f"solved cache hit (handle): {solved_cache_hit}")
-        print(f"solved cache size: {solved_info['size']} bytes" if solved_info['exists'] else "solved cache: missing")
-
-    if args.show_stats:
-        print("---- solve stats ----")
-        print_stats_block(solved_by_rating, len(solved_by_rating))
-
-    print(f"Total candidates: {len(unsolved)}")
-    print(f"Unsolved candidates returned: {len(selected)}")
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        run(args)
+    except (requests.RequestException, RuntimeError) as error:
+        sys.exit(f"gitgud: {error}")
 
 
 if __name__ == "__main__":

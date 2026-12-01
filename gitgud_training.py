@@ -15,6 +15,30 @@ DAY = 86400
 PENDING = {None, "TESTING", "SUBMITTED"}
 NON_PENALIZED = PENDING | {"COMPILATION_ERROR", "REJECTED", "FAILED"}
 
+# --- --smart tuning ----------------------------------------------------------
+# topic_profile() turns past attempts into a "loss" in [0, 1] per problem:
+# unsolved / given up = 1.0, solved = FAILED_ATTEMPT_LOSS per wrong submission, capped.
+UNSOLVED_LOSS = 1.0
+FAILED_ATTEMPT_LOSS = .1
+MAX_SOLVED_LOSS = .4
+# A replaced problem (--force-new) is weak evidence: the user may just not have liked it.
+REPLACED_SESSION_WEIGHT = .25
+# Older evidence fades: its weight halves every RECENCY_HALF_LIFE_DAYS.
+RECENCY_HALF_LIFE_DAYS = 90
+# Losses are compared with attempts in the same rating band (rating // RATING_BAND_WIDTH),
+# so a topic only counts as weak if it went worse than other problems of similar difficulty.
+RATING_BAND_WIDTH = 200
+# Topic priority = NEUTRAL_PRIORITY + residual / (weight + PRIORITY_PRIOR_WEIGHT): the prior
+# weight shrinks topics with little evidence toward neutral.
+NEUTRAL_PRIORITY = .5
+PRIORITY_PRIOR_WEIGHT = 2
+# choose(): a problem's pick weight is 1 + SMART_MAX_BOOST * (priority - neutral) for weak
+# topics, so every candidate keeps some chance of being picked.
+SMART_MAX_BOOST = 4
+# Problems suggested within the cooldown get their pick weight multiplied by RESUGGEST_WEIGHT.
+RESUGGEST_COOLDOWN_DAYS = 14
+RESUGGEST_WEIGHT = .2
+
 
 def save_json(path, data):
     """Replace caches atomically so an interrupted write retains the previous file."""
@@ -56,7 +80,17 @@ def solo(submission):
     return not author.get("teamId") and len(author.get("members", [])) <= 1
 
 
+def attempt_loss(solved, failed_attempts):
+    """How badly an attempt went, in [0, 1] (see the --smart tuning constants)."""
+    return UNSOLVED_LOSS if not solved else min(MAX_SOLVED_LOSS, FAILED_ATTEMPT_LOSS * failed_attempts)
+
+
 def attempt_summary(submissions):
+    """Summarize one person's submissions to one problem (any order).
+
+    attempts / failed_attempts count submissions up to the first AC (compile errors and
+    similar don't count as failed); times are unix timestamps or None.
+    """
     ordered = sorted(submissions, key=lambda s: (s["creationTimeSeconds"], s.get("id", 0)))
     accepted = [s for s in ordered if s.get("verdict") == "OK"]
     first_ac = accepted[0]["creationTimeSeconds"] if accepted else None
@@ -73,6 +107,13 @@ def attempt_summary(submissions):
 
 
 class Tracker:
+    """The practice log for one handle, stored in solved_cache.json under "training".
+
+    `data` is the mutable cache dict (submissions, sessions, virtual_reports, baseline);
+    `identify` maps a problem to its identity (Div.1/Div.2 copies compare equal);
+    `now` is the reference time for "active" sessions and recency weighting.
+    """
+
     def __init__(self, data, problems, contests, identify, now):
         self.data = data
         self.contests = contests
@@ -198,6 +239,8 @@ class Tracker:
             print("    no tracked sessions yet; request a problem to start one")
 
     def contest_groups(self):
+        """Solo submissions made during a live or virtual participation, grouped by
+        (contestId, participation start, participantType)."""
         groups = defaultdict(list)
         for s in self.data["submissions"].values():
             if not solo(s):
@@ -220,6 +263,11 @@ class Tracker:
         return groups
 
     def topic_profile(self, min_rating, max_rating, window_days=180):
+        """Per tag: how much worse attempts with this tag went than other attempts of similar
+        rating. Evidence: finished gitgud sessions plus contest/virtual attempts that weren't
+        already gitgud sessions, within [min_rating, max_rating] and the window, recency-weighted.
+        Returns {tag: {evidence, weight, residual, priority}}; priority > NEUTRAL_PRIORITY = weak.
+        """
         observations = []
         session_intervals = []
         for session in self.data["sessions"]:
@@ -227,8 +275,8 @@ class Tracker:
                 continue
             p = self.enrich(session["problem"])
             ended = session["ended_at"]
-            loss = 1.0 if session["status"] != "solved" else min(.4, .1 * session.get("failed_attempts", 0))
-            weight = .25 if session["status"] == "replaced" else 1.0
+            loss = attempt_loss(session["status"] == "solved", session.get("failed_attempts", 0))
+            weight = REPLACED_SESSION_WEIGHT if session["status"] == "replaced" else 1.0
             observations.append((p, ended, loss, weight))
             session_intervals.append((self.identify(p), session["started_at"], ended))
         for (contest_id, start, _mode), submissions in self.contest_groups().items():
@@ -244,7 +292,7 @@ class Tracker:
                 summary = attempt_summary(attempts)
                 if summary["pending"]:
                     continue
-                loss = 1.0 if summary["solved_at"] is None else min(.4, .1 * summary["failed_attempts"])
+                loss = attempt_loss(summary["solved_at"] is not None, summary["failed_attempts"])
                 observations.append((self.enrich(attempts[0]["problem"]), end, loss, 1.0))
         filtered = []
         for p, timestamp, loss, weight in observations:
@@ -253,16 +301,16 @@ class Tracker:
             age = max(0, self.now - timestamp)
             if window_days and age > window_days * DAY:
                 continue
-            filtered.append((p, loss, weight * 2 ** (-age / (90 * DAY))))
+            filtered.append((p, loss, weight * 2 ** (-age / (RECENCY_HALF_LIFE_DAYS * DAY))))
         bands = defaultdict(lambda: [0.0, 0.0])
         for p, loss, weight in filtered:
-            band = bands[p["rating"] // 200]
+            band = bands[p["rating"] // RATING_BAND_WIDTH]
             band[0] += weight * loss
             band[1] += weight
         topics = defaultdict(lambda: {"evidence": 0, "weight": 0.0, "residual": 0.0})
         for p, loss, weight in filtered:
             tags = [tag for tag in p.get("tags", []) if not tag.startswith("*")]
-            band = bands[p["rating"] // 200]
+            band = bands[p["rating"] // RATING_BAND_WIDTH]
             expected = band[0] / band[1]
             for tag in tags:
                 topic = topics[tag]
@@ -271,10 +319,12 @@ class Tracker:
                 topic["weight"] += w
                 topic["residual"] += w * (loss - expected)
         for topic in topics.values():
-            topic["priority"] = .5 + topic["residual"] / (topic["weight"] + 2)
+            topic["priority"] = NEUTRAL_PRIORITY + topic["residual"] / (topic["weight"] + PRIORITY_PRIOR_WEIGHT)
         return dict(topics)
 
     def choose(self, candidates, count, profile, suggestions):
+        """Weighted random pick of `count` distinct candidates (--smart): weak topics are
+        favored, recently suggested problems are damped, nothing has zero chance."""
         recent = {}
         for p in suggestions:
             if "contestId" in p and "index" in p:
@@ -286,11 +336,11 @@ class Tracker:
             weights = []
             for p in remaining:
                 priorities = [profile[t]["priority"] for t in p.get("tags", []) if t in profile]
-                priority = statistics.mean(priorities) if priorities else .5
-                weight = 1 + 4 * max(0, priority - .5)
+                priority = statistics.mean(priorities) if priorities else NEUTRAL_PRIORITY
+                weight = 1 + SMART_MAX_BOOST * max(0, priority - NEUTRAL_PRIORITY)
                 picked = recent.get(self.identify(p))
-                if picked is not None and self.now - picked < 14 * DAY:
-                    weight *= .2
+                if picked is not None and self.now - picked < RESUGGEST_COOLDOWN_DAYS * DAY:
+                    weight *= RESUGGEST_WEIGHT
                 weights.append(weight)
             chosen = random.choices(range(len(remaining)), weights=weights, k=1)[0]
             selected.append(remaining.pop(chosen))

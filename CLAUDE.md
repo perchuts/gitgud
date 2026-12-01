@@ -1,0 +1,81 @@
+# gitgud — notes for agents
+
+CLI training buddy for Codeforces: keeps one **active problem** (unsolved, matching the user's
+filters) until it's Accepted, logs practice sessions, can bias picks toward weak topics
+(`--smart`) and rebuilds virtual contests into a score + estimated performance.
+User docs: README.md. Only dependency: `requests`.
+
+## Run / test
+- Run: `python3 gitgud.py --handle H [flags]`. Defaults come from `~/.config/gitgud/config`
+  (flags written as on the command line; CLI flags override them).
+- Tests: `python3 -m unittest` — mocked API, temp caches, no network. Keep it that way.
+- Don't touch the user's real caches in `~/.cache/gitgud/` while experimenting; tests patch
+  the cache paths, and so should any manual experiment.
+- Codeforces API: max ~1 request / 2 s (`API_REQUEST_INTERVAL_SECONDS`), public, no key.
+
+## Layout
+```
+gitgud.py            CLI + orchestration: API calls (get_json), catalog cache, incremental
+                     submission sync, candidate filtering, division parsing, problem identity,
+                     picking, --stats output. run() is the single flow every invocation goes through.
+gitgud_training.py   Tracker: the stored submission log, practice sessions (active problem
+                     lifecycle), --training-stats, --smart topic profile + weighted choice,
+                     save_json (atomic writes), shared helpers (attempt_summary, attempt_loss,
+                     labels). --smart tuning constants are at the top of the file.
+gitgud_virtual.py    Virtual contest reports: score reconstruction (CF / ICPC), scoring
+                     validation, Elo expected-rank inversion for performance, report printing.
+test_gitgud.py       CLI-level behaviour (picking, filters, identity, config, caches).
+test_training.py     Tracker sessions, --smart profile, virtual reports.
+```
+Dependency direction: gitgud.py -> gitgud_training.py <- gitgud_virtual.py. The API function is
+passed into gitgud_virtual (not imported) so tests can mock it.
+
+## Data (JSON caches in ~/.cache/gitgud/)
+- `catalog_cache.json`: problemset + contest list, refreshed every 24 h; a failed refresh
+  falls back to the stale copy.
+- `solved_cache.json`: per handle (lowercased): `last_checked` (newest submission time seen,
+  drives incremental sync), `active` (current problem + `picked_at`, `session_id`),
+  `suggestions` (recent picks), `training` = Tracker data: `submissions` (by id, trimmed fields),
+  `sessions`, `virtual_reports`, `baseline`.
+- `contest_analysis/`: standings / rating changes of finished contests (immutable, cached forever).
+- Schema changes: old fields are dropped in `load_user` (`OBSOLETE_*_FIELDS`); add to those
+  lists instead of breaking existing caches. Always write through `save_json` (atomic).
+
+## Invariants (decided behaviour — tests guard most of them)
+- **No spoilers by default**: rating, solve count and tags appear only with `--show-details` /
+  `--show-topics`. New output must respect these flags.
+- **Problem identity**: Div.1/Div.2 copies of a shared task are the same problem
+  (`problem_identity`: same title, same start time, round names equal apart from the division
+  label). Use `tracker.identify` / `identify(p)` for every "is this the same problem" check,
+  never raw `contestId:index`.
+- Divisions: combined rounds (Div.1+2, Global, Hello/Good Bye, think-cell, unlabeled
+  "Codeforces Round") count as both 1 and 2; Educational counts as 2.
+- Sessions: status is one of active / solved / given_up / replaced / already_solved. Time to AC
+  = wall clock from suggestion to first AC **including breaks** (say so wherever it is shown).
+  Never invent or produce negative solve times; team submissions never count as personal solves.
+- Performance estimates are shown only when trustworthy (solo, standard CF/ICPC scoring
+  validated against official results, >= 20 rated opponents, finished, nothing pending).
+  Otherwise say "unavailable" and why. Prior exposure to a problem is always flagged.
+- Upsolves never turn a contest/virtual failure into a success.
+- Progress messages go to stderr (`progress()`), results to stdout; API errors exit with a
+  readable message, not a traceback.
+
+## Keep it maintainable (standing request from the user)
+The user wants this codebase easy for the next agent to navigate. With every change:
+- Every module starts with a docstring saying what it is for; non-obvious functions get one
+  explaining *why*, not just what (see `problem_identity`, `estimate_performance`).
+- Keep the layering above: API/caching/CLI in gitgud.py, tracking/smart logic in
+  gitgud_training.py, contest maths in gitgud_virtual.py. Don't duplicate helpers — reuse
+  `attempt_summary`, `identify`, `save_json`, `duration_label`, etc.
+- Name constants instead of burying magic numbers. The --smart tuning knobs (losses, recency
+  half-life, rating band width, re-suggestion cooldown, boost) live at the top of
+  gitgud_training.py, each with a comment saying what it does; change behaviour there.
+- Update this file and README.md in the same change that makes them stale.
+- Add a test for every behaviour change or bug fix; tests must stay offline.
+
+## Adding a flag or report
+1. Add it in `parse_args` under the right argument group; report flags go in the mutually
+   exclusive `modes` group (they print and exit without picking).
+2. Validate it in `parse_args` (see the existing `ap.error` checks).
+3. Handle it in `run()`; put the logic in the module it belongs to, not inline in `run()`.
+4. Document it in README.md (option tables) and add a test in test_gitgud.py.

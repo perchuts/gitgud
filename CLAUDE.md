@@ -36,7 +36,8 @@ passed into gitgud_virtual (not imported) so tests can mock it.
 - `solved_cache.json`: per handle (lowercased): `last_checked` (newest submission time seen,
   drives incremental sync), `active` (current problem + `picked_at`, `session_id`),
   `suggestions` (recent picks), `training` = Tracker data: `submissions` (by id, trimmed fields),
-  `sessions`, `virtual_reports`, `baseline`.
+  `sessions` (optional `spent_seconds` = user-reported working time from --spent),
+  `virtual_reports`, `baseline`.
 - `contest_analysis/`: standings / rating changes of finished contests (immutable, cached forever).
 - Schema changes: old fields are dropped in `load_user` (`OBSOLETE_*_FIELDS`); add to those
   lists instead of breaking existing caches. Always write through `save_json` (atomic).
@@ -50,9 +51,16 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   never raw `contestId:index`.
 - Divisions: combined rounds (Div.1+2, Global, Hello/Good Bye, think-cell, unlabeled
   "Codeforces Round") count as both 1 and 2; Educational counts as 2.
-- Sessions: status is one of active / solved / given_up / replaced / already_solved. Time to AC
-  = wall clock from suggestion to first AC **including breaks** (say so wherever it is shown).
-  Never invent or produce negative solve times; team submissions never count as personal solves.
+- Sessions: status is one of active / solved / given_up / replaced / already_solved. Solves are
+  detected from synced submissions (first solo AC), never assumed. Two times, never mixed:
+  "time open" = suggestion to first AC **including breaks** (say so wherever it is shown;
+  don't call it "wall clock"), and `spent_seconds` = the user's own estimate via `--spent`
+  (applies to the latest solved or given-up session, at most its time open). Reported time is
+  the difficulty signal and feeds --smart as slowness (unreported solves count as the band
+  average, so not reporting is neutral); the tool
+  doesn't try to detect breaks itself (pause/resume was tried and dropped: forgetting to resume
+  made solves look too fast). Never invent or produce negative solve times; team submissions
+  never count as personal solves.
 - Performance estimates are shown only when trustworthy (solo, standard CF/ICPC scoring
   validated against official results, >= 20 rated opponents, finished, nothing pending).
   Otherwise say "unavailable" and why. Prior exposure to a problem is always flagged.

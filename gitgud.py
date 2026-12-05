@@ -249,6 +249,25 @@ def parse_divs(raw):
     return divs
 
 
+DURATION_PATTERN = re.compile(r"(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?")
+
+
+def parse_duration(raw):
+    """Seconds from "45m", "2h", "1h30m", "1d" or a bare number of minutes."""
+    text = raw.strip().lower()
+    if text.isdigit():
+        seconds = int(text) * 60
+    else:
+        match = DURATION_PATTERN.fullmatch(text)
+        if not text or not match:
+            raise argparse.ArgumentTypeError("expected a duration like 45m, 2h, 1h30m, 1d or 90 (minutes)")
+        days, hours, minutes = (int(v or 0) for v in match.groups())
+        seconds = ((days * 24 + hours) * 60 + minutes) * 60
+    if seconds <= 0:
+        raise argparse.ArgumentTypeError("the duration must be positive")
+    return seconds
+
+
 def config_args():
     """Default flags from the config file, written exactly as on the command line."""
     try:
@@ -278,6 +297,9 @@ def parse_args(argv=None):
     picking.add_argument("--count", type=int, default=1, help="problems to suggest (default: 1)")
     picking.add_argument("--give-up", action="store_true", help="give up on the active problem and pick a new one")
     picking.add_argument("--force-new", action="store_true", help="replace the active problem with a new one")
+    picking.add_argument("--spent", type=parse_duration, metavar="DURATION",
+                         help="record how long you actually worked on your last finished problem "
+                              "(e.g. 45m, 1h30m; combine with --give-up for the one you give up)")
     picking.add_argument("--smart", action="store_true", help="favor topics you have struggled with")
     picking.add_argument("--training-window", type=int, default=180, metavar="DAYS",
                          help="days of history --smart learns from (default: 180, 0 = all)")
@@ -315,6 +337,8 @@ def parse_args(argv=None):
         ap.error("--training-window and --history-window must be nonnegative")
     if args.vc_limit < 1 or (args.vc_report is not None and args.vc_report < 1):
         ap.error("--vc-limit and --vc-report must be positive")
+    if args.spent is not None and args.force_new:
+        ap.error("--spent cannot be combined with --force-new: a replaced problem has no time to record")
     return args
 
 
@@ -396,6 +420,8 @@ def run(args):
     tracker.update_active(active, already_solved=active_solved, close_as="given_up" if args.give_up else None)
     if active_solved or args.give_up:
         active = None
+    if args.spent is not None:
+        print(tracker.record_spent(args.spent))
 
     unsolved = [p for p in build_candidates(problemset, contest_by_id, args) if identify(p) not in solved]
     profile = (tracker.topic_profile(args.min_rating, args.max_rating, args.training_window)

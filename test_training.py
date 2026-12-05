@@ -138,6 +138,39 @@ class PracticeTests(unittest.TestCase):
         self.assertNotIn("2300", text)
         self.assertIn("completion rate: 100%", text)
 
+    def test_spent_goes_to_the_last_finished_problem_and_is_capped_by_wall_clock(self):
+        tracker = make_tracker()
+        self.assertIn("No solved or given-up problem", tracker.record_spent(600))
+        first = {**make_problem(), "picked_at": START}
+        tracker.observe([make_submission(1, 5000)])
+        tracker.update_active(first)
+        second = {**make_problem("B"), "picked_at": START + 6000}
+        tracker.update_active(second, close_as="given_up")
+        tracker.ensure_session({**make_problem("C"), "picked_at": START + 9000})
+        self.assertIn("1h 0m of work on 100B", tracker.record_spent(3600))
+        self.assertIn("Not recorded", tracker.record_spent(5000))
+        solved, given_up, active = tracker.data["sessions"]
+        self.assertEqual(given_up["spent_seconds"], 3600)
+        self.assertNotIn("spent_seconds", solved)
+        self.assertNotIn("spent_seconds", active)
+
+    def test_training_stats_separate_reported_time_from_wall_clock(self):
+        tracker = make_tracker()
+        for index, elapsed in (("A", 3600), ("B", 7200)):
+            tracker.observe([make_submission(elapsed, elapsed, p=make_problem(index))])
+            tracker.update_active({**make_problem(index), "picked_at": START})
+            if index == "A":
+                tracker.record_spent(1800)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            tracker.print_stats()
+        text = output.getvalue()
+        self.assertIn("time to AC you reported (1 of 2 solves): median 30m 0s", text)
+        self.assertIn("time open until AC: median 1h 30m", text)
+        self.assertIn("100A: solved | 30m 0s reported (1h 0m open)", text)
+        self.assertIn("100B: solved | 2h 0m open", text)
+        self.assertNotIn("wall clock", text)
+
     def test_smart_profile_favors_failures_at_similar_difficulty(self):
         tracker = make_tracker()
         for i in range(6):
@@ -156,6 +189,29 @@ class PracticeTests(unittest.TestCase):
         random.seed(9)
         self.assertEqual(first, tracker.choose(candidates, 2, profile, []))
         self.assertEqual(len({p["index"] for p in first}), 2)
+
+    def test_smart_profile_counts_slow_reported_solves_and_treats_unreported_as_average(self):
+        tracker = make_tracker()
+        tracker.now = START + 100 * 3600
+        reports = (("graphs", 3 * 3600), ("math", 600), ("dp", None))
+        for i in range(2):
+            for j, (tag, spent) in enumerate(reports):
+                p = make_problem(f"{tag}{i}", tags=[tag])
+                picked = START + (i * 3 + j) * 4 * 3600
+                tracker.observe([make_submission(f"{tag}{i}", 4 * 3600 - 60, p=p, mode="PRACTICE", start=picked)])
+                tracker.update_active({**p, "picked_at": picked})
+                if spent:
+                    tracker.record_spent(spent)
+        profile = tracker.topic_profile(2200, 2400)
+        self.assertGreater(profile["graphs"]["priority"], profile["dp"]["priority"])
+        self.assertGreater(profile["dp"]["priority"], profile["math"]["priority"])
+        self.assertAlmostEqual(profile["dp"]["priority"], training.NEUTRAL_PRIORITY, delta=1e-3)
+
+    def test_slowness_is_capped_and_solves_stay_below_unsolved(self):
+        self.assertEqual(training.slowness(10 * training.SLOW_SOLVE_SECONDS), 1.0)
+        worst_solve = training.attempt_loss(True, 100, training.slowness(10 ** 9))
+        self.assertLess(worst_solve, training.attempt_loss(False, 0))
+        self.assertEqual(training.attempt_loss(True, 1), training.FAILED_ATTEMPT_LOSS)
 
     def test_practice_upsolves_late_submissions_and_pending_are_not_contest_successes(self):
         tracker = make_tracker()

@@ -7,7 +7,7 @@ solve it. Along the way it tracks how your practice goes.
 - **Never repeats a solved problem**, even when you solved the other division's copy
   (solving 1694E also rules out 1693C).
 - **No spoilers by default**: ratings, solve counts and tags stay hidden unless you ask for them.
-- **Practice log**: time from suggestion to Accepted, give-ups, and topics you struggle with.
+- **Practice log**: how long each problem took you, give-ups, and topics you struggle with.
 - **Smart mode**: optionally favors topics where you've done worse than usual.
 - **Virtual contest reports**: rebuilds your score and estimates your performance rating.
 
@@ -49,6 +49,21 @@ Your active problem stays put until you get Accepted on it. Two flags change it:
 | `--give-up` | Records a give-up and picks a different problem. |
 | `--force-new` | Replaces the active problem without counting it as a give-up. |
 | `--active-only` | Shows the active problem without changing anything. |
+| `--spent DURATION` | Records how long you actually worked on your last solved or given-up problem. |
+
+You don't need to tell gitgud you solved a problem: every run checks your Codeforces
+submissions and closes the problem at your first Accepted.
+
+gitgud can't tell thinking time from a break, so if you want your stats to show how hard
+problems were for you, report the time you spent after finishing one:
+
+```bash
+gitgud --spent 1h30m           # the problem you just solved; then shows the next one as usual
+gitgud --give-up --spent 2h    # give up, record 2h on it, get a new problem
+```
+
+`DURATION` is `45m`, `2h`, `1h30m`, `1d`, or a bare number of minutes (`90`). Running it
+again overwrites the value. It can't be longer than the time since the problem was suggested.
 
 ## Save your defaults
 
@@ -103,7 +118,9 @@ python3 gitgud.py --handle your_handle --training-stats --show-topics   # see wh
 attempts went worse than your other attempts at similar ratings. It learns from your
 gitgud sessions and your solo contests and virtual contests over the last 180 days
 (`--training-window DAYS`, `0` = all), with recent results weighted more.
-Unsolved attempts and give-ups count most, and wrong submissions before an AC count a little.
+Unsolved attempts and give-ups count most. Wrong submissions before an AC count a little, and so
+do slow solves: a time you reported with `--spent` counts more the closer it gets to 3 hours.
+Solves you didn't report count as average for their rating, so skipping `--spent` is harmless.
 Every problem keeps some chance of being picked, and problems suggested in the last
 14 days are less likely to come up again.
 
@@ -118,8 +135,9 @@ python3 gitgud.py --handle your_handle --stats --history-window 30
 - `--stats` counts every problem you've solved on Codeforces. Problems shared between
   divisions are counted once.
 - `--training-stats` covers problems gitgud gave you: solved, given up and replaced
-  counts, completion rate, and time to AC. Time to AC is wall-clock time from
-  suggestion to first Accepted, **including breaks**.
+  counts, completion rate, and two times: the time you reported with `--spent` (and how
+  many solves have one), and the time open: from suggestion to first Accepted,
+  **including breaks**, which is always measured.
 
 ## Virtual contest reports
 

@@ -1,3 +1,4 @@
+import argparse
 import copy
 import io
 import json
@@ -306,6 +307,34 @@ class GitgudTests(unittest.TestCase):
         sessions = self.user()["training"]["sessions"]
         self.assertEqual([s["status"] for s in sessions], ["given_up", "replaced", "active"])
         self.assertEqual(len({s["id"] for s in sessions}), 3)
+
+    def test_duration_formats(self):
+        for raw, seconds in (("45m", 2700), ("2h", 7200), ("1h30m", 5400), ("1D", 86400), ("90", 5400)):
+            self.assertEqual(gitgud.parse_duration(raw), seconds)
+        for raw in ("0", "0m", "", "abc", "30s", "1.5h", "-5", "m"):
+            with self.subTest(raw=raw), self.assertRaises(argparse.ArgumentTypeError):
+                gitgud.parse_duration(raw)
+
+    def test_spent_is_recorded_for_the_problem_solved_or_given_up_this_run(self):
+        start = ROUND_START + 1000
+        with patch.object(gitgud, "now_ts", return_value=start):
+            self.run_cli()
+        solved = self.user()["active"]
+        self.submissions = [submission(solved, timestamp=start + 7200)]
+        with patch.object(gitgud, "now_ts", return_value=start + 8000):
+            output = self.run_cli("--spent", "40m")
+        self.assertIn(f"Recorded 40m 0s of work on {solved['contestId']}{solved['index']}", output)
+        self.assertIn("https://codeforces.com/contest/", output, "a new problem is still picked")
+        with patch.object(gitgud, "now_ts", return_value=start + 9000):
+            output = self.run_cli("--give-up", "--spent", "10m")
+        self.assertIn("given up", output)
+        sessions = self.user()["training"]["sessions"]
+        self.assertEqual([s.get("spent_seconds") for s in sessions], [2400, 600, None])
+        self.assertNotIn("2300", output)
+
+    def test_spent_cannot_be_combined_with_force_new(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            gitgud.parse_args(["--handle", "tester", "--spent", "1h", "--force-new"])
 
     def test_smart_mode_preserves_filters_and_hides_topics(self):
         self.problems[0]["tags"] = ["graphs"]

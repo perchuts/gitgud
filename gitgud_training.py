@@ -1,4 +1,8 @@
-"""Practice tracking: the submission log, gitgud sessions, and --smart topic weighting."""
+"""Practice tracking: the submission log, gitgud sessions, and --smart topic weighting.
+
+Session timing: "time open" (suggestion to first AC) is measured automatically but includes
+breaks; how long the user really worked is only known from what they report with --spent.
+"""
 
 import json
 import os
@@ -17,10 +21,17 @@ NON_PENALIZED = PENDING | {"COMPILATION_ERROR", "REJECTED", "FAILED"}
 
 # --- --smart tuning ----------------------------------------------------------
 # topic_profile() turns past attempts into a "loss" in [0, 1] per problem:
-# unsolved / given up = 1.0, solved = FAILED_ATTEMPT_LOSS per wrong submission, capped.
+# unsolved / given up = UNSOLVED_LOSS; solved = a wrong-submission part plus a slowness part,
+# so even the worst solve (MAX_FAILED_ATTEMPTS_LOSS + SLOW_SOLVE_LOSS) stays below unsolved.
 UNSOLVED_LOSS = 1.0
-FAILED_ATTEMPT_LOSS = .1
-MAX_SOLVED_LOSS = .4
+FAILED_ATTEMPT_LOSS = .1          # per wrong submission before the AC ...
+MAX_FAILED_ATTEMPTS_LOSS = .4     # ... capped here
+# Slowness uses the time reported with --spent: SLOW_SOLVE_LOSS * min(1, spent / SLOW_SOLVE_SECONDS),
+# so a solve that took SLOW_SOLVE_SECONDS or longer gets the full SLOW_SOLVE_LOSS. Solves without
+# a report (including contest solves) get the average slowness of reported solves in the same
+# rating band, so not reporting never makes a topic look easier or harder.
+SLOW_SOLVE_LOSS = .3
+SLOW_SOLVE_SECONDS = 3 * 3600
 # A replaced problem (--force-new) is weak evidence: the user may just not have liked it.
 REPLACED_SESSION_WEIGHT = .25
 # Older evidence fades: its weight halves every RECENCY_HALF_LIFE_DAYS.
@@ -80,9 +91,19 @@ def solo(submission):
     return not author.get("teamId") and len(author.get("members", [])) <= 1
 
 
-def attempt_loss(solved, failed_attempts):
-    """How badly an attempt went, in [0, 1] (see the --smart tuning constants)."""
-    return UNSOLVED_LOSS if not solved else min(MAX_SOLVED_LOSS, FAILED_ATTEMPT_LOSS * failed_attempts)
+def attempt_loss(solved, failed_attempts, slowness=0.0):
+    """How badly an attempt went, in [0, 1] (see the --smart tuning constants).
+
+    `slowness` in [0, 1] is how slow a solve was (see slowness()); ignored when unsolved.
+    """
+    if not solved:
+        return UNSOLVED_LOSS
+    return min(MAX_FAILED_ATTEMPTS_LOSS, FAILED_ATTEMPT_LOSS * failed_attempts) + SLOW_SOLVE_LOSS * slowness
+
+
+def slowness(spent_seconds):
+    """A reported working time as a fraction of SLOW_SOLVE_SECONDS, capped at 1."""
+    return min(1.0, spent_seconds / SLOW_SOLVE_SECONDS)
 
 
 def attempt_summary(submissions):
@@ -207,6 +228,25 @@ class Tracker:
             session.update(status=close_as, ended_at=self.now,
                            elapsed_seconds=max(0, self.now - session["started_at"]))
 
+    def record_spent(self, seconds):
+        """Store the user's own estimate of working time on their last finished problem.
+
+        The tool can't tell thinking from sleeping, so for "how hard was this for me" the user's
+        estimate beats any timer. It may not exceed the time the problem was open; reporting
+        again overwrites it.
+        """
+        finished = [s for s in self.data["sessions"] if s["status"] in ("solved", "given_up")]
+        if not finished:
+            return "No solved or given-up problem to record time for yet."
+        session = max(finished, key=lambda s: s["ended_at"])
+        p = session["problem"]
+        label = f"{p['contestId']}{p['index']} ({p.get('name', '')}, {session['status'].replace('_', ' ')})"
+        if seconds > session["elapsed_seconds"]:
+            return (f"Not recorded: {duration_label(seconds)} is longer than the "
+                    f"{duration_label(session['elapsed_seconds'])} that {label} was open.")
+        session["spent_seconds"] = seconds
+        return f"Recorded {duration_label(seconds)} of work on {label}."
+
     def print_stats(self, window_days=0, show_details=False):
         sessions = self.data["sessions"]
         if window_days:
@@ -214,6 +254,7 @@ class Tracker:
         counts = Counter(s["status"] for s in sessions)
         completed = [s for s in sessions if s["status"] == "solved"]
         times = [s["elapsed_seconds"] for s in completed]
+        reported = [s["spent_seconds"] for s in completed if "spent_seconds" in s]
         closed = sum(counts[s] for s in ("solved", "given_up", "replaced"))
         print("Training stats:")
         print(f"  sessions: {len(sessions)}; solved: {counts['solved']}; given up: {counts['given_up']}; "
@@ -222,10 +263,13 @@ class Tracker:
             print(f"  excluded from timing: {counts['already_solved']} already-solved/undated completions")
         if closed:
             print(f"  completion rate: {100 * counts['solved'] / closed:.0f}% of closed sessions")
-        if times:
-            print(f"  time to AC: median {duration_label(statistics.median(times))}; "
-                  f"average {duration_label(statistics.mean(times))}; fastest {duration_label(min(times))}")
-        print("  Times measure elapsed time from suggestion to first AC, including breaks.")
+        for label, values in ((f"time to AC you reported ({len(reported)} of {len(times)} solves)", reported),
+                              ("time open until AC", times)):
+            if values:
+                print(f"  {label}: median {duration_label(statistics.median(values))}; "
+                      f"average {duration_label(statistics.mean(values))}; fastest {duration_label(min(values))}")
+        print("  Time open runs from suggestion to first AC, including breaks; "
+              "report your actual working time with --spent.")
         print("  Recent sessions:")
         for s in sorted(sessions, key=lambda s: s["started_at"], reverse=True)[:10]:
             p = s["problem"]
@@ -233,7 +277,10 @@ class Tracker:
             elapsed = s.get("elapsed_seconds")
             if s["status"] == "active":
                 elapsed = self.now - s["started_at"]
-            print(f"    {p['contestId']}{p['index']}: {s['status']} | {duration_label(elapsed)}"
+            timing = f"{duration_label(elapsed)} open"
+            if "spent_seconds" in s:
+                timing = f"{duration_label(s['spent_seconds'])} reported ({timing})"
+            print(f"    {p['contestId']}{p['index']}: {s['status']} | {timing}"
                   f" | submissions={s.get('attempts', 0)}{details}")
         if not sessions:
             print("    no tracked sessions yet; request a problem to start one")
@@ -275,9 +322,10 @@ class Tracker:
                 continue
             p = self.enrich(session["problem"])
             ended = session["ended_at"]
-            loss = attempt_loss(session["status"] == "solved", session.get("failed_attempts", 0))
+            solved = session["status"] == "solved"
+            slow = slowness(session["spent_seconds"]) if solved and "spent_seconds" in session else None
             weight = REPLACED_SESSION_WEIGHT if session["status"] == "replaced" else 1.0
-            observations.append((p, ended, loss, weight))
+            observations.append((p, ended, solved, session.get("failed_attempts", 0), slow, weight))
             session_intervals.append((self.identify(p), session["started_at"], ended))
         for (contest_id, start, _mode), submissions in self.contest_groups().items():
             end = start + self.contests[contest_id]["durationSeconds"]
@@ -292,16 +340,26 @@ class Tracker:
                 summary = attempt_summary(attempts)
                 if summary["pending"]:
                     continue
-                loss = attempt_loss(summary["solved_at"] is not None, summary["failed_attempts"])
-                observations.append((self.enrich(attempts[0]["problem"]), end, loss, 1.0))
-        filtered = []
-        for p, timestamp, loss, weight in observations:
+                observations.append((self.enrich(attempts[0]["problem"]), end, summary["solved_at"] is not None,
+                                     summary["failed_attempts"], None, 1.0))
+        kept = []
+        for p, timestamp, solved, failed, slow, weight in observations:
             if not isinstance(p.get("rating"), int) or not min_rating <= p["rating"] <= max_rating:
                 continue
             age = max(0, self.now - timestamp)
             if window_days and age > window_days * DAY:
                 continue
-            filtered.append((p, loss, weight * 2 ** (-age / (RECENCY_HALF_LIFE_DAYS * DAY))))
+            kept.append((p, solved, failed, slow, weight * 2 ** (-age / (RECENCY_HALF_LIFE_DAYS * DAY))))
+        reported = defaultdict(list)
+        for p, solved, failed, slow, weight in kept:
+            if slow is not None:
+                reported[p["rating"] // RATING_BAND_WIDTH].append(slow)
+        filtered = []
+        for p, solved, failed, slow, weight in kept:
+            if slow is None:
+                band_reports = reported[p["rating"] // RATING_BAND_WIDTH]
+                slow = statistics.mean(band_reports) if band_reports else 0.0
+            filtered.append((p, attempt_loss(solved, failed, slow), weight))
         bands = defaultdict(lambda: [0.0, 0.0])
         for p, loss, weight in filtered:
             band = bands[p["rating"] // RATING_BAND_WIDTH]

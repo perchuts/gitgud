@@ -31,6 +31,14 @@ cd gitgud
 pip3 install -r requirements.txt
 ```
 
+To run it as `gitgud` from any directory, symlink the script into a folder on your `PATH`:
+
+```bash
+ln -s "$PWD/gitgud.py" ~/.local/bin/gitgud
+```
+
+Python follows the symlink, so the other modules are still found next to the script.
+
 The first run reads your whole submission history, which takes a few seconds per
 thousand submissions. After that, runs are fast, because only new submissions are fetched.
 

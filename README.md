@@ -7,12 +7,12 @@ solve it. Along the way it tracks how your practice goes.
 - **Never repeats a solved problem**, even when you solved the other division's copy
   (solving 1694E also rules out 1693C).
 - **No spoilers by default**: ratings, solve counts and tags stay hidden unless you ask for them.
-- **Practice log**: how long each problem took you, give-ups, and topics you struggle with.
+- **Practice log**: how long each problem took you, how hard it felt, give-ups, and topics you struggle with.
 - **Smart mode**: optionally favors topics where you've done worse than usual.
 - **Virtual contest reports**: rebuilds your score and estimates your performance rating.
 
 ```
-$ python3 gitgud.py --handle your_handle
+$ gitgud --handle your_handle
 2023 | 1858D
 Trees and Segments
 Codeforces Round 893 (Div. 2)
@@ -45,33 +45,47 @@ thousand submissions. After that, runs are fast, because only new submissions ar
 ## Daily workflow
 
 ```bash
-python3 gitgud.py --handle your_handle      # get a problem (or see your current one)
+gitgud                  # your current problem, or a new one if you have none
 # ...solve it on Codeforces...
-python3 gitgud.py --handle your_handle      # detects the AC and gives you the next one
+gitgud done 40m hard    # report it: time you actually worked, how it felt
+gitgud                  # the next problem
 ```
 
-Your active problem stays put until you get Accepted on it. Two flags change it:
+Only plain `gitgud` ever gives you a problem. Every other command records something or
+prints a report, so you can always run them without a new problem showing up.
 
 | Command | Effect |
 |---|---|
-| `--give-up` | Records a give-up and picks a different problem. |
-| `--force-new` | Replaces the active problem without counting it as a give-up. |
-| `--active-only` | Shows the active problem without changing anything. |
-| `--spent DURATION` | Records how long you actually worked on your last solved or given-up problem. |
+| `gitgud` | Shows your current problem, or picks a new one if you have none. |
+| `gitgud done [TIME] [FEEL]` | Reports on the problem you solved (see below). |
+| `gitgud give-up [TIME]` | Closes the current problem as a give-up, optionally with the time you worked on it. |
+| `gitgud skip` | Drops the current problem without counting it as a give-up. |
+| `gitgud show` | Shows the current problem without ever picking one. |
+| `gitgud stats` / `solved` / `topics` / `vc` | Reports, see [Stats](#stats) and [Virtual contest reports](#virtual-contest-reports). |
 
-You don't need to tell gitgud you solved a problem: every run checks your Codeforces
-submissions and closes the problem at your first Accepted.
+After a give-up or skip, the next `gitgud` won't suggest that problem again right away.
 
-gitgud can't tell thinking time from a break, so if you want your stats to show how hard
-problems were for you, report the time you spent after finishing one:
+### Reporting a solve
+
+You can't just declare a problem solved: every run checks your Codeforces submissions,
+and the problem counts as solved at your first Accepted. When a run notices that, it says
+so, e.g. `Solved 1858D after 2h 10m open (including breaks)`.
+
+gitgud can't tell thinking time from a break, and it doesn't know how hard the problem
+felt. Tell it with `gitgud done`, both parts optional and in either order:
 
 ```bash
-gitgud --spent 1h30m           # the problem you just solved; then shows the next one as usual
-gitgud --give-up --spent 2h    # give up, record 2h on it, get a new problem
+gitgud done 1h30m hard   # time you actually worked, and how it felt
+gitgud done easy         # just the feeling
+gitgud give-up 2h        # give up, recording 2h of work
 ```
 
-`DURATION` is `45m`, `2h`, `1h30m`, `1d`, or a bare number of minutes (`90`). Running it
-again overwrites the value. It can't be longer than the time since the problem was suggested.
+- `TIME` is `45m`, `2h`, `1h30m`, `1d`, or a bare number of minutes (`90`). It can't be
+  longer than the time since the problem was suggested.
+- `FEEL` is `easy`, `ok` or `hard`.
+- If you have no Accepted yet, `done` says so and records nothing.
+- Otherwise it applies to your latest solved or given-up problem, so you can report later.
+  Reporting again overwrites what you reported before.
 
 ## Save your defaults
 
@@ -85,16 +99,11 @@ command line:
 --divs 2
 ```
 
-After that, `python3 gitgud.py` is enough. Flags on the command line override the
-file, e.g. `python3 gitgud.py --max-rating 2400`. Report flags like `--stats` don't belong
-in the file.
+After that, `gitgud` is enough. Options on the command line override the
+file, e.g. `gitgud --max-rating 2400`. Every command accepts the options below, so any of
+them can go in the file. Command-specific ones (like `--days`) can't.
 
-To get a short `gitgud` command, link the script into a folder on your `PATH`:
-
-```bash
-ln -s "$PWD/gitgud.py" ~/.local/bin/gitgud
-gitgud --give-up
-```
+The command always comes first: `gitgud done 40m --no-progress`, not `gitgud --no-progress done 40m`.
 
 ## Choosing problems
 
@@ -118,43 +127,47 @@ To reveal more about the suggested problems:
 ## Smart picks
 
 ```bash
-python3 gitgud.py --handle your_handle --smart
-python3 gitgud.py --handle your_handle --training-stats --show-topics   # see what it learned
+gitgud --smart
+gitgud topics      # see what it learned
 ```
 
 `--smart` keeps all your filters but biases the random pick toward topics where your
 attempts went worse than your other attempts at similar ratings. It learns from your
 gitgud sessions and your solo contests and virtual contests over the last 180 days
 (`--training-window DAYS`, `0` = all), with recent results weighted more.
-Unsolved attempts and give-ups count most. Wrong submissions before an AC count a little, and so
-do slow solves: a time you reported with `--spent` counts more the closer it gets to 3 hours.
-Solves you didn't report count as average for their rating, so skipping `--spent` is harmless.
+Unsolved attempts and give-ups count most. Some things count a little:
+
+- wrong submissions before an AC,
+- slow solves (the time you reported with `gitgud done` counts more the closer it gets to 3 hours),
+- solves you reported as `hard`. Solves you reported as `easy` count in the topic's favor.
+
+Solves you didn't report count as average for their rating, so skipping `gitgud done` is harmless.
 Every problem keeps some chance of being picked, and problems suggested in the last
 14 days are less likely to come up again.
 
 ## Stats
 
 ```bash
-python3 gitgud.py --handle your_handle --stats                  # all your solves by year, month, rating
-python3 gitgud.py --handle your_handle --training-stats         # your gitgud sessions
-python3 gitgud.py --handle your_handle --stats --history-window 30
+gitgud stats              # your gitgud sessions
+gitgud solved             # all your solves by year, month, rating
+gitgud solved --days 30   # only the last 30 days (works for stats too)
 ```
 
-- `--stats` counts every problem you've solved on Codeforces. Problems shared between
+- `gitgud stats` covers problems gitgud gave you: solved, given up and skipped counts,
+  completion rate, how your solves felt, and two times: the time you reported with
+  `gitgud done` (and how many solves have one), and the time open: from suggestion to
+  first Accepted, **including breaks**, which is always measured.
+- `gitgud solved` counts every problem you've solved on Codeforces. Problems shared between
   divisions are counted once.
-- `--training-stats` covers problems gitgud gave you: solved, given up and replaced
-  counts, completion rate, and two times: the time you reported with `--spent` (and how
-  many solves have one), and the time open: from suggestion to first Accepted,
-  **including breaks**, which is always measured.
 
 ## Virtual contest reports
 
 Do a virtual contest on Codeforces as usual, then:
 
 ```bash
-python3 gitgud.py --handle your_handle --vc-report 1975   # your latest virtual in contest 1975
-python3 gitgud.py --handle your_handle --sync-vcs         # your last 5 virtuals (--vc-limit N)
-python3 gitgud.py --handle your_handle --vc-history       # list saved reports
+gitgud vc 1975     # your latest virtual in contest 1975
+gitgud vc          # your last 5 virtuals (--limit N)
+gitgud vc --list   # list saved reports
 ```
 
 A report shows which problems you solved and when, how many submissions each took,
@@ -175,14 +188,17 @@ the report says so.
 
 ## All options
 
-Run `python3 gitgud.py --help` for the full list. The rest are:
+Run `gitgud --help` for the commands and options, and `gitgud COMMAND --help` for one
+command. The rest are:
 
 | Option | Meaning |
 |---|---|
-| `--history-window DAYS` | Limit `--stats` / `--training-stats` to recent days |
 | `--refresh-catalog` | Re-download the problem list now (normally refreshed daily) |
 | `--refresh-solved-cache` | Re-read your full submission history (e.g. after rejudges) |
 | `--no-progress` | Hide the `[gitgud] ...` progress messages |
+
+Older versions used flags for everything (`--give-up`, `--training-stats`, `--spent`, ...).
+Those now fail with a message naming the command that replaced them.
 
 ## How it works
 

@@ -297,4 +297,4 @@ def print_virtual_history(data):
         label = f"{perf['bound']}{perf['rating']}" if perf else "unavailable"
         print(f"  {report['contestId']} | {date_label(report['started_at'])} | performance {label}")
     if not reports:
-        print("  Run --sync-vcs or --vc-report CONTEST_ID after a virtual contest.")
+        print("  Run `gitgud vc` or `gitgud vc CONTEST_ID` after a virtual contest.")

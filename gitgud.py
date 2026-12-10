@@ -277,12 +277,37 @@ def config_args():
         return []
 
 
-def parse_args(argv=None):
-    ap = argparse.ArgumentParser(
-        description="Pick unsolved Codeforces problems and track your practice.",
-        epilog=f"Flags you always use (like --handle) can go in {CONFIG_FILE}; "
-               "flags given on the command line override them.",
-    )
+# Every command; plain `gitgud` (no command) is "next". Only "next" ever picks a problem.
+COMMANDS = {
+    "next": "show your current problem, or pick a new one if you have none",
+    "done": "report on the problem you solved: time worked and/or how it felt",
+    "give-up": "close the current problem as given up",
+    "skip": "drop the current problem without counting it as a give-up",
+    "show": "show the current problem without picking one",
+    "stats": "your gitgud sessions: times, feelings, completion rate",
+    "solved": "all your Codeforces solves by year, month and rating",
+    "topics": "what --smart has learned about your weak topics",
+    "vc": "virtual contest reports",
+}
+# Flags from before the subcommands, mapped to what replaced them (for a helpful error).
+RENAMED_FLAGS = {
+    "--give-up": "gitgud give-up [TIME]",
+    "--force-new": "gitgud skip",
+    "--active-only": "gitgud show",
+    "--spent": "gitgud done TIME (or gitgud give-up TIME)",
+    "--stats": "gitgud solved",
+    "--solved-history": "gitgud solved",
+    "--training-stats": "gitgud stats",
+    "--history-window": "--days, e.g. gitgud stats --days 30",
+    "--vc-report": "gitgud vc CONTEST_ID",
+    "--sync-vcs": "gitgud vc",
+    "--vc-history": "gitgud vc --list",
+    "--vc-limit": "gitgud vc --limit N",
+}
+
+
+def add_common_options(ap):
+    """Options every command accepts, so the config file can hold any of them."""
     ap.add_argument("--handle", required=True, help="your Codeforces handle")
 
     filters = ap.add_argument_group("problem filters")
@@ -295,11 +320,6 @@ def parse_args(argv=None):
 
     picking = ap.add_argument_group("picking")
     picking.add_argument("--count", type=int, default=1, help="problems to suggest (default: 1)")
-    picking.add_argument("--give-up", action="store_true", help="give up on the active problem and pick a new one")
-    picking.add_argument("--force-new", action="store_true", help="replace the active problem with a new one")
-    picking.add_argument("--spent", type=parse_duration, metavar="DURATION",
-                         help="record how long you actually worked on your last finished problem "
-                              "(e.g. 45m, 1h30m; combine with --give-up for the one you give up)")
     picking.add_argument("--smart", action="store_true", help="favor topics you have struggled with")
     picking.add_argument("--training-window", type=int, default=180, metavar="DAYS",
                          help="days of history --smart learns from (default: 180, 0 = all)")
@@ -310,36 +330,92 @@ def parse_args(argv=None):
     display.add_argument("--show-topics", action="store_true", help="show problem tags and topic analysis")
     display.add_argument("--no-progress", action="store_true", help="hide progress messages")
 
-    reports = ap.add_argument_group("reports (print and exit without picking a problem)")
-    modes = reports.add_mutually_exclusive_group()
-    modes.add_argument("--active-only", action="store_true", help="show the active problem")
-    modes.add_argument("--stats", "--solved-history", dest="stats", action="store_true",
-                       help="show your solved problems by year, month, and rating")
-    modes.add_argument("--training-stats", action="store_true", help="show your gitgud practice sessions")
-    modes.add_argument("--vc-report", type=int, metavar="CONTEST_ID",
-                       help="analyze your latest virtual contest in this contest")
-    modes.add_argument("--sync-vcs", action="store_true", help="analyze your recent virtual contests")
-    modes.add_argument("--vc-history", action="store_true", help="list saved virtual contest reports")
-    reports.add_argument("--history-window", type=int, default=0, metavar="DAYS",
-                         help="limit --stats/--training-stats to the last DAYS days (default: 0 = all)")
-    reports.add_argument("--vc-limit", type=int, default=5, help="virtual contests for --sync-vcs (default: 5)")
-
     cache = ap.add_argument_group("cache")
     cache.add_argument("--refresh-catalog", action="store_true", help="re-download the problem catalog now")
     cache.add_argument("--refresh-solved-cache", action="store_true",
                        help="re-read your full submission history")
 
-    # Config flags come first so that command-line flags override them.
-    args = ap.parse_args(config_args() + (sys.argv[1:] if argv is None else list(argv)))
+
+def command_parser(command):
+    command_list = "\n".join(f"  {name:<9} {text}" for name, text in COMMANDS.items())
+    ap = argparse.ArgumentParser(
+        prog="gitgud" if command == "next" else f"gitgud {command}",
+        usage=None if command != "next" else "gitgud [COMMAND] [options]",
+        description=(f"{COMMANDS[command]}." if command != "next" else
+                     "Pick unsolved Codeforces problems and track your practice.\n\n"
+                     f"commands (plain `gitgud` = next):\n{command_list}\n\n"
+                     "`gitgud COMMAND --help` describes one command."),
+        epilog=f"Options you always use (like --handle) can go in {CONFIG_FILE}; "
+               "options given on the command line override them.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    if command == "done":
+        ap.add_argument("report", nargs="*", metavar="TIME|FEEL",
+                        help="time you actually worked (45m, 1h30m, 90 = minutes) and/or how it felt: "
+                             + ", ".join(training.FEELINGS) + "; either order")
+    elif command == "give-up":
+        ap.add_argument("time", nargs="?", type=parse_duration, metavar="TIME",
+                        help="time you actually worked on it (e.g. 2h)")
+    elif command in ("stats", "solved"):
+        ap.add_argument("--days", type=int, default=0, help="only the last DAYS days (default: 0 = all)")
+    elif command == "vc":
+        ap.add_argument("contest_id", nargs="?", type=int, metavar="CONTEST_ID",
+                        help="analyze your latest virtual contest in this contest (default: your recent ones)")
+        ap.add_argument("--limit", type=int, default=5, help="recent virtual contests to analyze (default: 5)")
+        ap.add_argument("--list", action="store_true", help="list saved reports instead")
+    add_common_options(ap)
+    return ap
+
+
+def parse_args(argv=None):
+    """Parse `gitgud [COMMAND] [options]`. The command must come first; config-file options
+    are put before the command-line ones so the latter override them."""
+    argv = sys.argv[1:] if argv is None else list(argv)
+    command = "next"
+    if argv and not argv[0].startswith("-"):
+        if argv[0] not in COMMANDS:
+            command_parser("next").error(
+                f"unknown command {argv[0]!r}; choose from {', '.join(COMMANDS)}")
+        command, argv = argv[0], argv[1:]
+    ap = command_parser(command)
+    combined = config_args() + argv
+    for token in combined:
+        flag = token.split("=", 1)[0]
+        if flag in RENAMED_FLAGS:
+            ap.error(f"{flag} is gone; use `{RENAMED_FLAGS[flag]}` instead")
+    args = ap.parse_args(combined)
+    args.command = command
     if args.count < 1:
         ap.error("--count must be at least 1")
-    if args.training_window < 0 or args.history_window < 0:
-        ap.error("--training-window and --history-window must be nonnegative")
-    if args.vc_limit < 1 or (args.vc_report is not None and args.vc_report < 1):
-        ap.error("--vc-limit and --vc-report must be positive")
-    if args.spent is not None and args.force_new:
-        ap.error("--spent cannot be combined with --force-new: a replaced problem has no time to record")
+    if args.training_window < 0 or getattr(args, "days", 0) < 0:
+        ap.error("--training-window and --days must be nonnegative")
+    if command == "vc" and (args.limit < 1 or (args.contest_id is not None and args.contest_id < 1)):
+        ap.error("--limit and CONTEST_ID must be positive")
+    if command == "vc" and args.list and args.contest_id is not None:
+        ap.error("--list shows saved reports; it doesn't take a CONTEST_ID")
+    if command == "done":
+        args.spent, args.felt = parse_report(ap, args.report)
+    elif command == "give-up":
+        args.spent, args.felt = args.time, None
     return args
+
+
+def parse_report(ap, words):
+    """(seconds or None, feeling or None) from `gitgud done` arguments, in any order."""
+    seconds = felt = None
+    for word in words:
+        if word.lower() in training.FEELINGS:
+            if felt is not None:
+                ap.error("give at most one feeling (easy, ok or hard)")
+            felt = word.lower()
+            continue
+        if seconds is not None:
+            ap.error(f"unexpected {word!r}: give at most one TIME and one FEEL (easy, ok or hard)")
+        try:
+            seconds = parse_duration(word)
+        except argparse.ArgumentTypeError as error:
+            ap.error(f"{word!r} is neither a feeling (easy, ok, hard) nor a time: {error}")
+    return seconds, felt
 
 
 def load_user(cache, handle):
@@ -355,29 +431,25 @@ def load_user(cache, handle):
     return user
 
 
-def pick(args, tracker, unsolved, active, previous, profile, suggestions):
-    """Suggest problems; the first becomes the active one. Returns the active problem.
+def pick(args, tracker, unsolved, profile, suggestions):
+    """Suggest problems; the first becomes the active one. Returns it (or None).
 
-    `previous` is the problem being given up or replaced; it is not suggested again
+    The problem most recently given up or skipped is not suggested again right away
     unless nothing else matches.
     """
-    if active and not args.force_new:
-        print("You already have an active problem. Solve it, or use --give-up or --force-new.")
-        print_active(active, args)
-        return active
     pool = unsolved
-    if previous:
-        pool = [p for p in unsolved if tracker.identify(p) != tracker.identify(previous)] or unsolved
+    previous = tracker.last_closed()
+    if previous and previous["status"] in ("given_up", "replaced"):
+        last = tracker.identify(previous["problem"])
+        pool = [p for p in unsolved if tracker.identify(p) != last] or unsolved
     if args.smart:
         selected = tracker.choose(pool, args.count, profile, suggestions)
     else:
         selected = random.sample(pool, min(args.count, len(pool)))
     if not selected:
         print("No unsolved problems match your filters.")
-        return active
+        return None
 
-    if active:
-        tracker.update_active(active, close_as="replaced")
     picked_at = now_ts()
     active = {**selected[0], "picked_at": picked_at}
     tracker.ensure_session(active)
@@ -393,9 +465,12 @@ def pick(args, tracker, unsolved, active, previous, profile, suggestions):
 
 
 def run(args):
+    """The single flow of every command: sync, close the active problem if it is finished,
+    then record / report / pick depending on `args.command`."""
     if args.seed is not None:
         random.seed(args.seed)
     verbose = not args.no_progress
+    command = args.command
 
     problemset, contests = load_catalog(verbose, refresh=args.refresh_catalog)
     contest_by_id = {c["id"]: c for c in contests}
@@ -417,37 +492,55 @@ def run(args):
 
     active = user.get("active")
     active_solved = bool(active) and identify(active) in solved
-    tracker.update_active(active, already_solved=active_solved, close_as="given_up" if args.give_up else None)
-    if active_solved or args.give_up:
+    close_as = {"give-up": "given_up", "skip": "replaced"}.get(command)
+    closed = tracker.update_active(active, already_solved=active_solved, close_as=close_as)
+    if active_solved or closed:
         active = None
-    if args.spent is not None:
-        print(tracker.record_spent(args.spent))
+    if closed:
+        message = training.closing_message(closed)
+        if command in ("done", "give-up") and closed["status"] == "solved":
+            message = message.split("\n")[0]  # the hint to run `gitgud done` is moot here
+        print(message)
+    elif close_as and not active:
+        print(f"No active problem to {'give up' if command == 'give-up' else 'skip'}.")
+
+    if command == "done" and active:
+        print(f"No Accepted submission on {active['contestId']}{active['index']} yet. "
+              "Submit it on Codeforces, then run `gitgud done` again.")
+    elif command in ("done", "give-up") and (args.spent is not None or args.felt is not None):
+        if command == "done" or closed:
+            print(tracker.record_report(args.spent, args.felt))
+    elif command == "done" and not closed:
+        print("No active problem; run `gitgud` for one.")
 
     unsolved = [p for p in build_candidates(problemset, contest_by_id, args) if identify(p) not in solved]
     profile = (tracker.topic_profile(args.min_rating, args.max_rating, args.training_window)
-               if args.smart or args.show_topics else {})
+               if (command == "next" and args.smart) or command == "topics" else {})
 
-    if args.active_only:
+    if command == "next":
+        if active:
+            print("Your current problem (solve it, or run `gitgud give-up` / `gitgud skip`):")
+            print_problem(active, args)
+        else:
+            active = pick(args, tracker, unsolved, profile, user["suggestions"])
+    elif command == "show":
         print_active(active, args)
         print(f"Unsolved problems matching your filters: {len(unsolved)}")
-    elif args.stats:
-        print_solved_stats(tracker, args.history_window)
-    elif args.training_stats:
-        tracker.print_stats(args.history_window, args.show_details)
-        if args.show_topics:
-            training.print_topics(profile)
-    elif args.sync_vcs or args.vc_report is not None:
+    elif command == "solved":
+        print_solved_stats(tracker, args.days)
+    elif command == "stats":
+        tracker.print_stats(args.days, args.show_details)
+    elif command == "topics":
+        training.print_topics(profile)
+    elif command == "vc" and args.list:
+        virtual.print_virtual_history(tracker.data)
+    elif command == "vc":
         progress("analyzing virtual contests; the first sync can take tens of seconds", verbose)
         reports = virtual.sync_virtuals(tracker, args.handle, get_json, os.path.dirname(USER_CACHE),
-                                         contest_id=args.vc_report, limit=args.vc_limit, verbose=verbose)
+                                         contest_id=args.contest_id, limit=args.limit, verbose=verbose)
         for report in reports:
             virtual.print_virtual_report(report, tracker.data.get("baseline", {}),
                                           args.show_topics, args.show_details)
-    elif args.vc_history:
-        virtual.print_virtual_history(tracker.data)
-    else:
-        previous = user.get("active") if args.give_up or args.force_new else None
-        active = pick(args, tracker, unsolved, active, previous, profile, user["suggestions"])
 
     user["active"] = active
     training.save_json(USER_CACHE, cache)

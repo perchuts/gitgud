@@ -92,8 +92,11 @@ class GitgudTests(unittest.TestCase):
                 "picked_at": ROUND_START}
 
     def run_cli(self, *args):
+        """Run gitgud; a leading word in `args` is the command (it must come first)."""
+        command = [args[0]] if args and not args[0].startswith("-") else []
         output = io.StringIO()
-        with patch("sys.argv", ["gitgud.py", "--handle", "tester", "--no-progress", *args]):
+        with patch("sys.argv", ["gitgud.py", *command, "--handle", "tester", "--no-progress",
+                                *args[len(command):]]):
             with redirect_stdout(output), redirect_stderr(io.StringIO()):
                 gitgud.main()
         return output.getvalue()
@@ -117,7 +120,7 @@ class GitgudTests(unittest.TestCase):
         self.assertEqual(len(self.user()["suggestions"]), 2)
 
     def test_active_problem_is_kept_until_solved_and_details_are_opt_in(self):
-        for args in ((), ("--active-only",)):
+        for args in ((), ("show",)):
             with self.subTest(args=args):
                 self.save_user(active=self.active())
                 output = self.run_cli(*args)
@@ -131,8 +134,10 @@ class GitgudTests(unittest.TestCase):
         self.save_user(active=self.active())
         self.submissions = [submission(problem(1694, "E"))]
         output = self.run_cli("--divs", "1")
-        self.assertNotIn(TITLE, output)
-        self.assertNotIn("1693C", output)
+        self.assertIn("Solved 1693C", output)
+        picked = output.split("easy / ok / hard).")[1]
+        self.assertNotIn(TITLE, picked)
+        self.assertNotIn("1693C", picked)
         self.assertIn("Unsolved problems matching your filters: 2", output)
         user = self.user()
         self.assertNotEqual(user["active"]["index"], "C")
@@ -149,7 +154,7 @@ class GitgudTests(unittest.TestCase):
     def test_counterpart_active_outside_catalog_and_filters_is_cleared(self):
         self.save_user(active=self.active(problem(1694, "E")))
         self.submissions = [submission(problem(1693, "C"))]
-        output = self.run_cli("--active-only", "--from-year", "2024", "--divs", "1")
+        output = self.run_cli("show", "--from-year", "2024", "--divs", "1")
         self.assertIn("No active problem", output)
         self.assertIsNone(self.user()["active"])
 
@@ -212,7 +217,8 @@ class GitgudTests(unittest.TestCase):
             with self.subTest(divs=divs):
                 self.save_user()
                 self.assertIn("1800D", self.run_cli("--divs", divs))
-        self.assertIn("No unsolved", self.run_cli("--divs", "3", "--force-new"))
+        self.run_cli("skip")
+        self.assertIn("No unsolved", self.run_cli("--divs", "3"))
 
     def test_config_file_supplies_defaults_that_flags_override(self):
         Path(gitgud.CONFIG_FILE).write_text("# my defaults\n--handle tester\n--divs 2 --show-details\n")
@@ -222,8 +228,10 @@ class GitgudTests(unittest.TestCase):
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             gitgud.parse_args([])  # --handle is required without a config
 
-    def test_invalid_divs_and_conflicting_reports_are_rejected(self):
-        for args in (("--divs", "5"), ("--divs", "x"), ("--stats", "--training-stats"), ("--count", "0")):
+    def test_invalid_arguments_and_unknown_commands_are_rejected(self):
+        for args in (("--divs", "5"), ("--divs", "x"), ("--count", "0"), ("bogus",), ("stats", "--days", "-1"),
+                     ("done", "1h", "2h"), ("done", "hard", "easy"), ("done", "banana"), ("give-up", "hard"),
+                     ("vc", "--list", "1975"), ("show", "1h")):
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 with redirect_stderr(io.StringIO()):
                     self.run_cli(*args)
@@ -235,20 +243,20 @@ class GitgudTests(unittest.TestCase):
             submission(problem(1694, "E")),
         ]
         with patch.object(gitgud, "SUBMISSION_PAGE_SIZE", 2):
-            self.run_cli("--active-only")
+            self.run_cli("show")
             self.assertEqual(self.api.call_count, 2)
             self.assertEqual(self.user()["last_checked"], 1790000000)
             self.api.reset_mock()
             self.submissions.insert(0, submission(problem(1700, "A", "Another task"), 1790000500))
-            output = self.run_cli("--active-only")
+            output = self.run_cli("show")
             self.assertEqual(self.api.call_count, 1)
             self.assertIn("Unsolved problems matching your filters: 1", output)
 
     def test_refresh_solved_cache_rereads_history(self):
         self.submissions = [submission(problem(1700, "A", "Another task"))]
-        self.run_cli("--active-only")
+        self.run_cli("show")
         self.submissions = []  # e.g. a submission was removed on Codeforces
-        self.run_cli("--refresh-solved-cache", "--active-only")
+        self.run_cli("show", "--refresh-solved-cache")
         self.assertEqual(self.user()["training"]["submissions"], {})
 
     def test_stats_count_each_solve_once_and_respect_window(self):
@@ -258,13 +266,13 @@ class GitgudTests(unittest.TestCase):
             submission(problem(1700, "A", "Another task", rating=2400), ROUND_START + 100),
             submission(problem(1700, "A", "Another task", rating=2400), ROUND_START + 400),
         ]
-        output = self.run_cli("--stats")
+        output = self.run_cli("solved")
         self.assertIn("Solved problems (all time): 2", output)
         self.assertIn("2022", output)
         self.assertIn("2300", output)
         self.assertIn("2400", output)
         with patch.object(gitgud, "now_ts", return_value=ROUND_START + 150 + 86400):
-            output = self.run_cli("--stats", "--history-window", "1")
+            output = self.run_cli("solved", "--days", "1")
         self.assertIn("Solved problems (last 1 days): 1", output)
         self.assertIsNone(self.user()["active"], "reports must not pick a problem")
 
@@ -273,7 +281,7 @@ class GitgudTests(unittest.TestCase):
         self.save_user(solved=["1694:E"], solved_problems={}, solved_scan_complete=True, stats={},
                        history={"solved": [{"key": "1694:E"}], "suggestions": [suggestion]},
                        training={"calls": 4, "history_complete": True, "submissions": {}})
-        self.run_cli("--active-only")
+        self.run_cli("show")
         user = self.user()
         self.assertEqual(user["suggestions"], [suggestion])
         for field in ("solved", "solved_problems", "solved_scan_complete", "stats", "history"):
@@ -287,26 +295,45 @@ class GitgudTests(unittest.TestCase):
         active = self.user()["active"]
         self.submissions = [submission(active, timestamp=start + 600)]
         with patch.object(gitgud, "now_ts", return_value=start + 1800):
-            output = self.run_cli("--training-stats")
+            output = self.run_cli("stats")
         user = self.user()
         self.assertIsNone(user["active"])
+        self.assertIn(f"Solved {active['contestId']}{active['index']} after 10m 0s open (including breaks)", output)
+        self.assertIn("gitgud done", output)
         self.assertIn("median 10m 0s", output)
         self.assertNotIn("2300", output)
         self.assertEqual(len(user["suggestions"]), 1)
         self.assertEqual(len(user["training"]["sessions"]), 1)
-        self.run_cli("--training-stats")
+        self.assertNotIn("Solved", self.run_cli("stats").split("Training stats")[0], "announced only once")
         self.assertEqual(len(self.user()["training"]["sessions"]), 1)
 
-    def test_give_up_picks_a_new_problem_and_force_new_replaces(self):
+    def test_give_up_and_skip_close_without_picking_and_next_avoids_the_dropped_problem(self):
+        self.problems = self.problems[:2]
+        self.save_catalog()
         self.run_cli()
-        first = self.user()["active"]["index"]
-        output = self.run_cli("--give-up")
-        self.assertIn("https://codeforces.com/contest/", output)
-        self.assertNotEqual(self.user()["active"]["index"], first)
-        self.run_cli("--force-new")
+        first = self.user()["active"]
+        output = self.run_cli("give-up")
+        self.assertIn(f"Gave up on {first['contestId']}{first['index']}", output)
+        self.assertNotIn("https://codeforces.com/contest/", output)
+        self.assertIsNone(self.user()["active"])
+        self.run_cli()
+        second = self.user()["active"]
+        self.assertNotEqual(second["index"], first["index"])
+        self.assertIn("Skipped", self.run_cli("skip"))
+        self.assertIn("No active problem to skip", self.run_cli("skip"))
+        self.assertIn("No active problem to give up", self.run_cli("give-up"))
+        self.run_cli()
+        self.assertNotEqual(self.user()["active"]["index"], second["index"])
         sessions = self.user()["training"]["sessions"]
         self.assertEqual([s["status"] for s in sessions], ["given_up", "replaced", "active"])
         self.assertEqual(len({s["id"] for s in sessions}), 3)
+
+    def test_next_keeps_the_current_problem(self):
+        self.save_user(active=self.active())
+        output = self.run_cli()
+        self.assertIn("Your current problem", output)
+        self.assertIn("1693C", output)
+        self.assertEqual(len(self.user()["training"]["sessions"]), 1)
 
     def test_duration_formats(self):
         for raw, seconds in (("45m", 2700), ("2h", 7200), ("1h30m", 5400), ("1D", 86400), ("90", 5400)):
@@ -315,26 +342,77 @@ class GitgudTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(argparse.ArgumentTypeError):
                 gitgud.parse_duration(raw)
 
-    def test_spent_is_recorded_for_the_problem_solved_or_given_up_this_run(self):
+    def test_done_needs_an_accepted_submission_and_records_time_and_feeling(self):
         start = ROUND_START + 1000
         with patch.object(gitgud, "now_ts", return_value=start):
             self.run_cli()
-        solved = self.user()["active"]
-        self.submissions = [submission(solved, timestamp=start + 7200)]
-        with patch.object(gitgud, "now_ts", return_value=start + 8000):
-            output = self.run_cli("--spent", "40m")
-        self.assertIn(f"Recorded 40m 0s of work on {solved['contestId']}{solved['index']}", output)
-        self.assertIn("https://codeforces.com/contest/", output, "a new problem is still picked")
-        with patch.object(gitgud, "now_ts", return_value=start + 9000):
-            output = self.run_cli("--give-up", "--spent", "10m")
-        self.assertIn("given up", output)
-        sessions = self.user()["training"]["sessions"]
-        self.assertEqual([s.get("spent_seconds") for s in sessions], [2400, 600, None])
-        self.assertNotIn("2300", output)
+        active = self.user()["active"]
+        name = f"{active['contestId']}{active['index']}"
+        with patch.object(gitgud, "now_ts", return_value=start + 600):
+            output = self.run_cli("done", "40m", "hard")
+        self.assertIn(f"No Accepted submission on {name} yet", output)
+        self.assertEqual(self.user()["active"]["index"], active["index"])
+        self.assertNotIn("felt", self.user()["training"]["sessions"][0])
 
-    def test_spent_cannot_be_combined_with_force_new(self):
-        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            gitgud.parse_args(["--handle", "tester", "--spent", "1h", "--force-new"])
+        self.submissions = [submission(active, timestamp=start + 7200)]
+        with patch.object(gitgud, "now_ts", return_value=start + 8000):
+            output = self.run_cli("done", "hard", "40m")
+        self.assertIn(f"Solved {name} after 2h 0m open", output)
+        self.assertIn(f"Recorded 40m 0s of work and felt hard on {name}", output)
+        self.assertNotIn("https://codeforces.com/contest/", output, "done never picks a new problem")
+        self.assertNotIn("2300", output)
+        self.assertIsNone(self.user()["active"])
+
+        with patch.object(gitgud, "now_ts", return_value=start + 9000):
+            output = self.run_cli("done", "ok")  # a later report overwrites
+            self.assertIn(f"Recorded felt ok on {name}", output)
+            self.assertIn("Not recorded", self.run_cli("done", "3h"))
+            output = self.run_cli("stats")
+        session = self.user()["training"]["sessions"][0]
+        self.assertEqual((session["spent_seconds"], session["felt"]), (2400, "ok"))
+        self.assertIn("felt ok", output)
+        self.assertIn("how solves felt (1 of 1 reported): easy 0, ok 1, hard 0", output)
+
+    def test_done_without_anything_to_report_on(self):
+        self.assertIn("No active problem", self.run_cli("done"))
+        self.assertIn("No solved or given-up problem", self.run_cli("done", "1h"))
+
+    def test_give_up_records_time_on_the_problem_given_up(self):
+        start = ROUND_START + 1000
+        with patch.object(gitgud, "now_ts", return_value=start):
+            self.run_cli()
+        with patch.object(gitgud, "now_ts", return_value=start + 9000):
+            output = self.run_cli("give-up", "1h")
+        self.assertIn("Recorded 1h 0m of work on", output)
+        self.assertIn("given up", output)
+        self.assertEqual(self.user()["training"]["sessions"][0]["spent_seconds"], 3600)
+
+    def test_old_flags_point_to_the_new_commands(self):
+        for flag, hint in (("--give-up", "gitgud give-up"), ("--training-stats", "gitgud stats"),
+                           ("--spent=1h", "gitgud done TIME")):
+            with self.subTest(flag=flag), self.assertRaises(SystemExit):
+                errors = io.StringIO()
+                try:
+                    with redirect_stderr(errors):
+                        gitgud.parse_args(["--handle", "tester", flag])
+                finally:
+                    self.assertIn(hint, errors.getvalue())
+        Path(gitgud.CONFIG_FILE).write_text("--handle tester --force-new\n")
+        with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+            gitgud.parse_args(["show"])
+        self.assertIn("gitgud skip", errors.getvalue())
+
+    def test_config_options_work_with_every_command(self):
+        Path(gitgud.CONFIG_FILE).write_text("--handle tester --smart --divs 1 --count 2\n")
+        for command in gitgud.COMMANDS:
+            with self.subTest(command=command):
+                self.assertEqual(gitgud.parse_args([command]).command, command)
+        self.assertEqual(gitgud.parse_args([]).command, "next")
+
+    def test_topics_command_prints_the_smart_profile_without_picking(self):
+        output = self.run_cli("topics")
+        self.assertIn("Topic practice priorities", output)
+        self.assertIsNone(self.user()["active"])
 
     def test_smart_mode_preserves_filters_and_hides_topics(self):
         self.problems[0]["tags"] = ["graphs"]
@@ -347,7 +425,7 @@ class GitgudTests(unittest.TestCase):
         self.assertNotIn("math", output)
         self.assertNotIn("graphs", output)
         self.assertNotIn("2300", output)
-        output = self.run_cli("--active-only", "--show-topics")
+        output = self.run_cli("show", "--show-topics")
         self.assertIn("Topics: graphs", output)
 
     def test_api_errors_exit_with_a_readable_message(self):

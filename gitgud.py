@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 
 import requests
 
+import gitgud_notes as notes
 import gitgud_training as training
 import gitgud_virtual as virtual
 
@@ -26,6 +27,10 @@ CATALOG_CACHE = os.path.join(CACHE_DIR, "catalog_cache.json")
 CATALOG_TTL_SECONDS = 24 * 60 * 60
 CONFIG_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"),
                            "gitgud", "config")
+# Practice notes are the user's own words, not a cache: they live in the data folder, so deleting
+# the caches keeps them.
+NOTES_FILE = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share"),
+                          "gitgud", "notes.json")
 
 DIVISION = re.compile(r"\bdiv\.?\s*([1-4])\b", re.IGNORECASE)
 # Rated rounds open to both divisions whose names carry no division label.
@@ -132,10 +137,6 @@ def problem_key(p):
     return f"{p['contestId']}:{p['index']}"
 
 
-def problem_url(p):
-    return f"https://codeforces.com/contest/{p['contestId']}/problem/{p['index']}"
-
-
 def contest_divisions(name):
     """Divisions a contest is for: {1}, {2}, {1, 2} for combined rounds, {3}, ..."""
     divisions = {int(d) for d in DIVISION.findall(name)}
@@ -192,7 +193,7 @@ def print_problem(p, args):
     print(problem_header(p, args.show_details))
     print(p["name"])
     print(p.get("contest", ""))
-    print(problem_url(p))
+    print(training.problem_url(p))
     if args.show_topics:
         print("Topics: " + (", ".join(p.get("tags", [])) or "unknown"))
 
@@ -296,12 +297,16 @@ COMMANDS = {
     "give-up": "close the current problem as given up",
     "skip": "drop the current problem without counting it as a give-up",
     "log": "add a problem you solved outside gitgud, so --smart learns from it",
+    "note": "record a thought on your current problem, optionally with a 0-100 confidence",
     "show": "show the current problem without picking one",
     "stats": "your gitgud sessions: times, feelings, completion rate",
     "solved": "all your Codeforces solves by year, month and rating",
     "topics": "what --smart has learned about your weak topics",
     "vc": "virtual contest reports",
+    "notes": "your practice notes and postmortems as Markdown or CSV, e.g. for an LLM",
 }
+# Commands that only use the local files and never contact Codeforces (see run_offline).
+OFFLINE_COMMANDS = ("note", "notes")
 # Flags from before the subcommands, mapped to what replaced them (for a helpful error).
 RENAMED_FLAGS = {
     "--give-up": "gitgud give-up [TIME]",
@@ -343,6 +348,14 @@ def add_common_options(ap):
     display.add_argument("--show-topics", action="store_true", help="show problem tags and topic analysis")
     display.add_argument("--no-progress", action="store_true", help="hide progress messages")
 
+    practice_notes = ap.add_argument_group("practice notes (`gitgud note` and `gitgud notes` work without these)")
+    practice_notes.add_argument("--notes", action="store_true",
+                                help="postmortem questions after `gitgud done` / `give-up`, "
+                                     "and reminders to take notes")
+    practice_notes.add_argument("--note-reminder", type=int, default=notes.DEFAULT_REMINDER_MINUTES, metavar="MIN",
+                                help="with --notes, remind you to take notes once a problem has been open MIN "
+                                     f"minutes without any (default: {notes.DEFAULT_REMINDER_MINUTES}, 0 = never)")
+
     cache = ap.add_argument_group("cache")
     cache.add_argument("--refresh-catalog", action="store_true", help="re-download the problem catalog now")
     cache.add_argument("--refresh-solved-cache", action="store_true",
@@ -374,8 +387,19 @@ def command_parser(command):
     elif command == "give-up":
         ap.add_argument("time", nargs="?", type=parse_duration, metavar="TIME",
                         help="time you actually worked on it (e.g. 2h)")
-    elif command in ("stats", "solved"):
+    elif command == "note":
+        ap.usage = '%(prog)s ["TEXT" [CONFIDENCE]] [options]'
+        ap.add_argument("note", nargs="*", metavar="TEXT",
+                        help="your thought, in quotes, then optionally how sure you are that it's right (0-100); "
+                             "without TEXT, gitgud asks for both")
+    elif command in ("stats", "solved", "notes"):
         ap.add_argument("--days", type=int, default=0, help="only the last DAYS days (default: 0 = all)")
+        if command == "notes":
+            ap.add_argument("--format", choices=("markdown", "csv"), default="markdown",
+                            help="markdown (default) or csv (one row per attempt)")
+            ap.add_argument("--max-break", type=int, default=notes.DEFAULT_MAX_BREAK_MINUTES, metavar="MIN",
+                            help="leave solves whose time open exceeds your reported working time by more than MIN "
+                                 f"minutes out of the timing statistics (default: {notes.DEFAULT_MAX_BREAK_MINUTES})")
     elif command == "vc":
         ap.add_argument("contest_id", nargs="?", type=int, metavar="CONTEST_ID",
                         help="analyze your latest virtual contest in this contest (default: your recent ones)")
@@ -411,11 +435,35 @@ def parse_args(argv=None):
         ap.error("--limit and CONTEST_ID must be positive")
     if command == "vc" and args.list and args.contest_id is not None:
         ap.error("--list shows saved reports; it doesn't take a CONTEST_ID")
+    if args.note_reminder < 0 or getattr(args, "max_break", 0) < 0:
+        ap.error("--note-reminder and --max-break must be nonnegative")
     if command in ("done", "log"):
         args.spent, args.felt = parse_report(ap, args.report)
     elif command == "give-up":
         args.spent, args.felt = args.time, None
+    elif command == "note":
+        args.text, args.confidence = parse_note(ap, args.note)
     return args
+
+
+def parse_note(ap, words):
+    """(text, confidence or None) from `gitgud note TEXT [CONFIDENCE]`; (None, None) without
+    words, so that gitgud asks for them. More words mean the note wasn't quoted: refuse rather
+    than guess which word is the confidence."""
+    if not words:
+        return None, None
+    quote = 'put the note in quotes, e.g. gitgud note "maybe greedy by deadline" 60'
+    if len(words) > 2:
+        ap.error(f"too many words: {quote}")
+    text = notes.clean(words[0])
+    if not text:
+        ap.error("the note is empty")
+    if len(words) == 1:
+        return text, None
+    try:
+        return text, notes.parse_confidence(words[1])
+    except ValueError as error:
+        ap.error(f"{error}; if it's part of the note, {quote}")
 
 
 def parse_report(ap, words):
@@ -484,7 +532,11 @@ def pick(args, tracker, unsolved, profile, suggestions):
 
 def run(args):
     """The single flow of every command: sync, close the active problem if it is finished,
-    then record / report / pick depending on `args.command`."""
+    then record / report / pick depending on `args.command`. `note` and `notes` stop early
+    (run_offline): they never contact Codeforces."""
+    if args.command in OFFLINE_COMMANDS:
+        run_offline(args)
+        return
     if args.seed is not None:
         random.seed(args.seed)
     verbose = not args.no_progress
@@ -522,13 +574,29 @@ def run(args):
     elif close_as and not active:
         print(f"No active problem to {'give up' if command == 'give-up' else 'skip'}.")
 
-    if command == "done" and active:
+    # `done` reports on the last solved or given-up problem even when a new one is active (plain
+    # `gitgud` picks one in the run that notices an AC), until you submit to the new one: then
+    # `done` must mean that one, which has no Accepted yet.
+    previous = None
+    if command == "done":
+        previous = tracker.last_closed(("solved", "given_up"))
+        if active and (tracker.ensure_session(active) or {}).get("attempts"):
+            previous = None
+    # With --notes, done / give-up end with a postmortem on the problem they report on.
+    postmortem = None
+    if args.notes and command in ("done", "give-up") and notes.interactive():
+        postmortem = closed if command == "give-up" else previous
+        if postmortem and postmortem["status"] not in ("solved", "given_up"):
+            postmortem = None
+    reported = command in ("done", "give-up") and (args.spent is not None or args.felt is not None)
+
+    if command == "done" and active and not (previous and (reported or postmortem)):
         print(f"No Accepted submission on {active['contestId']}{active['index']} yet. "
               "Submit it on Codeforces, then run `gitgud done` again.")
-    elif command in ("done", "give-up") and (args.spent is not None or args.felt is not None):
+    elif reported:
         if command == "done" or closed:
             print(tracker.record_report(args.spent, args.felt))
-    elif command == "done" and not closed:
+    elif command == "done" and not closed and not postmortem:
         print("No active problem; run `gitgud` for one.")
 
     unsolved = [p for p in build_candidates(problemset, contest_by_id, args) if identify(p) not in solved]
@@ -539,6 +607,9 @@ def run(args):
         if active:
             print("Your current problem (solve it, or run `gitgud give-up` / `gitgud skip`):")
             print_problem(active, args)
+            reminder = args.notes and open_notebook(args.handle)[1].reminder(active, tracker.now, args.note_reminder)
+            if reminder:
+                print(reminder)
         else:
             active = pick(args, tracker, unsolved, profile, user["suggestions"])
     elif command == "show":
@@ -564,6 +635,62 @@ def run(args):
 
     user["active"] = active
     training.save_json(USER_CACHE, cache)
+    if postmortem:
+        run_postmortem(args.handle, postmortem)
+
+
+def open_notebook(handle):
+    """(the whole notes file, the Notebook of `handle` in it); save the former with save_json."""
+    store = notes.load_store(NOTES_FILE)
+    return store, notes.Notebook(store.setdefault(handle.lower(), {}))
+
+
+def run_postmortem(handle, session):
+    """Ask the postmortem questions on `session` and save the answers. Runs after the cache is
+    saved, so time spent thinking about an answer can't hold back the rest of the run."""
+    store, notebook = open_notebook(handle)
+    answers = notes.ask_postmortem(session, notebook.sessions.get(session["id"]))
+    if notebook.record_postmortem(session, answers):
+        training.save_json(NOTES_FILE, store)
+        print("Postmortem saved; `gitgud notes` shows it.")
+
+
+def run_offline(args):
+    """`note` and `notes`: they read the caches as the last run saved them and never contact
+    Codeforces, so a note is instant (and works offline) and an export prints only the report."""
+    user = load_json(USER_CACHE).get(args.handle.lower(), {})
+    store, notebook = open_notebook(args.handle)
+    if args.command == "note":
+        add_note(args, user.get("active"), store, notebook)
+        return
+    contest_by_id = {c["id"]: c for c in load_json(CATALOG_CACHE).get("contests", [])}
+    tracker = training.Tracker(user.get("training", {}), [], contest_by_id,
+                               lambda p: problem_identity(p, contest_by_id), now_ts())
+    found = notes.attempts(notebook, tracker, args.days)
+    if args.format == "csv":
+        notes.print_csv(found, args.max_break, args.show_details, args.show_topics)
+    else:
+        notes.print_markdown(found, tracker.now, args.days, args.max_break, args.show_details, args.show_topics)
+
+
+def add_note(args, active, store, notebook):
+    """`gitgud note`: add a note to the active problem as the cache has it, asking for the text
+    when none was given."""
+    if not active or not active.get("session_id") or not isinstance(active.get("picked_at"), int):
+        print("No active problem to take notes on; run `gitgud` to get one.")
+        return
+    text, confidence = args.text, args.confidence
+    if text is None:
+        try:
+            text, confidence = notes.ask_note()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            text = ""
+        if not text:
+            print("Nothing recorded.")
+            return
+    print(notebook.add(active, text, confidence, now_ts()))
+    training.save_json(NOTES_FILE, store)
 
 
 def main(argv=None):

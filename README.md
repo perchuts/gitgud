@@ -9,6 +9,7 @@ solve it. Along the way it tracks how your practice goes.
 - **No spoilers by default**: ratings, solve counts and tags stay hidden unless you ask for them.
 - **Practice log**: how long each problem took you, how hard it felt, give-ups, and topics you struggle with.
 - **Smart mode**: optionally favors topics where you've done worse than usual.
+- **Practice notes**: optionally write down your thoughts while you solve, then review them yourself or with an LLM.
 - **Virtual contest reports**: rebuilds your score and estimates your performance rating.
 
 ```
@@ -61,8 +62,10 @@ prints a report, so you can always run them without a new problem showing up.
 | `gitgud give-up [TIME]` | Closes the current problem as a give-up, optionally with the time you worked on it. |
 | `gitgud skip` | Drops the current problem without counting it as a give-up. |
 | `gitgud log PROBLEM [TIME] [FEEL]` | Adds a problem you solved outside gitgud (see below). |
+| `gitgud note "TEXT" [CONFIDENCE]` | Writes down a thought on the current problem, see [Practice notes](#practice-notes). |
 | `gitgud show` | Shows the current problem without ever picking one. |
 | `gitgud stats` / `solved` / `topics` / `vc` | Reports, see [Stats](#stats) and [Virtual contest reports](#virtual-contest-reports). |
+| `gitgud notes` | Your practice notes as a report, see [Practice notes](#practice-notes). |
 
 After a give-up or skip, the next `gitgud` won't suggest that problem again right away.
 
@@ -84,9 +87,10 @@ gitgud give-up 2h        # give up, recording 2h of work
 - `TIME` is `45m`, `2h`, `1h30m`, `1d`, or a bare number of minutes (`90`). It can't be
   longer than the time since the problem was suggested.
 - `FEEL` is `easy`, `ok` or `hard`.
-- If you have no Accepted yet, `done` says so and records nothing.
-- Otherwise it applies to your latest solved or given-up problem, so you can report later.
-  Reporting again overwrites what you reported before.
+- It applies to your latest solved or given-up problem, so you can report later, even after
+  plain `gitgud` has given you the next problem. Reporting again overwrites what you reported before.
+- Once you have submitted to your current problem, `done` is about that one: until it has an
+  Accepted, `done` says so and records nothing.
 
 ### Logging a problem you solved on your own
 
@@ -179,6 +183,63 @@ gitgud solved --days 30   # only the last 30 days (works for stats too)
 - `gitgud solved` counts every problem you've solved on Codeforces. Problems shared between
   divisions are counted once.
 
+## Practice notes
+
+You can write down your thought process while you solve, then review it yourself or with an
+LLM: how early you found the idea, how well your confidence matched reality, what kept you stuck.
+
+```bash
+gitgud note "maybe greedy by increasing deadline" 60   # a thought, and how sure you are (0-100)
+gitgud note "found a counterexample for n=4"           # the confidence is optional
+gitgud note                                            # asks for both
+gitgud notes --days 30 > review.md                     # the report, see below
+```
+
+- A note goes to your current problem with the time since it was suggested, breaks included.
+  You never type a time.
+- Write anything: ideas, obstacles, counterexamples, questions, changes of direction. There are
+  no categories. Put the note in quotes so the shell leaves it alone.
+- `gitgud note` and `gitgud notes` don't contact Codeforces, so they're instant and work offline.
+  The report shows your submissions as of your last other gitgud command.
+
+### Notes mode
+
+Add `--notes` to your config file for two more things. Without it, nothing else changes.
+
+- Plain `gitgud` reminds you to write a note once your problem has been open 15 minutes
+  without one (`--note-reminder MIN`, `0` = never).
+- `gitgud done` and `gitgud give-up` end with a short postmortem in the terminal. It lists your
+  notes, then asks three questions. Press Enter to skip any of them:
+  1. Which note first contained the core idea of your solution? (Not after a give-up.)
+  2. Which conjectures (notes with a confidence) were correct or incorrect? `1- 3+` marks
+     note 1 incorrect and note 3 correct. An idea you dropped or never checked can stay ungraded.
+  3. What could you have noticed or asked yourself earlier? After a give-up: what was blocking
+     your progress?
+
+  Run `gitgud done` again to change your answers: Enter keeps an answer, `-` clears it, and
+  `2?` ungrades note 2.
+
+### The report
+
+`gitgud notes` prints Markdown you can paste into an LLM conversation. `--format csv` gives one
+row per attempt instead, with the timeline as JSON in the `checkpoints` column.
+
+- The summary counts your attempts with notes and how often your first submission was accepted.
+  It shows your confidence calibration: for each confidence range, how many graded conjectures
+  there are, your average confidence, and how many were right. Then the median minutes to the
+  core idea, the first submission and the AC, broken down by rating with `--show-details`.
+- Then every attempt, oldest first: the result, time open and the time you reported, how it
+  felt, and a timeline of your notes and submissions. Below it: when the core idea first showed
+  up, minutes from idea to first submission and from first submission to AC, and your lesson.
+
+Minutes count from the suggestion and include breaks. gitgud doesn't guess where your breaks
+were. Instead, the timing statistics only use solves whose time open is within 5 minutes of the
+time you reported with `gitgud done TIME` (`--max-break MIN`), and say how many they left out.
+Every attempt still appears in the list.
+
+Ratings and tags only appear with `--show-details` / `--show-topics`, as everywhere else. Notes
+don't affect `--smart`.
+
 ## Virtual contest reports
 
 Do a virtual contest on Codeforces as usual, then:
@@ -230,6 +291,8 @@ Those now fail with a message naming the command that replaced them.
   - `contest_analysis/`: standings for virtual contest reports, which never change once a contest is over.
 
   Delete the folder to start from scratch.
+- **Practice notes** live in `~/.local/share/gitgud/notes.json`, not with the caches: they're your
+  own words and can't be downloaded again, so deleting `~/.cache/gitgud/` keeps them.
 - **Shared Div. 1/Div. 2 problems** are matched by identical title in rounds with the
   same start time and the same name apart from the division label.
 

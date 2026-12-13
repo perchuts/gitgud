@@ -2,34 +2,43 @@
 
 CLI training buddy for Codeforces: keeps one **active problem** (unsolved, matching the user's
 filters) until it's Accepted, logs practice sessions, can bias picks toward weak topics
-(`--smart`) and rebuilds virtual contests into a score + estimated performance.
+(`--smart`), keeps opt-in practice notes with postmortems (`--notes`, `gitgud note` / `notes`)
+and rebuilds virtual contests into a score + estimated performance.
 User docs: README.md. Only dependency: `requests`.
 
 ## Run / test
 - Run: `python3 gitgud.py [COMMAND] --handle H [options]` (commands in `COMMANDS`: next (default),
-  done, give-up, skip, log, show, stats, solved, topics, vc; the command must come first). Defaults come
+  done, give-up, skip, log, note, show, stats, solved, topics, vc, notes; the command must come first). Defaults come
   from `~/.config/gitgud/config` (options written as on the command line; CLI options override them).
-  Only `next` ever picks a problem; every other command records or reports.
+  Only `next` ever picks a problem; every other command records or reports. `note` and `notes`
+  (`OFFLINE_COMMANDS`) never contact Codeforces: they read the caches as the last run saved them.
 - Tests: `python3 -m unittest` — mocked API, temp caches, no network. Keep it that way.
-- Don't touch the user's real caches in `~/.cache/gitgud/` while experimenting; tests patch
-  the cache paths, and so should any manual experiment.
+- Don't touch the user's real caches in `~/.cache/gitgud/` or notes in `~/.local/share/gitgud/`
+  while experimenting; tests patch those paths (`USER_CACHE`, `CATALOG_CACHE`, `CONFIG_FILE`,
+  `NOTES_FILE`), and so should any manual experiment. Prompts call `input()` at call time, so
+  tests patch `builtins.input` and `gitgud_notes.interactive`.
 - Codeforces API: max ~1 request / 2 s (`API_REQUEST_INTERVAL_SECONDS`), public, no key.
 
 ## Layout
 ```
 gitgud.py            CLI + orchestration: API calls (get_json), catalog cache, incremental
                      submission sync, candidate filtering, division parsing, problem identity,
-                     picking, `solved` output. run() is the single flow every command goes through.
+                     picking, `solved` output. run() is the single flow every command goes through
+                     (`note` / `notes` leave it early, in run_offline, before any sync).
 gitgud_training.py   Tracker: the stored submission log, practice sessions (active problem
-                     lifecycle, `done` reports, closing messages), `stats`, --smart topic
+                     lifecycle, `done` reports, closing messages, session_submissions), `stats`, --smart topic
                      profile + weighted choice, save_json (atomic writes), shared helpers (attempt_summary, attempt_loss,
-                     labels). --smart tuning constants are at the top of the file.
+                     labels, problem_url). --smart tuning constants are at the top of the file.
+gitgud_notes.py      Practice notes: Notebook (notes per session, reminder, storing postmortem
+                     answers), the postmortem / note prompts, the `notes` report (Markdown, CSV)
+                     with calibration and timing statistics. Its defaults are at the top of the file.
 gitgud_virtual.py    Virtual contest reports: score reconstruction (CF / ICPC), scoring
                      validation, Elo expected-rank inversion for performance, report printing.
-test_gitgud.py       CLI-level behaviour (picking, filters, identity, config, caches).
+test_gitgud.py       CLI-level behaviour (picking, filters, identity, config, caches, notes commands).
 test_training.py     Tracker sessions, --smart profile, virtual reports.
+test_notes.py        Notes, postmortems and the notes report, on sessions played through Tracker.
 ```
-Dependency direction: gitgud.py -> gitgud_training.py <- gitgud_virtual.py. The API function is
+Dependency direction: gitgud.py -> gitgud_notes.py -> gitgud_training.py <- gitgud_virtual.py. The API function is
 passed into gitgud_virtual (not imported) so tests can mock it.
 
 ## Data (JSON caches in ~/.cache/gitgud/)
@@ -44,6 +53,12 @@ passed into gitgud_virtual (not imported) so tests can mock it.
 - `contest_analysis/`: standings / rating changes of finished contests (immutable, cached forever).
 - Schema changes: old fields are dropped in `load_user` (`OBSOLETE_*_FIELDS`); add to those
   lists instead of breaking existing caches. Always write through `save_json` (atomic).
+- `~/.local/share/gitgud/notes.json` (`NOTES_FILE`, `$XDG_DATA_HOME`) is **not a cache**: it holds
+  the user's own words. Per handle: `sessions` = {session id: entry}; an entry has a copy of the
+  problem + `started_at` (readable even if the caches are deleted), `notes` (text, confidence or
+  null, `at`, `elapsed_seconds` since the suggestion, `correct` true / false / null = ungraded) and
+  postmortem answers (`core_note` = 1-based note number, `lesson` after a solve, `blocker` after a
+  give-up). `load_store` raises on an unreadable file instead of starting over; keep it that way.
 
 ## Invariants (decided behaviour — tests guard most of them)
 - **No spoilers by default**: rating, solve count and tags appear only with `--show-details` /
@@ -58,8 +73,10 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   logged (= `gitgud log PROBLEM`: solved outside gitgud; started_at/ended_at = first submission /
   first AC, no `elapsed_seconds`, `spent_seconds` uncapped; counts as a solve in --smart but not in
   `stats` totals or `gitgud done`; refused for gitgud-solved or contest/virtual-attempted problems).
-  Solves are detected from synced submissions (first solo AC), never assumed: `gitgud done` refuses
-  while there is no AC. A run that closes the active problem says so (`closing_message`). Two times, never mixed:
+  Solves are detected from synced submissions (first solo AC), never assumed. `gitgud done` reports on
+  the latest solved or given-up session, even when a new problem is active (plain `gitgud` picks one in
+  the run that notices an AC), until the user submits to the active problem: from then on `done` means
+  that one and refuses while it has no AC. A run that closes the active problem says so (`closing_message`). Two times, never mixed:
   "time open" = suggestion to first AC **including breaks** (say so wherever it is shown;
   don't call it "wall clock"), and `spent_seconds` = the user's own estimate via `gitgud done TIME`
   (applies to the latest solved or given-up session, at most its time open). Reported time and
@@ -72,6 +89,15 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   validated against official results, >= 20 rated opponents, finished, nothing pending).
   Otherwise say "unavailable" and why. Prior exposure to a problem is always flagged.
 - Upsolves never turn a contest/virtual failure into a success.
+- **Practice notes are opt-in**: without `--notes`, no command asks anything or prints anything new
+  (`note` / `notes` work either way). Note times are always automatic; never ask the user for a time.
+  The postmortem (after `done` / `give-up`, on the session `done` reports on) runs only when stdin and
+  stdout are terminals, after the cache is saved; Enter skips a question and keeps an earlier
+  answer, `-` clears one. The report counts whole minutes since the suggestion (breaks included) and
+  every interval is a difference of minute marks, so it agrees with the timeline; never negative (a
+  core idea written after the first submission is reported as such). Timing statistics only use
+  solves whose time open is within `--max-break` of the reported time; breaks are never guessed or
+  spread over the timeline, and every attempt stays in the detailed list. Notes don't feed --smart.
 - Progress messages go to stderr (`progress()`), results to stdout; API errors exit with a
   readable message, not a traceback.
 
@@ -84,7 +110,8 @@ The user wants this codebase easy for the next agent to navigate. With every cha
   `attempt_summary`, `identify`, `save_json`, `duration_label`, etc.
 - Name constants instead of burying magic numbers. The --smart tuning knobs (losses, recency
   half-life, rating band width, re-suggestion cooldown, boost) live at the top of
-  gitgud_training.py, each with a comment saying what it does; change behaviour there.
+  gitgud_training.py, each with a comment saying what it does; change behaviour there. The notes
+  defaults (reminder minutes, max break, confidence buckets) live at the top of gitgud_notes.py.
 - Update this file and README.md in the same change that makes them stale.
 - Add a test for every behaviour change or bug fix; tests must stay offline.
 

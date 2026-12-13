@@ -1,5 +1,6 @@
 import argparse
 import copy
+import csv
 import io
 import json
 import tempfile
@@ -9,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import gitgud
+import gitgud_notes
 
 
 ROUND_START = 1655390100
@@ -40,6 +42,7 @@ class GitgudTests(unittest.TestCase):
             ("USER_CACHE", str(self.cache_path)),
             ("CATALOG_CACHE", str(self.catalog_path)),
             ("CONFIG_FILE", str(Path(directory.name) / "config")),
+            ("NOTES_FILE", str(Path(directory.name) / "data" / "notes.json")),
         ):
             patcher = patch.object(gitgud, name, value)
             patcher.start()
@@ -452,6 +455,196 @@ class GitgudTests(unittest.TestCase):
             self.run_cli()
         self.assertIn("not found", str(raised.exception.code))
         self.assertFalse(self.cache_path.exists(), "a failed run must not write the cache")
+
+    # --- practice notes ---
+
+    def notes_file(self):
+        return json.loads(Path(gitgud.NOTES_FILE).read_text())["tester"]["sessions"]
+
+    def run_at(self, minutes, *args):
+        """run_cli with the clock `minutes` after ROUND_START (when self.active() was picked)."""
+        with patch.object(gitgud, "now_ts", return_value=ROUND_START + minutes * 60):
+            return self.run_cli(*args)
+
+    def start_active(self):
+        """Make 1693C (picked at ROUND_START) the active problem and give it its session."""
+        self.save_user(active=self.active())
+        self.run_at(1, "show")
+        return self.user()["active"]["session_id"]
+
+    def test_note_is_recorded_offline_on_the_active_problem_with_automatic_times(self):
+        session_id = self.start_active()
+        cache = self.cache_path.read_bytes()
+        self.api.reset_mock()
+        with patch.object(gitgud, "now_ts", return_value=ROUND_START + 500):
+            output = self.run_cli("note", "Maybe greedy  by\ndeadline", "60%")
+        self.assertEqual(output, "Note 1 on 1693C at 8m (60% confident).\n")
+        self.assertEqual(self.run_at(15, "note", "Found counterexample for n=4"), "Note 2 on 1693C at 15m.\n")
+        self.api.assert_not_called()
+        self.assertEqual(self.cache_path.read_bytes(), cache, "a note never touches the caches")
+        entry = self.notes_file()[session_id]
+        self.assertEqual(entry["notes"], [
+            {"text": "Maybe greedy by deadline", "confidence": 60, "at": ROUND_START + 500,
+             "elapsed_seconds": 500, "correct": None},
+            {"text": "Found counterexample for n=4", "confidence": None, "at": ROUND_START + 900,
+             "elapsed_seconds": 900, "correct": None},
+        ])
+        self.assertEqual((entry["started_at"], entry["problem"]["contestId"]), (ROUND_START, 1693))
+
+    def test_note_needs_an_active_problem_and_one_quoted_text(self):
+        self.assertIn("No active problem to take notes on", self.run_cli("note", "an idea"))
+        self.assertFalse(Path(gitgud.NOTES_FILE).exists())
+        for args in (("note", "maybe", "greedy", "60"), ("note", "idea", "150"), ("note", "idea", "high"),
+                     ("note", " "), ("--note-reminder", "-1"), ("notes", "--max-break", "-1"),
+                     ("notes", "--format", "pdf")):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                self.run_cli(*args)
+
+    def test_note_without_text_asks_for_it(self):
+        session_id = self.start_active()
+        with patch("builtins.input", side_effect=["  DP over subsets ", "abc", "70"]):
+            output = self.run_at(20, "note")
+        self.assertIn("'abc' is not a confidence", output)
+        self.assertIn("Note 1 on 1693C at 20m (70% confident).", output)
+        with patch("builtins.input", side_effect=["second idea", ""]):
+            self.run_at(21, "note")
+        with patch("builtins.input", side_effect=[""]):
+            self.assertIn("Nothing recorded.", self.run_at(22, "note"))
+        self.assertEqual([(n["text"], n["confidence"]) for n in self.notes_file()[session_id]["notes"]],
+                         [("DP over subsets", 70), ("second idea", None)])
+
+    def test_notes_mode_reminds_you_on_plain_gitgud_until_your_first_note(self):
+        self.start_active()
+        self.assertIn("23 min in. Run `gitgud note` to record your thoughts.", self.run_at(23, "--notes"))
+        for minutes, args in ((23, ()), (10, ("--notes",)), (23, ("--notes", "--note-reminder", "0")),
+                              (23, ("--notes", "--note-reminder", "30")), (23, ("show", "--notes"))):
+            with self.subTest(minutes=minutes, args=args):
+                self.assertNotIn("gitgud note", self.run_at(minutes, *args))
+        Path(gitgud.CONFIG_FILE).write_text("--handle tester --notes --note-reminder 20\n")
+        self.assertIn("21 min in.", self.run_at(21))
+        self.run_at(22, "note", "first thought")
+        self.assertNotIn("gitgud note", self.run_at(40))
+
+    def test_done_with_notes_asks_a_postmortem_that_rerunning_done_edits(self):
+        session_id = self.start_active()
+        self.run_at(5, "note", "greedy by deadline", "40")
+        self.run_at(20, "note", "dp on prefixes", "80")
+        self.submissions = [submission(problem(1694, "E"), ROUND_START + 1800)]  # AC on the Div. 2 copy
+        with patch.object(gitgud_notes, "interactive", return_value=True), \
+                patch("builtins.input", side_effect=["2", "1- 2+", "look at prefixes first"]) as asked:
+            output = self.run_at(60, "done", "30m", "--notes")
+        self.assertIn("Recorded 30m 0s of work on 1693C", output)
+        self.assertIn("  1. [5m, 40%] greedy by deadline\n  2. [20m, 80%] dp on prefixes\n", output)
+        self.assertIn("Postmortem saved", output)
+        self.assertEqual([call.args[0].split("?")[0] for call in asked.call_args_list], [
+            "Which note first contained the core idea of your solution",
+            "Which conjectures were correct or incorrect",
+            "What could you have noticed or asked yourself earlier"])
+        entry = self.notes_file()[session_id]
+        self.assertEqual((entry["core_note"], entry["lesson"]), (2, "look at prefixes first"))
+        self.assertEqual([n["correct"] for n in entry["notes"]], [False, True])
+
+        with patch.object(gitgud_notes, "interactive", return_value=True), \
+                patch("builtins.input", side_effect=["", "2?", "-"]):
+            output = self.run_at(61, "done", "--notes")
+        self.assertIn("  2. [20m, 80%, correct] dp on prefixes (core idea)", output)
+        self.assertNotIn("No active problem", output)
+        entry = self.notes_file()[session_id]
+        self.assertEqual(entry["core_note"], 2, "Enter keeps an earlier answer")
+        self.assertNotIn("lesson", entry, "- clears it")
+        self.assertEqual([n["correct"] for n in entry["notes"]], [False, None])
+
+    def test_give_up_with_notes_asks_what_blocked_you_instead_of_the_core_idea(self):
+        session_id = self.start_active()
+        self.run_at(10, "note", "maybe flows", "30")
+        with patch.object(gitgud_notes, "interactive", return_value=True), \
+                patch("builtins.input", side_effect=["1-", "no idea how to bound the answer"]) as asked:
+            output = self.run_at(90, "give-up", "1h", "--notes")
+        self.assertIn("Gave up on 1693C", output)
+        self.assertIn("Recorded 1h 0m of work on 1693C", output)
+        self.assertEqual([call.args[0].split("?")[0] for call in asked.call_args_list],
+                         ["Which conjectures were correct or incorrect", "What was blocking your progress"])
+        entry = self.notes_file()[session_id]
+        self.assertEqual(entry["blocker"], "no idea how to bound the answer")
+        self.assertEqual(entry["notes"][0]["correct"], False)
+        self.assertNotIn("core_note", entry)
+
+    def test_without_notes_mode_or_a_terminal_nothing_is_asked_or_stored(self):
+        self.save_user(active=self.active())
+        self.assertNotIn("gitgud note", self.run_at(60))
+        self.submissions = [submission(problem(1693, "C"), ROUND_START + 600)]
+        with patch.object(gitgud_notes, "interactive", return_value=True), \
+                patch("builtins.input", side_effect=AssertionError("nothing may be asked")):
+            output = self.run_at(70, "done", "5m")
+        self.assertEqual(output, "Solved 1693C after 10m 0s open (including breaks). Nice!\n"
+                                 f"Recorded 5m 0s of work on 1693C ({TITLE}, solved).\n")
+        with patch("builtins.input", side_effect=AssertionError("nothing may be asked")):
+            # --notes, but stdout is not a terminal: done behaves as without --notes
+            self.assertEqual(self.run_at(71, "done", "--notes"), "No active problem; run `gitgud` for one.\n")
+        self.assertFalse(Path(gitgud.NOTES_FILE).exists())
+
+    def test_done_reaches_the_last_solve_until_the_next_problem_has_submissions(self):
+        self.problems = self.problems[:2]
+        self.save_catalog()
+        self.save_user(active=self.active())
+        self.submissions = [submission(problem(1693, "C"), ROUND_START + 3600)]
+        output = self.run_at(120)  # notices the AC and picks the next problem in the same run
+        self.assertIn("Solved 1693C", output)
+        self.assertEqual(self.user()["active"]["index"], "A")
+        output = self.run_at(121, "done", "40m", "hard")
+        self.assertEqual(output, f"Recorded 40m 0s of work and felt hard on 1693C ({TITLE}, solved).\n")
+        self.assertEqual(self.user()["active"]["index"], "A", "the next problem stays active")
+        with patch.object(gitgud_notes, "interactive", return_value=True), \
+                patch("builtins.input", side_effect=["read the constraints first"]):
+            self.assertIn(f"Postmortem for 1693C ({TITLE}, solved)", self.run_at(122, "done", "--notes"))
+        solved = self.user()["training"]["sessions"][0]
+        self.assertEqual((solved["spent_seconds"], solved["felt"]), (2400, "hard"))
+        self.assertEqual(self.notes_file()[solved["id"]]["lesson"], "read the constraints first")
+
+        self.submissions.insert(0, submission(problem(1700, "A", "Another task"), ROUND_START + 7400, "WRONG_ANSWER"))
+        output = self.run_at(125, "done", "10m")
+        self.assertIn("No Accepted submission on 1700A yet", output)
+        self.assertEqual(self.user()["training"]["sessions"][0]["spent_seconds"], 2400, "nothing recorded")
+
+    def test_each_attempt_at_a_problem_keeps_its_own_notes(self):
+        self.problems = self.problems[:1]
+        self.save_catalog()
+        for attempt in ("first try", "second try"):
+            self.run_cli()  # after a give-up, the only problem is picked again
+            self.run_cli("note", attempt)
+            self.run_cli("give-up")
+        sessions = self.user()["training"]["sessions"]
+        self.assertEqual([s["status"] for s in sessions], ["given_up", "given_up"])
+        stored = self.notes_file()
+        self.assertEqual([[n["text"] for n in stored[s["id"]]["notes"]] for s in sessions],
+                         [["first try"], ["second try"]])
+        self.assertEqual(self.run_cli("notes").count(f"### 1693C — {TITLE}"), 2)
+
+    def test_notes_export_is_offline_and_prints_only_the_report(self):
+        self.start_active()
+        self.run_at(5, "note", "idea", "50")
+        self.api.reset_mock()
+        output, errors = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(errors):
+            gitgud.main(["notes", "--handle", "tester"])  # progress messages left on
+        self.assertEqual(errors.getvalue(), "")
+        self.assertTrue(output.getvalue().startswith("# gitgud practice notes\n"))
+        self.assertNotIn("2300", output.getvalue())
+        rows = list(csv.DictReader(io.StringIO(self.run_cli("notes", "--format", "csv", "--days", "30",
+                                                            "--show-details"))))
+        self.api.assert_not_called()
+        self.assertEqual([(row["problem"], row["status"], row["rating"]) for row in rows],
+                         [("1693C", "active", "2300")])
+        self.assertEqual(json.loads(rows[0]["checkpoints"])[0]["text"], "idea")
+
+    def test_an_unreadable_notes_file_is_reported_and_never_overwritten(self):
+        self.start_active()
+        Path(gitgud.NOTES_FILE).parent.mkdir(parents=True, exist_ok=True)
+        Path(gitgud.NOTES_FILE).write_text("{not json")
+        with self.assertRaises(SystemExit) as raised:
+            self.run_cli("note", "idea")
+        self.assertIn("can't read your notes", str(raised.exception.code))
+        self.assertEqual(Path(gitgud.NOTES_FILE).read_text(), "{not json")
 
 
 class ApiTests(unittest.TestCase):

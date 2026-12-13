@@ -95,6 +95,10 @@ def key(problem):
     return f"{problem['contestId']}:{problem['index']}"
 
 
+def problem_url(p):
+    return f"https://codeforces.com/contest/{p['contestId']}/problem/{p['index']}"
+
+
 def solo(submission):
     author = submission.get("author", {})
     return not author.get("teamId") and len(author.get("members", [])) <= 1
@@ -216,19 +220,33 @@ class Tracker:
         self.data["sessions"].append(session)
         return session
 
+    def submissions_by_problem(self):
+        """Solo submissions grouped by problem identity (both divisions' copies together).
+        Team submissions are left out: they never count as personal attempts."""
+        groups = defaultdict(list)
+        for s in self.data["submissions"].values():
+            if solo(s):
+                groups[self.identify(s["problem"])].append(s)
+        return groups
+
+    def session_submissions(self, session, by_problem=None):
+        """A session's solo submissions, oldest first: those to its problem from the suggestion
+        until the session ended (until now while it is active). Pass submissions_by_problem()
+        as `by_problem` when looking at many sessions, so it is computed once."""
+        if by_problem is None:
+            by_problem = self.submissions_by_problem()
+        end = session.get("ended_at", self.now)
+        return sorted((s for s in by_problem.get(self.identify(session["problem"]), [])
+                       if session["started_at"] <= s["creationTimeSeconds"] <= end),
+                      key=lambda s: (s["creationTimeSeconds"], s.get("id", 0)))
+
     def update_active(self, active, already_solved=False, close_as=None):
         """Refresh the active problem's session from synced submissions; close it when solved,
         or as `close_as` (given_up / replaced). Returns the session if this call closed it."""
         session = self.ensure_session(active)
         if session is None or session["status"] != "active":
             return None
-        identity = self.identify(session["problem"])
-        matching = [
-            s for s in self.data["submissions"].values()
-            if self.identify(s["problem"]) == identity and solo(s)
-            and session["started_at"] <= s["creationTimeSeconds"] <= self.now
-        ]
-        summary = attempt_summary(matching)
+        summary = attempt_summary(self.session_submissions(session))
         session.update(summary)
         if summary["solved_at"] is not None:
             session.update(status="solved", ended_at=summary["solved_at"],

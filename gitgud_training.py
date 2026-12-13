@@ -211,12 +211,15 @@ class Tracker:
         for session in self.data["sessions"]:
             if session["id"] == session_id:
                 return session
+        problem = self.enrich(active)
         session = {
             "id": session_id,
-            "problem": self.enrich(active),
+            "problem": problem,
             "started_at": active["picked_at"],
             "status": "active",
         }
+        if problem.get("profile"):  # the config profile that picked it; see gitgud.pick
+            session["profile"] = problem.pop("profile")
         self.data["sessions"].append(session)
         return session
 
@@ -375,8 +378,9 @@ class Tracker:
             if "spent_seconds" in s:
                 timing = f"{duration_label(s['spent_seconds'])} reported ({timing})"
             felt = f" | felt {s['felt']}" if "felt" in s else ""
+            profile = f" | profile {s['profile']}" if s.get("profile") else ""
             print(f"    {p['contestId']}{p['index']}: {s['status']} | {timing}"
-                  f" | submissions={s.get('attempts', 0)}{felt}{details}")
+                  f" | submissions={s.get('attempts', 0)}{felt}{profile}{details}")
         if not sessions:
             print("    no tracked sessions yet; request a problem to start one")
 

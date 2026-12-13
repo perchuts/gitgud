@@ -10,6 +10,8 @@ User docs: README.md. Only dependency: `requests`.
 - Run: `python3 gitgud.py [COMMAND] --handle H [options]` (commands in `COMMANDS`: next (default),
   done, give-up, skip, log, note, show, stats, solved, topics, vc, notes; the command must come first). Defaults come
   from `~/.config/gitgud/config` (options written as on the command line; CLI options override them).
+  `[name]` lines start profiles: their options are appended after the top part only with
+  `--profile name` (from the CLI, else from the top part; `read_config` / `config_args`).
   Only `next` ever picks a problem; every other command records or reports. `note` and `notes`
   (`OFFLINE_COMMANDS`) never contact Codeforces: they read the caches as the last run saved them.
 - Tests: `python3 -m unittest` — mocked API, temp caches, no network. Keep it that way.
@@ -47,7 +49,8 @@ passed into gitgud_virtual (not imported) so tests can mock it.
 - `solved_cache.json`: per handle (lowercased): `last_checked` (newest submission time seen,
   drives incremental sync), `active` (current problem + `picked_at`, `session_id`),
   `suggestions` (recent picks), `training` = Tracker data: `submissions` (by id, trimmed fields),
-  `sessions` (optional `spent_seconds` = user-reported working time and `felt` = easy/ok/hard,
+  `sessions` (optional `profile` = the config profile that picked it, also on `active` and
+  `suggestions`; optional `spent_seconds` = user-reported working time and `felt` = easy/ok/hard,
   both from `gitgud done` / `gitgud give-up TIME` / `gitgud log`),
   `virtual_reports`, `baseline`.
 - `contest_analysis/`: standings / rating changes of finished contests (immutable, cached forever).
@@ -55,7 +58,7 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   lists instead of breaking existing caches. Always write through `save_json` (atomic).
 - `~/.local/share/gitgud/notes.json` (`NOTES_FILE`, `$XDG_DATA_HOME`) is **not a cache**: it holds
   the user's own words. Per handle: `sessions` = {session id: entry}; an entry has a copy of the
-  problem + `started_at` (readable even if the caches are deleted), `notes` (text, confidence or
+  problem + `started_at` + optional `profile` (readable even if the caches are deleted), `notes` (text, confidence or
   null, `at`, `elapsed_seconds` since the suggestion, `correct` true / false / null = ungraded) and
   postmortem answers (`core_note` = 1-based note number, `lesson` after a solve, `blocker` after a
   give-up). `load_store` raises on an unreadable file instead of starting over; keep it that way.
@@ -67,8 +70,12 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   (`problem_identity`: same title, same start time, round names equal apart from the division
   label). Use `tracker.identify` / `identify(p)` for every "is this the same problem" check,
   never raw `contestId:index`.
-- Divisions: combined rounds (Div.1+2, Global, Hello/Good Bye, think-cell, unlabeled
-  "Codeforces Round") count as both 1 and 2; Educational counts as 2.
+- Divisions: `--divs` takes 1-4, educational, combined; each contest has one category
+  (`round_categories`): Educational -> educational, open to both 1 and 2 (Div.1+2, Global,
+  Hello/Good Bye, think-cell, unlabeled "Codeforces Round") -> combined, else its division(s).
+  So `--divs 1` is plain Div. 1 only. `contest_divisions` (raw labels) is still the building block.
+- One active problem per handle, whatever the profile; `next` flags an active problem outside
+  the current filters instead of replacing it.
 - Sessions: status is one of active / solved / given_up / replaced (= `skip`) / already_solved /
   logged (= `gitgud log PROBLEM`: solved outside gitgud; started_at/ended_at = first submission /
   first AC, no `elapsed_seconds`, `spent_seconds` uncapped; counts as a solve in --smart but not in

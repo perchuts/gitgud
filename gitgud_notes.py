@@ -123,8 +123,11 @@ class Notebook:
 
     @staticmethod
     def new_entry(problem, started_at):
-        return {"problem": {f: problem[f] for f in PROBLEM_FIELDS if f in problem},
-                "started_at": started_at, "notes": []}
+        entry = {"problem": {f: problem[f] for f in PROBLEM_FIELDS if f in problem},
+                 "started_at": started_at, "notes": []}
+        if problem.get("profile"):  # kept so the notes still say it if the caches are deleted
+            entry["profile"] = problem["profile"]
+        return entry
 
     def add(self, active, text, confidence, now):
         """Add a note to the active problem's session; returns the confirmation to print."""
@@ -149,7 +152,8 @@ class Notebook:
         """Store answers from ask_postmortem on the session's entry, creating it if needed: None
         clears an answer, "grades" maps note numbers to True / False / None. Returns whether
         anything changed."""
-        before = self.sessions.get(session["id"]) or self.new_entry(session["problem"], session["started_at"])
+        before = (self.sessions.get(session["id"])
+                  or self.new_entry({**session["problem"], "profile": session.get("profile")}, session["started_at"]))
         entry = copy.deepcopy(before)
         for number, correct in answers.get("grades", {}).items():
             entry["notes"][number - 1]["correct"] = correct
@@ -305,7 +309,7 @@ def describe(session_id, entry, session, submissions, now):
         "open_minutes": open_minutes, "spent_minutes": spent_minutes,
         "away_minutes": (max(0, open_minutes - spent_minutes)
                          if open_minutes is not None and spent_minutes is not None else None),
-        "felt": session.get("felt"),
+        "felt": session.get("felt"), "profile": session.get("profile") or entry.get("profile"),
         "submissions": session.get("attempts"), "wrong_submissions": session.get("failed_attempts"),
         "first_accepted": (session.get("attempts") == 1 if solved_at is not None
                            else False if first_at is not None else None),
@@ -465,7 +469,8 @@ def attempt_lines(a, show_details, show_topics):
     lines = [f"### {problem_name(p)} — {p.get('name', '')}{rating}", ""]
     if "contestId" in p and "index" in p:
         lines.append(f"- Link: {problem_url(p)}")
-    lines.append(f"- Suggested: {date_label(a['started_at'])}")
+    lines.append(f"- Suggested: {date_label(a['started_at'])}"
+                 + (f" (profile {a['profile']})" if a["profile"] else ""))
     if show_topics:
         lines.append("- Tags: " + (", ".join(p.get("tags", [])) or "none"))
     lines += [f"- Result: {result_label(a)}", f"- Time: {time_label(a)}"]
@@ -539,7 +544,7 @@ def print_csv(found, max_break_minutes, show_details=False, show_topics=False):
     """One row per attempt; the timeline is a JSON list in the "checkpoints" column. Minutes are
     whole minutes since the suggestion (breaks included); an empty cell means unknown."""
     columns = ["session_id", "problem", "name", "url", *(["rating"] if show_details else []),
-               *(["tags"] if show_topics else []), "status", "suggested_at", "minutes_open", "minutes_reported",
+               *(["tags"] if show_topics else []), "profile", "status", "suggested_at", "minutes_open", "minutes_reported",
                "minutes_away", "felt", "wrong_submissions", "first_submission_accepted", "core_idea_note",
                "core_idea_minute", "first_submission_minute", "ac_minute", "idea_to_first_submission_minutes",
                "idea_after_first_submission", "first_submission_to_ac_minutes", "in_timing_stats",
@@ -559,7 +564,8 @@ def print_csv(found, max_break_minutes, show_details=False, show_topics=False):
         writer.writerow({
             "session_id": a["id"], "problem": problem_name(p), "name": p.get("name", ""),
             "url": problem_url(p) if "contestId" in p and "index" in p else "",
-            "rating": value(p.get("rating")), "tags": ";".join(p.get("tags", [])), "status": a["status"],
+            "rating": value(p.get("rating")), "tags": ";".join(p.get("tags", [])),
+            "profile": value(a["profile"]), "status": a["status"],
             "suggested_at": datetime.fromtimestamp(a["started_at"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "minutes_open": value(a["open_minutes"]), "minutes_reported": value(a["spent_minutes"]),
             "minutes_away": value(a["away_minutes"]), "felt": value(a["felt"]),

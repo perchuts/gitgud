@@ -37,6 +37,10 @@ DIVISION = re.compile(r"\bdiv\.?\s*([1-4])\b", re.IGNORECASE)
 COMBINED_ROUND = re.compile(
     r"global round|good bye 20\d\d|hello 20\d\d|think-cell round|codeforces round", re.IGNORECASE
 )
+# What --divs accepts: a division number picks the plain rounds of that division; the kinds pick
+# Educational rounds and combined ones (open to Div. 1 and Div. 2). See round_categories.
+ROUND_KINDS = ("educational", "combined")
+DIVS_CHOICES = ("1", "2", "3", "4", *ROUND_KINDS)
 # Fields written by earlier versions; everything they held is now derived from submissions.
 OBSOLETE_USER_FIELDS = ("solved", "solved_problems", "solved_scan_complete", "stats", "updated_at")
 OBSOLETE_TRAINING_FIELDS = ("calls", "first_used_at", "last_used_at", "history_complete")
@@ -145,6 +149,19 @@ def contest_divisions(name):
     return divisions
 
 
+def round_categories(name):
+    """What a contest counts as for --divs: {"educational"} for Educational rounds (rated for
+    Div. 2, but kept apart so they can be left out), {"combined"} for rounds open to both Div. 1
+    and Div. 2 (Div. 1 + Div. 2, Global, Hello, Good Bye, ...), else its divisions, e.g. {"1"}.
+    So `--divs 1` means plain Div. 1 rounds only; unlabeled rounds (Kotlin Heroes, ...) match nothing."""
+    divisions = contest_divisions(name)
+    if "educational" in name.casefold():
+        return {"educational"}
+    if {1, 2} <= divisions:
+        return {"combined"}
+    return {str(d) for d in divisions}
+
+
 def problem_identity(p, contest_by_id):
     """Identify a problem so the Div. 1 and Div. 2 copies of a shared task compare equal.
 
@@ -170,7 +187,7 @@ def build_candidates(problemset, contest_by_id, args):
         year = datetime.fromtimestamp(contest["startTimeSeconds"], timezone.utc).year
         if (args.min_rating <= p["rating"] <= args.max_rating
                 and args.from_year <= year <= args.to_year
-                and contest_divisions(contest["name"]) & args.divs):
+                and round_categories(contest["name"]) & args.divs):
             candidates.append({
                 "contestId": p["contestId"], "index": p["index"], "name": p["name"],
                 "type": p.get("type", "PROGRAMMING"), "rating": p["rating"], "tags": p.get("tags", []),
@@ -241,12 +258,10 @@ def print_solved_stats(tracker, window_days):
 # --- CLI --------------------------------------------------------------------
 
 def parse_divs(raw):
-    try:
-        divs = {int(v) for v in raw.split(",") if v.strip()}
-    except ValueError:
-        divs = set()
-    if not divs or not divs <= {1, 2, 3, 4}:
-        raise argparse.ArgumentTypeError("expected divisions between 1 and 4, e.g. 1,2")
+    divs = {v.strip().lower() for v in raw.split(",") if v.strip()}
+    if not divs or not divs <= set(DIVS_CHOICES):
+        raise argparse.ArgumentTypeError(f"expected a comma-separated list of {', '.join(DIVS_CHOICES)}, "
+                                         "e.g. 1,combined")
     return divs
 
 
@@ -281,13 +296,59 @@ def parse_problem_ref(raw):
     return int(match.group(1)), match.group(2).upper()
 
 
-def config_args():
-    """Default flags from the config file, written exactly as on the command line."""
+# A "[name]" line in the config file starts the options of the profile `name`.
+PROFILE_HEADER = re.compile(r"\s*\[([\w.-]+)\]\s*(?:#.*)?")
+
+
+def read_config():
+    """(options before any profile, {profile name: its options}) from the config file.
+
+    Options are written exactly as on the command line. A `[name]` line starts a profile:
+    the options after it, up to the next `[...]` line, apply only with `--profile name`, so
+    switching between training setups is one flag instead of retyping the filters.
+    """
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
-            return shlex.split(f.read(), comments=True)
+            lines = f.read().splitlines()
     except FileNotFoundError:
-        return []
+        return [], {}
+    sections, current = {None: []}, None
+    for line in lines:
+        header = PROFILE_HEADER.fullmatch(line)
+        if header:
+            current = header.group(1)
+            sections.setdefault(current, [])
+        else:
+            sections[current].append(line)
+    split = {name: shlex.split("\n".join(body), comments=True) for name, body in sections.items()}
+    return split.pop(None), split
+
+
+def profile_flag(tokens):
+    """The value of the last --profile in `tokens`, or None."""
+    chosen = None
+    for i, token in enumerate(tokens):
+        if token == "--profile" and i + 1 < len(tokens):
+            chosen = tokens[i + 1]
+        elif token.startswith("--profile="):
+            chosen = token.split("=", 1)[1]
+    return chosen
+
+
+def config_args(ap, argv):
+    """Default flags from the config file: the options before any profile, then those of the
+    profile chosen by --profile (on the command line, else in the file's top part), so the
+    profile's options override the general ones and the command line overrides both."""
+    general, profiles = read_config()
+    name = profile_flag(argv) or profile_flag(general)
+    if name is None:
+        return general
+    if name not in profiles:
+        known = ", ".join(profiles) or f"none; add a [{name}] section to {CONFIG_FILE}"
+        ap.error(f"unknown profile {name!r} (profiles: {known})")
+    if profile_flag(profiles[name]) is not None:
+        ap.error(f"profile [{name}] in {CONFIG_FILE} sets --profile; a profile can't select another one")
+    return general + profiles[name]
 
 
 # Every command; plain `gitgud` (no command) is "next". Only "next" ever picks a problem.
@@ -327,14 +388,17 @@ RENAMED_FLAGS = {
 def add_common_options(ap):
     """Options every command accepts, so the config file can hold any of them."""
     ap.add_argument("--handle", required=True, help="your Codeforces handle")
+    ap.add_argument("--profile", metavar="NAME",
+                    help=f"also use the options under [NAME] in {CONFIG_FILE}")
 
     filters = ap.add_argument_group("problem filters")
     filters.add_argument("--min-rating", type=int, default=2200, help="default: 2200")
     filters.add_argument("--max-rating", type=int, default=2500, help="default: 2500")
     filters.add_argument("--from-year", type=int, default=2022, help="earliest contest year (default: 2022)")
     filters.add_argument("--to-year", type=int, default=2100, help="latest contest year (default: no limit)")
-    filters.add_argument("--divs", type=parse_divs, default="1,2",
-                         help="comma-separated divisions; combined rounds count as 1 and 2 (default: 1,2)")
+    filters.add_argument("--divs", type=parse_divs, default="1,2,educational,combined",
+                         help="comma-separated rounds to pick from: 1-4 (plain rounds of that division), "
+                              "educational, combined (default: 1,2,educational,combined)")
 
     picking = ap.add_argument_group("picking")
     picking.add_argument("--count", type=int, default=1, help="problems to suggest (default: 1)")
@@ -420,7 +484,7 @@ def parse_args(argv=None):
                 f"unknown command {argv[0]!r}; choose from {', '.join(COMMANDS)}")
         command, argv = argv[0], argv[1:]
     ap = command_parser(command)
-    combined = config_args() + argv
+    combined = config_args(ap, argv) + argv
     for token in combined:
         flag = token.split("=", 1)[0]
         if flag in RENAMED_FLAGS:
@@ -517,10 +581,13 @@ def pick(args, tracker, unsolved, profile, suggestions):
         return None
 
     picked_at = now_ts()
-    active = {**selected[0], "picked_at": picked_at}
+    # The profile that asked for the problem is kept with it (active, session, suggestions), so
+    # sessions can be told apart by profile later; nothing filters on it.
+    chosen_with = {"profile": args.profile} if args.profile else {}
+    active = {**selected[0], "picked_at": picked_at, **chosen_with}
     tracker.ensure_session(active)
-    suggestions.extend({"picked_at": picked_at, **{f: p[f] for f in ("contestId", "index", "name", "rating")}}
-                       for p in selected)
+    suggestions.extend({"picked_at": picked_at, **{f: p[f] for f in ("contestId", "index", "name", "rating")},
+                        **chosen_with} for p in selected)
     for p in selected:
         print_problem(p, args)
         print()
@@ -607,6 +674,9 @@ def run(args):
         if active:
             print("Your current problem (solve it, or run `gitgud give-up` / `gitgud skip`):")
             print_problem(active, args)
+            if identify(active) not in {identify(p) for p in unsolved}:
+                print("It doesn't match your current filters (picked with other options or profile?); "
+                      "`gitgud skip` replaces it with one that does.")
             reminder = args.notes and open_notebook(args.handle)[1].reminder(active, tracker.now, args.note_reminder)
             if reminder:
                 print(reminder)

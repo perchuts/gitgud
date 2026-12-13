@@ -96,6 +96,34 @@ Now `gitgud` is enough. Options on the command line override the file, e.g.
 `gitgud --max-rating 2400`. Any option from the first table in [Options](#options) can go in
 the file.
 
+### Profiles
+
+If you train in more than one way, give each setup a `[name]` section in the same file. The
+options at the top always apply; a section's options are added (and win) only when you pick
+it with `--profile name`:
+
+```bash
+# ~/.config/gitgud/config
+--handle your_handle
+--notes
+--profile speed          # the profile used when you don't pass --profile
+
+[speed]                  # light training: solving medium problems faster
+--min-rating 1800 --max-rating 2200
+--divs 1,2,educational
+
+[challenge]              # deeper training: hard problems from plain Div. 1 rounds only
+--min-rating 2300 --max-rating 2500
+--divs 1
+```
+
+Then `gitgud` uses `speed`, and `gitgud --profile challenge` (or `gitgud show --profile
+challenge`, etc.) switches to `challenge`. Options on the command line still override both. You keep one current
+problem whatever the profile: if it doesn't match the profile you run with, gitgud says so,
+and `gitgud skip` swaps it for one that does. `--smart` learns from the rating range you ask
+for, so profiles with separate rating ranges don't affect each other's picks. Each problem remembers the profile that picked it: `gitgud stats` and `gitgud notes` show it,
+but count all your sessions together, whatever the profile: see [Stats](#stats).
+
 The first run reads your whole submission history, which takes a few seconds per thousand
 submissions. Later runs only fetch new submissions, so they're fast.
 
@@ -167,12 +195,16 @@ gitgud log https://codeforces.com/contest/1858/problem/D easy
 |---|---|---|
 | `--min-rating`, `--max-rating` | 2200, 2500 | Problem rating range |
 | `--from-year`, `--to-year` | 2022, none | Contest year range |
-| `--divs` | `1,2` | Divisions, e.g. `2` or `1,2` or `3,4` |
+| `--divs` | `1,2,educational,combined` | Rounds to pick from, e.g. `1` or `1,combined` or `3,4` |
 | `--count N` | 1 | Suggest N problems; the first becomes your current one |
 | `--smart` | off | Favor weak topics (see below) |
 
-Combined rounds (Div. 1 + Div. 2, Global Rounds, Good Bye, Hello) count as both Div. 1 and
-Div. 2. Educational rounds count as Div. 2.
+`--divs` lists the kinds of round to pick from: `1` to `4` are the plain rounds of that
+division, `educational` the Educational rounds and `combined` the rounds open to both Div. 1
+and Div. 2 (Div. 1 + Div. 2, Global Rounds, Good Bye, Hello, think-cell). So `--divs 1` gives
+only plain Div. 1 rounds, which keeps combined and Educational rounds unspoiled for virtual
+contests; `--divs 1,combined` adds the combined ones. Before, `--divs 1` included combined
+rounds and `--divs 2` included combined and Educational ones; add those words to keep that.
 
 To see more about a problem, add `--show-details` (rating and number of solvers) or
 `--show-topics` (tags).
@@ -345,6 +377,12 @@ Training stats:
 - `gitgud solved` counts every problem you've solved on Codeforces, by year, month and rating.
   Problems shared between divisions are counted once.
 - Both take `--days N` to look at the last N days only.
+- With [profiles](#profiles), `gitgud stats` adds up every session, so the totals and median
+  times mix the profiles: one 1800 and one 2500 problem make a median that fits neither. Each
+  recent session shows the profile that picked it (`| profile speed`), and
+  `gitgud notes --format csv` has a `profile` column to filter by (it lists the attempts you
+  took notes on); the profile is also saved with each session in `solved_cache.json`.
+  `--smart` already only learns from your current rating range.
 
 ### Virtual contest reports
 
@@ -401,9 +439,10 @@ Every command accepts these, so any of them can go in your config file:
 | Option | Default | Meaning |
 |---|---|---|
 | `--handle HANDLE` | required | Your Codeforces handle |
+| `--profile NAME` | none | Also use the `[NAME]` section of the config file, see [Profiles](#profiles) |
 | `--min-rating`, `--max-rating` | 2200, 2500 | Problem rating range |
 | `--from-year`, `--to-year` | 2022, none | Contest year range |
-| `--divs` | `1,2` | Divisions, e.g. `2` or `1,2` or `3,4` |
+| `--divs` | `1,2,educational,combined` | Rounds to pick from: `1`-`4`, `educational`, `combined` |
 | `--count N` | 1 | Suggest N problems; the first becomes your current one |
 | `--smart` | off | Favor weak topics |
 | `--training-window DAYS` | 180 | Days of history `--smart` learns from (`0` = all) |

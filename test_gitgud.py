@@ -212,27 +212,116 @@ class GitgudTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(gitgud.contest_divisions(name), expected)
 
-    def test_global_rounds_are_suggested_for_either_division(self):
+    def test_global_rounds_are_combined_rounds(self):
         self.contests.append({"id": 1800, "name": "Codeforces Global Round 26", "startTimeSeconds": ROUND_START})
         self.problems = [problem(1800, "D", "Global task")]
         self.save_catalog()
-        for divs in ("1", "2"):
+        for divs in ("combined", "1,combined", "2,combined"):
             with self.subTest(divs=divs):
                 self.save_user()
                 self.assertIn("1800D", self.run_cli("--divs", divs))
-        self.run_cli("skip")
-        self.assertIn("No unsolved", self.run_cli("--divs", "3"))
+        for divs in ("1", "2", "3"):
+            with self.subTest(divs=divs):
+                self.save_user()
+                self.assertIn("No unsolved", self.run_cli("--divs", divs))
 
     def test_config_file_supplies_defaults_that_flags_override(self):
         Path(gitgud.CONFIG_FILE).write_text("# my defaults\n--handle tester\n--divs 2 --show-details\n")
         args = gitgud.parse_args(["--divs", "1"])
-        self.assertEqual((args.handle, args.divs, args.show_details), ("tester", {1}, True))
+        self.assertEqual((args.handle, args.divs, args.show_details), ("tester", {"1"}, True))
         Path(gitgud.CONFIG_FILE).unlink()
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             gitgud.parse_args([])  # --handle is required without a config
 
+    def test_round_categories(self):
+        cases = {
+            "Codeforces Round 800 (Div. 1)": {"1"},
+            "Codeforces Round 800 (Div. 2)": {"2"},
+            "Codeforces Round 900 (Div. 1 + Div. 2)": {"combined"},
+            "Codeforces Global Round 26": {"combined"},
+            "Hello 2025": {"combined"},
+            "Educational Codeforces Round 160 (Rated for Div. 2)": {"educational"},
+            "Codeforces Round 913 (Div. 3)": {"3"},
+            "Kotlin Heroes: Episode 10": set(),
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(gitgud.round_categories(name), expected)
+
+    def test_divs_picks_plain_educational_and_combined_rounds_separately(self):
+        self.contests += [
+            {"id": 1800, "name": "Codeforces Global Round 26", "startTimeSeconds": ROUND_START},
+            {"id": 1801, "name": "Educational Codeforces Round 160 (Rated for Div. 2)",
+             "startTimeSeconds": ROUND_START},
+        ]
+        self.problems = [problem(1800, "D", "Global task"), problem(1801, "E", "Edu task"),
+                         problem(1694, "E", "Div. 2 task")]
+        self.save_catalog()
+        cases = {"2,educational,combined": 3, "2,educational": 2, "2,combined": 2, "Combined": 1,
+                 "1,2,educational,combined": 3}
+        for divs, expected in cases.items():
+            with self.subTest(divs=divs):
+                output = self.run_cli("show", "--divs", divs)
+                self.assertIn(f"Unsolved problems matching your filters: {expected}", output)
+        self.assertIn("1694E", self.run_cli("--divs", "2"))
+        self.assertIn("Unsolved problems matching your filters: 3", self.run_cli("show"))  # the default
+
+    def test_config_profiles_switch_filters(self):
+        Path(gitgud.CONFIG_FILE).write_text(
+            "--handle tester --show-details\n"
+            "--min-rating 2000  # general default\n"
+            "[speed]  # light training\n"
+            "--min-rating 1800 --max-rating 2200\n"
+            "[challenge]\n"
+            "--min-rating 2300 --max-rating 2500 --divs 1\n")
+        args = gitgud.parse_args([])
+        self.assertEqual((args.min_rating, args.max_rating, args.show_details), (2000, 2500, True))
+        args = gitgud.parse_args(["--profile", "speed"])
+        self.assertEqual((args.min_rating, args.max_rating, args.show_details), (1800, 2200, True))
+        args = gitgud.parse_args(["show", "--profile=challenge", "--max-rating", "2400"])
+        self.assertEqual((args.min_rating, args.max_rating, args.divs), (2300, 2400, {"1"}))
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()) as err:
+            gitgud.parse_args(["--profile", "nope"])
+        self.assertIn("speed, challenge", err.getvalue())
+
+    def test_config_can_name_a_default_profile_that_the_command_line_overrides(self):
+        Path(gitgud.CONFIG_FILE).write_text("--handle tester --profile challenge\n[challenge]\n--min-rating 2300\n"
+                                            "[speed]\n--min-rating 1800\n")
+        self.assertEqual(gitgud.parse_args([]).min_rating, 2300)
+        self.assertEqual(gitgud.parse_args(["--profile", "speed"]).min_rating, 1800)
+        Path(gitgud.CONFIG_FILE).write_text("--handle tester\n[a]\n--profile b\n[b]\n")
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            gitgud.parse_args(["--profile", "a"])
+
+    def test_the_profile_that_picked_a_problem_is_saved_and_shown(self):
+        Path(gitgud.CONFIG_FILE).write_text("[speed]\n--min-rating 2000\n")
+        self.run_cli("--profile", "speed")
+        user = self.user()
+        session = user["training"]["sessions"][0]
+        self.assertEqual((user["active"]["profile"], user["suggestions"][0]["profile"], session["profile"]),
+                         ("speed", "speed", "speed"))
+        self.assertNotIn("profile", session["problem"])
+        self.assertIn("| profile speed", self.run_cli("stats"))
+        self.run_cli("note", "maybe greedy")
+        with patch("sys.argv", ["gitgud.py", "notes", "--handle", "tester", "--format", "csv"]):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                gitgud.main()
+        row = next(csv.DictReader(io.StringIO(output.getvalue())))
+        self.assertEqual(row["profile"], "speed")
+        self.run_cli("skip")
+        self.run_cli()
+        self.assertNotIn("profile", self.user()["active"])  # picked without a profile
+
+    def test_active_problem_outside_the_current_filters_is_flagged(self):
+        self.save_user(active=self.active())
+        self.assertNotIn("doesn't match", self.run_cli())
+        output = self.run_cli("--max-rating", "2000")
+        self.assertIn("1693/problem/C", output)
+        self.assertIn("doesn't match your current filters", output)
+
     def test_invalid_arguments_and_unknown_commands_are_rejected(self):
-        for args in (("--divs", "5"), ("--divs", "x"), ("--count", "0"), ("bogus",), ("stats", "--days", "-1"),
+        for args in (("--divs", "5"), ("--divs", "x"), ("--divs", "div1"), ("--divs", ","), ("--count", "0"), ("bogus",), ("stats", "--days", "-1"),
                      ("done", "1h", "2h"), ("done", "hard", "easy"), ("done", "banana"), ("give-up", "hard"),
                      ("vc", "--list", "1975"), ("show", "1h"), ("log",), ("log", "hard"),
                      ("log", "1700A", "1h", "2h")):

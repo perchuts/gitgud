@@ -7,7 +7,7 @@ User docs: README.md. Only dependency: `requests`.
 
 ## Run / test
 - Run: `python3 gitgud.py [COMMAND] --handle H [options]` (commands in `COMMANDS`: next (default),
-  done, give-up, skip, show, stats, solved, topics, vc; the command must come first). Defaults come
+  done, give-up, skip, log, show, stats, solved, topics, vc; the command must come first). Defaults come
   from `~/.config/gitgud/config` (options written as on the command line; CLI options override them).
   Only `next` ever picks a problem; every other command records or reports.
 - Tests: `python3 -m unittest` — mocked API, temp caches, no network. Keep it that way.
@@ -39,7 +39,7 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   drives incremental sync), `active` (current problem + `picked_at`, `session_id`),
   `suggestions` (recent picks), `training` = Tracker data: `submissions` (by id, trimmed fields),
   `sessions` (optional `spent_seconds` = user-reported working time and `felt` = easy/ok/hard,
-  both from `gitgud done` / `gitgud give-up TIME`),
+  both from `gitgud done` / `gitgud give-up TIME` / `gitgud log`),
   `virtual_reports`, `baseline`.
 - `contest_analysis/`: standings / rating changes of finished contests (immutable, cached forever).
 - Schema changes: old fields are dropped in `load_user` (`OBSOLETE_*_FIELDS`); add to those
@@ -54,7 +54,10 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   never raw `contestId:index`.
 - Divisions: combined rounds (Div.1+2, Global, Hello/Good Bye, think-cell, unlabeled
   "Codeforces Round") count as both 1 and 2; Educational counts as 2.
-- Sessions: status is one of active / solved / given_up / replaced (= `skip`) / already_solved.
+- Sessions: status is one of active / solved / given_up / replaced (= `skip`) / already_solved /
+  logged (= `gitgud log PROBLEM`: solved outside gitgud; started_at/ended_at = first submission /
+  first AC, no `elapsed_seconds`, `spent_seconds` uncapped; counts as a solve in --smart but not in
+  `stats` totals or `gitgud done`; refused for gitgud-solved or contest/virtual-attempted problems).
   Solves are detected from synced submissions (first solo AC), never assumed: `gitgud done` refuses
   while there is no AC. A run that closes the active problem says so (`closing_message`). Two times, never mixed:
   "time open" = suggestion to first AC **including breaks** (say so wherever it is shown;

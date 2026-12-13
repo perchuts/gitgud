@@ -268,6 +268,18 @@ def parse_duration(raw):
     return seconds
 
 
+# "1234C", "1234 C", "1234/C2", or a contest / problemset URL.
+PROBLEM_REF = re.compile(r"(?:.*/(?:contest|problemset/problem)/)?(\d+)(?:/problem)?\s*[/:]?\s*([A-Za-z]\d?)/?")
+
+
+def parse_problem_ref(raw):
+    """(contestId, index) from a problem reference like 1234C or a Codeforces problem URL."""
+    match = PROBLEM_REF.fullmatch(raw.strip())
+    if not match:
+        raise argparse.ArgumentTypeError(f"{raw!r} is not a problem; write it like 1234C or paste its URL")
+    return int(match.group(1)), match.group(2).upper()
+
+
 def config_args():
     """Default flags from the config file, written exactly as on the command line."""
     try:
@@ -283,6 +295,7 @@ COMMANDS = {
     "done": "report on the problem you solved: time worked and/or how it felt",
     "give-up": "close the current problem as given up",
     "skip": "drop the current problem without counting it as a give-up",
+    "log": "add a problem you solved outside gitgud, so --smart learns from it",
     "show": "show the current problem without picking one",
     "stats": "your gitgud sessions: times, feelings, completion rate",
     "solved": "all your Codeforces solves by year, month and rating",
@@ -353,6 +366,11 @@ def command_parser(command):
         ap.add_argument("report", nargs="*", metavar="TIME|FEEL",
                         help="time you actually worked (45m, 1h30m, 90 = minutes) and/or how it felt: "
                              + ", ".join(training.FEELINGS) + "; either order")
+    elif command == "log":
+        ap.add_argument("problem", type=parse_problem_ref, metavar="PROBLEM",
+                        help="the problem you solved, e.g. 1234C or its Codeforces URL")
+        ap.add_argument("report", nargs="*", metavar="TIME|FEEL",
+                        help="as for `gitgud done`: time you worked and/or how it felt, either order")
     elif command == "give-up":
         ap.add_argument("time", nargs="?", type=parse_duration, metavar="TIME",
                         help="time you actually worked on it (e.g. 2h)")
@@ -393,7 +411,7 @@ def parse_args(argv=None):
         ap.error("--limit and CONTEST_ID must be positive")
     if command == "vc" and args.list and args.contest_id is not None:
         ap.error("--list shows saved reports; it doesn't take a CONTEST_ID")
-    if command == "done":
+    if command in ("done", "log"):
         args.spent, args.felt = parse_report(ap, args.report)
     elif command == "give-up":
         args.spent, args.felt = args.time, None
@@ -526,6 +544,8 @@ def run(args):
     elif command == "show":
         print_active(active, args)
         print(f"Unsolved problems matching your filters: {len(unsolved)}")
+    elif command == "log":
+        print(tracker.log_solve(*args.problem, args.spent, args.felt))
     elif command == "solved":
         print_solved_stats(tracker, args.days)
     elif command == "stats":

@@ -3,6 +3,8 @@
 Session timing: "time open" (suggestion to first AC) is measured automatically but includes
 breaks; how long the user really worked, and how hard the problem felt, are only known from what
 they report with `gitgud done TIME FEEL` (or `gitgud give-up TIME`).
+Problems solved outside gitgud can be added with `gitgud log PROBLEM TIME FEEL` as "logged"
+sessions: they have no time open (nothing was suggested), but feed --smart like any solve.
 """
 
 import json
@@ -245,6 +247,57 @@ class Tracker:
         closed = [(s["ended_at"], i, s) for i, s in enumerate(self.data["sessions"]) if s["status"] in statuses]
         return max(closed, key=lambda item: item[:2], default=(None, None, None))[2]  # ties: latest in the log
 
+    def log_solve(self, contest_id, index, seconds=None, felt=None):
+        """Record a problem solved outside gitgud as a "logged" session, so --smart learns from
+        it like from a gitgud solve. Returns a message for the user.
+
+        Like every solve, it must be backed by a solo Accepted in the synced submissions. It has
+        no time open (nothing was suggested), so `seconds` is not capped; started_at / ended_at are
+        the first submission / first AC. Logging the same problem again overwrites the report.
+        Refused for a problem gitgud already tracked as a solved session (use `gitgud done`) or
+        one attempted in a contest / virtual contest, which --smart already counts (an upsolve
+        must not turn that attempt into a success).
+        """
+        name = f"{contest_id}{index}"
+        known = [s for s in self.data["submissions"].values()
+                 if s["problem"]["contestId"] == contest_id and s["problem"]["index"] == index]
+        if not known:
+            return f"Not logged: no submissions to {name} in your Codeforces history."
+        identity = self.identify(known[0]["problem"])
+        matching = [s for s in self.data["submissions"].values()
+                    if self.identify(s["problem"]) == identity and solo(s)]
+        summary = attempt_summary(matching)
+        if summary["solved_at"] is None:
+            return f"Not logged: you have no Accepted solo submission on {name} yet."
+        for session in self.data["sessions"]:
+            if self.identify(session["problem"]) == identity and session["status"] == "solved":
+                return (f"Not logged: {session_label(session)} is already a gitgud session; "
+                        "report on it with `gitgud done TIME FEEL` instead.")
+        if any(self.identify(s["problem"]) == identity
+               for group in self.contest_groups().values() for s in group):
+            return (f"Not logged: you attempted {name} in a contest or virtual contest, "
+                    "which --smart already counts.")
+        session = next((s for s in self.data["sessions"]
+                        if s["status"] == "logged" and self.identify(s["problem"]) == identity), None)
+        if session is None:
+            session = {"id": uuid4().hex, "problem": self.enrich(known[0]["problem"]), "status": "logged"}
+            self.data["sessions"].append(session)
+        session.update(summary, started_at=summary["first_submission_at"], ended_at=summary["solved_at"])
+        recorded = [f"{summary['failed_attempts']} wrong submission(s) before AC"]
+        recorded += self._apply_report(session, seconds, felt)
+        return f"Logged {session_label(session)}: {', '.join(recorded)}. --smart will learn from it."
+
+    def _apply_report(self, session, seconds, felt):
+        """Store a working time and/or feeling on `session`; returns what was recorded, as text."""
+        recorded = []
+        if seconds is not None:
+            session["spent_seconds"] = seconds
+            recorded.append(f"{duration_label(seconds)} of work")
+        if felt is not None:
+            session["felt"] = felt
+            recorded.append(f"felt {felt}")
+        return recorded
+
     def record_report(self, seconds=None, felt=None):
         """Store the user's own report on their last finished (solved or given-up) problem:
         working time and/or how it felt. Returns a message for the user.
@@ -260,13 +313,7 @@ class Tracker:
         if seconds is not None and seconds > session["elapsed_seconds"]:
             return (f"Not recorded: {duration_label(seconds)} is longer than the "
                     f"{duration_label(session['elapsed_seconds'])} that {label} was open.")
-        recorded = []
-        if seconds is not None:
-            session["spent_seconds"] = seconds
-            recorded.append(f"{duration_label(seconds)} of work")
-        if felt is not None:
-            session["felt"] = felt
-            recorded.append(f"felt {felt}")
+        recorded = self._apply_report(session, seconds, felt)
         return f"Recorded {' and '.join(recorded)} on {label}."
 
     def print_stats(self, window_days=0, show_details=False):
@@ -281,6 +328,9 @@ class Tracker:
         print("Training stats:")
         print(f"  sessions: {len(sessions)}; solved: {counts['solved']}; given up: {counts['given_up']}; "
               f"replaced: {counts['replaced']}; active: {counts['active']}")
+        if counts["logged"]:
+            print(f"  logged solves from outside gitgud (`gitgud log`, not in the numbers below): "
+                  f"{counts['logged']}")
         if counts["already_solved"]:
             print(f"  excluded from timing: {counts['already_solved']} already-solved/undated completions")
         if closed:
@@ -303,7 +353,7 @@ class Tracker:
             elapsed = s.get("elapsed_seconds")
             if s["status"] == "active":
                 elapsed = self.now - s["started_at"]
-            timing = f"{duration_label(elapsed)} open"
+            timing = f"{duration_label(elapsed)} open" if elapsed is not None else "not timed"
             if "spent_seconds" in s:
                 timing = f"{duration_label(s['spent_seconds'])} reported ({timing})"
             felt = f" | felt {s['felt']}" if "felt" in s else ""
@@ -338,18 +388,18 @@ class Tracker:
 
     def topic_profile(self, min_rating, max_rating, window_days=180):
         """Per tag: how much worse attempts with this tag went than other attempts of similar
-        rating. Evidence: finished gitgud sessions plus contest/virtual attempts that weren't
+        rating. Evidence: finished gitgud sessions, `gitgud log` solves, contest/virtual attempts that weren't
         already gitgud sessions, within [min_rating, max_rating] and the window, recency-weighted.
         Returns {tag: {evidence, weight, residual, priority}}; priority > NEUTRAL_PRIORITY = weak.
         """
         observations = []
         session_intervals = []
         for session in self.data["sessions"]:
-            if session["status"] not in ("solved", "given_up", "replaced"):
+            if session["status"] not in ("solved", "given_up", "replaced", "logged"):
                 continue
             p = self.enrich(session["problem"])
             ended = session["ended_at"]
-            solved = session["status"] == "solved"
+            solved = session["status"] in ("solved", "logged")
             slow = slowness(session["spent_seconds"]) if solved and "spent_seconds" in session else None
             felt = FELT_LOSS[session["felt"]] if solved and session.get("felt") in FELT_LOSS else None
             weight = REPLACED_SESSION_WEIGHT if session["status"] == "replaced" else 1.0

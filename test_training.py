@@ -259,6 +259,57 @@ class PracticeTests(unittest.TestCase):
         self.assertEqual(tracker.topic_profile(2200, 2400), {})
 
 
+    def test_logged_solve_needs_a_solo_practice_ac_and_reports_overwrite(self):
+        tracker = make_tracker()
+        self.assertIn("no submissions to 100A", tracker.log_solve(100, "A"))
+        tracker.observe([make_submission(1, 100, "WRONG_ANSWER", mode="PRACTICE")])
+        self.assertIn("no Accepted", tracker.log_solve(100, "A"))
+        team = make_submission(2, 200, mode="PRACTICE")
+        team["author"]["teamId"] = 7
+        tracker.observe([team])
+        self.assertIn("no Accepted", tracker.log_solve(100, "A"), "team ACs are not personal solves")
+        tracker.observe([make_submission(3, 300, mode="PRACTICE"), make_submission(4, 400, mode="PRACTICE")])
+        message = tracker.log_solve(100, "A", 5 * 3600, "hard")
+        self.assertIn("Logged 100A (Task A, logged): 1 wrong submission(s) before AC, 5h 0m of work, felt hard",
+                      message)
+        self.assertNotIn("2300", message)
+        tracker.log_solve(100, "A", felt="ok")  # logging again overwrites, keeping the earlier time
+        [session] = tracker.data["sessions"]
+        self.assertEqual((session["status"], session["felt"], session["spent_seconds"]), ("logged", "ok", 5 * 3600))
+        self.assertEqual((session["started_at"], session["ended_at"]), (START + 100, START + 300))
+        self.assertNotIn("elapsed_seconds", session, "a logged solve has no time open")
+        self.assertIn("No solved or given-up problem", tracker.record_report(600), "`done` ignores logged solves")
+
+    def test_logged_solve_uses_problem_identity_and_refuses_tracked_or_contest_problems(self):
+        tracker = make_tracker()
+        div2_copy = {**make_problem("E", contest_id=101), "name": "Task A"}
+        tracker.observe([make_submission(1, 100, p=div2_copy, mode="PRACTICE")])
+        tracker.update_active({**make_problem(), "picked_at": START})
+        self.assertIn("already a gitgud session", tracker.log_solve(101, "E"))
+        tracker.observe([make_submission(2, 100, p=make_problem("B"))])  # in a virtual contest
+        self.assertIn("contest or virtual contest", tracker.log_solve(100, "B"))
+        self.assertEqual(len(tracker.data["sessions"]), 1)
+
+    def test_logged_solves_feed_the_smart_profile_and_stay_out_of_session_stats(self):
+        tracker = make_tracker()
+        tracker.now = START + 100 * 3600
+        for i in range(2):
+            for tag, felt in (("graphs", "hard"), ("math", "easy")):
+                p = make_problem(f"{tag}{i}", tags=[tag])
+                tracker.observe([make_submission(f"{tag}{i}", 600, p=p, mode="PRACTICE")])
+                tracker.log_solve(100, p["index"], 3600, felt)
+        profile = tracker.topic_profile(2200, 2400)
+        self.assertGreater(profile["graphs"]["priority"], profile["math"]["priority"])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            tracker.print_stats()
+        text = output.getvalue()
+        self.assertIn("solved: 0;", text)
+        self.assertIn("logged solves from outside gitgud (`gitgud log`, not in the numbers below): 4", text)
+        self.assertIn("100graphs0: logged | 1h 0m reported (not timed)", text)
+        self.assertNotIn("completion rate", text)
+
+
 class VirtualTests(unittest.TestCase):
     def report(self, submissions, contest_type="CF"):
         tracker = make_tracker()

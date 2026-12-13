@@ -60,6 +60,7 @@ prints a report, so you can always run them without a new problem showing up.
 | `gitgud done [TIME] [FEEL]` | Reports on the problem you solved (see below). |
 | `gitgud give-up [TIME]` | Closes the current problem as a give-up, optionally with the time you worked on it. |
 | `gitgud skip` | Drops the current problem without counting it as a give-up. |
+| `gitgud log PROBLEM [TIME] [FEEL]` | Adds a problem you solved outside gitgud (see below). |
 | `gitgud show` | Shows the current problem without ever picking one. |
 | `gitgud stats` / `solved` / `topics` / `vc` | Reports, see [Stats](#stats) and [Virtual contest reports](#virtual-contest-reports). |
 
@@ -86,6 +87,24 @@ gitgud give-up 2h        # give up, recording 2h of work
 - If you have no Accepted yet, `done` says so and records nothing.
 - Otherwise it applies to your latest solved or given-up problem, so you can report later.
   Reporting again overwrites what you reported before.
+
+### Logging a problem you solved on your own
+
+Solved something gitgud didn't give you? Log it so `--smart` learns from it too:
+
+```bash
+gitgud log 1858D 1h hard                                   # time worked and feeling, both optional
+gitgud log https://codeforces.com/contest/1858/problem/D easy
+```
+
+- `PROBLEM` is `1858D`, `1858 D`, `1858/D` or the problem's URL. `TIME` and `FEEL` work as for `done`.
+- You need a solo Accepted on it; wrong submissions before it count like in a gitgud session.
+  There is no time open (nothing was suggested), so `TIME` has no upper limit.
+- Logging the same problem again overwrites what you reported.
+- Problems gitgud gave you (use `gitgud done`) and problems you tried in a contest or
+  virtual contest (`--smart` already counts those) can't be logged.
+- Logged solves feed `--smart` and appear in `gitgud stats` as `logged`, but stay out of
+  the session counts, times and completion rate.
 
 ## Save your defaults
 
@@ -133,7 +152,7 @@ gitgud topics      # see what it learned
 
 `--smart` keeps all your filters but biases the random pick toward topics where your
 attempts went worse than your other attempts at similar ratings. It learns from your
-gitgud sessions and your solo contests and virtual contests over the last 180 days
+gitgud sessions, problems you logged with `gitgud log`, and your solo contests and virtual contests over the last 180 days
 (`--training-window DAYS`, `0` = all), with recent results weighted more.
 Unsolved attempts and give-ups count most. Some things count a little:
 

@@ -231,7 +231,8 @@ class GitgudTests(unittest.TestCase):
     def test_invalid_arguments_and_unknown_commands_are_rejected(self):
         for args in (("--divs", "5"), ("--divs", "x"), ("--count", "0"), ("bogus",), ("stats", "--days", "-1"),
                      ("done", "1h", "2h"), ("done", "hard", "easy"), ("done", "banana"), ("give-up", "hard"),
-                     ("vc", "--list", "1975"), ("show", "1h")):
+                     ("vc", "--list", "1975"), ("show", "1h"), ("log",), ("log", "hard"),
+                     ("log", "1700A", "1h", "2h")):
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 with redirect_stderr(io.StringIO()):
                     self.run_cli(*args)
@@ -387,6 +388,22 @@ class GitgudTests(unittest.TestCase):
         self.assertIn("given up", output)
         self.assertEqual(self.user()["training"]["sessions"][0]["spent_seconds"], 3600)
 
+    def test_log_adds_an_outside_solve_without_picking_or_spoilers(self):
+        p = self.problems[1]
+        self.submissions = [submission(p, verdict="WRONG_ANSWER", identifier=1),
+                            submission(p, timestamp=ROUND_START + 200, identifier=2)]
+        for ref in ("1700A", "https://codeforces.com/contest/1700/problem/A"):
+            with self.subTest(ref=ref):
+                output = self.run_cli("log", ref, "hard", "40m")
+                self.assertIn("Logged 1700A (Another task, logged): 1 wrong submission(s) before AC, "
+                              "40m 0s of work, felt hard", output)
+                self.assertNotIn("https://codeforces.com/contest/", output, "log never picks a problem")
+                self.assertNotIn("2300", output)
+        [session] = self.user()["training"]["sessions"]
+        self.assertEqual((session["status"], session["spent_seconds"]), ("logged", 2400))
+        self.assertIsNone(self.user()["active"])
+        self.assertIn("Not logged: no submissions to 1700B", self.run_cli("log", "1700 b"))
+
     def test_old_flags_point_to_the_new_commands(self):
         for flag, hint in (("--give-up", "gitgud give-up"), ("--training-stats", "gitgud stats"),
                            ("--spent=1h", "gitgud done TIME")):
@@ -404,9 +421,10 @@ class GitgudTests(unittest.TestCase):
 
     def test_config_options_work_with_every_command(self):
         Path(gitgud.CONFIG_FILE).write_text("--handle tester --smart --divs 1 --count 2\n")
+        required = {"log": ["1700A"]}  # positional arguments a command can't do without
         for command in gitgud.COMMANDS:
             with self.subTest(command=command):
-                self.assertEqual(gitgud.parse_args([command]).command, command)
+                self.assertEqual(gitgud.parse_args([command, *required.get(command, [])]).command, command)
         self.assertEqual(gitgud.parse_args([]).command, "next")
 
     def test_topics_command_prints_the_smart_profile_without_picking(self):

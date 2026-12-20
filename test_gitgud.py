@@ -695,41 +695,52 @@ class GitgudTests(unittest.TestCase):
         self.assertIn("No Accepted submission on 1700A yet", output)
         self.assertEqual(self.user()["training"]["sessions"][0]["spent_seconds"], 2400, "nothing recorded")
 
-    def test_a_solve_noticed_in_a_terminal_is_wrapped_up_before_asking_for_a_new_problem(self):
+    def test_a_solve_noticed_in_a_terminal_gets_its_postmortem_before_asking_for_a_new_problem(self):
         self.problems = self.problems[:2]
         self.save_catalog()
         session_id = self.start_active()
         self.run_at(10, "note", "dp on prefixes", "80")
         self.submissions = [submission(problem(1693, "C"), ROUND_START + 3600)]
         with patch.object(gitgud_notes, "interactive", return_value=True), \
-                patch("builtins.input", side_effect=["40m hrad", "40m hard", "1", "1+", "prefixes first", "n"]) as asked:
+                patch("builtins.input", side_effect=["1", "1+", "prefixes first", "n"]) as asked:
             output = self.run_at(120, "--notes")
         self.assertEqual([call.args[0].strip().split("?")[0] for call in asked.call_args_list], [
-            "How long did you actually work on it, and how did it feel",
-            "How long did you actually work on it, and how did it feel",  # 'hrad' is asked again
             "Which note first contained the core idea of your solution",
             "Which conjectures were correct or incorrect",
             "What could you have noticed or asked yourself earlier",
             "Pick a new problem"])
-        self.assertIn("Solved 1693C after 1h 0m open (including breaks). Nice!\n", output)
-        self.assertNotIn("gitgud done 40m hard", output, "the hint is replaced by the question")
-        self.assertLess(output.index("Recorded 40m 0s of work and felt hard on 1693C"), output.index("Postmortem saved"))
+        self.assertIn("Solved 1693C after 1h 0m open (including breaks). Nice!\n"
+                      "Tell gitgud how it went, e.g. `gitgud done 40m hard`", output)
         self.assertIn("No new problem for now", output)
         self.assertNotIn("https://codeforces.com/contest/", output)
         self.assertIsNone(self.user()["active"])
-        solved = self.user()["training"]["sessions"][0]
-        self.assertEqual((solved["status"], solved["spent_seconds"], solved["felt"]), ("solved", 2400, "hard"))
+        self.assertEqual(self.user()["training"]["sessions"][0]["status"], "solved")
         self.assertEqual(self.notes_file()[session_id]["lesson"], "prefixes first")
+        # No new problem asked for: `done` still reports on the solve.
+        self.assertIn("Recorded 40m 0s of work on 1693C", self.run_at(121, "done", "40m"))
 
-        # Without --notes there is no postmortem; Enter skips the report and takes a new problem.
+        # Without --notes there is no postmortem; Enter takes a new problem.
         self.save_user(active=self.active(self.problems[1]))
         self.submissions.insert(0, submission(self.problems[1], ROUND_START + 7300))
         with patch.object(gitgud_notes, "interactive", return_value=True), \
-                patch("builtins.input", side_effect=["", ""]) as asked:
+                patch("builtins.input", side_effect=[""]) as asked:
             output = self.run_at(130)
-        self.assertEqual(asked.call_count, 2)
+        self.assertEqual(asked.call_count, 1)
         self.assertIn("Solved 1700A", output)
         self.assertIn("No unsolved problems match your filters.", output, "it went on to pick")
+
+    def test_after_done_closed_the_solve_plain_gitgud_picks_without_asking(self):
+        self.problems = self.problems[:2]
+        self.save_catalog()
+        self.start_active()
+        self.submissions = [submission(problem(1693, "C"), ROUND_START + 3600)]
+        with patch.object(gitgud_notes, "interactive", return_value=True), \
+                patch("builtins.input", side_effect=["look closer"]):
+            self.run_at(120, "done", "40m", "hard", "--notes")
+        with patch.object(gitgud_notes, "interactive", return_value=True), \
+                patch("builtins.input", side_effect=AssertionError("nothing may be asked")):
+            output = self.run_at(121, "--notes")
+        self.assertIn("https://codeforces.com/contest/1700/problem/A", output)
 
     def test_start_makes_a_chosen_problem_current_and_it_works_like_a_picked_one(self):
         p = problem(1700, "B", "One more task", rating=3100)  # outside the default rating filter
@@ -765,14 +776,15 @@ class GitgudTests(unittest.TestCase):
         self.assertIn("Not started: you attempted 1700A in a contest", self.run_at(43, "start", "1700A"))
         self.assertIsNone(self.user()["active"])
 
-    def test_start_wraps_up_a_solve_it_notices_first(self):
-        self.save_user(active=self.active())
+    def test_start_gives_a_solve_it_notices_its_postmortem_first(self):
+        session_id = self.start_active()
         self.submissions = [submission(problem(1693, "C"), ROUND_START + 600)]
         with patch.object(gitgud_notes, "interactive", return_value=True), \
-                patch("builtins.input", side_effect=["easy"]) as asked:
-            output = self.run_at(20, "start", "1700A")
-        self.assertEqual(asked.call_count, 1, "no postmortem without --notes, and no 'new problem?' question")
-        self.assertLess(output.index("Recorded felt easy on 1693C"), output.index("Your current problem"))
+                patch("builtins.input", side_effect=["read it twice"]) as asked:
+            output = self.run_at(20, "start", "1700A", "--notes")
+        self.assertEqual(asked.call_count, 1, "only the lesson (no notes), and no 'new problem?' question")
+        self.assertLess(output.index("Postmortem saved"), output.index("Your current problem"))
+        self.assertEqual(self.notes_file()[session_id]["lesson"], "read it twice")
         self.assertEqual(self.user()["active"]["index"], "A")
 
     def test_each_attempt_at_a_problem_keeps_its_own_notes(self):

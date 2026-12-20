@@ -548,31 +548,22 @@ def parse_note(ap, words):
         ap.error(f"{error}; if it's part of the note, {quote}")
 
 
-def report_from_words(words):
-    """(seconds or None, feeling or None) from words like "40m hard", in any order. Raises
-    ValueError saying what is wrong (shared by `gitgud done` and the question after a solve)."""
+def parse_report(ap, words):
+    """(seconds or None, feeling or None) from `gitgud done` arguments, in any order."""
     seconds = felt = None
     for word in words:
         if word.lower() in training.FEELINGS:
             if felt is not None:
-                raise ValueError("give at most one feeling (easy, ok or hard)")
+                ap.error("give at most one feeling (easy, ok or hard)")
             felt = word.lower()
             continue
         if seconds is not None:
-            raise ValueError(f"unexpected {word!r}: give at most one TIME and one FEEL (easy, ok or hard)")
+            ap.error(f"unexpected {word!r}: give at most one TIME and one FEEL (easy, ok or hard)")
         try:
             seconds = parse_duration(word)
         except argparse.ArgumentTypeError as error:
-            raise ValueError(f"{word!r} is neither a feeling (easy, ok, hard) nor a time: {error}") from None
+            ap.error(f"{word!r} is neither a feeling (easy, ok, hard) nor a time: {error}")
     return seconds, felt
-
-
-def parse_report(ap, words):
-    """(seconds or None, feeling or None) from `gitgud done` arguments, in any order."""
-    try:
-        return report_from_words(words)
-    except ValueError as error:
-        ap.error(str(error))
 
 
 def load_user(cache, handle):
@@ -625,8 +616,8 @@ def pick(args, tracker, unsolved, profile, suggestions):
 
 
 def run(args):
-    """The single flow of every command: sync, close the active problem if it is finished (and
-    wrap a solve up, see wrap_up_solve), then record / report / pick / start depending on
+    """The single flow of every command: sync, close the active problem if it is finished (with
+    --notes, a solve noticed by `next` / `start` gets its postmortem right away), then record / report / pick / start depending on
     `args.command`. `note` and `notes` stop early
     (run_offline): they never contact Codeforces."""
     if args.command in OFFLINE_COMMANDS:
@@ -661,14 +652,14 @@ def run(args):
     closed = tracker.update_active(active, already_solved=active_solved, close_as=close_as)
     if active_solved or closed:
         active = None
-    # A solve noticed by `next` / `start` is wrapped up before anything new starts: in a terminal,
-    # gitgud asks how it went (and the postmortem, with --notes) right away, instead of picking
-    # the next problem first and leaving `gitgud done` to report on the previous one.
-    wrap_up = (closed if command in PICKING_COMMANDS and closed and closed["status"] == "solved"
-               and notes.interactive() else None)
+    # A solve noticed by `next` / `start` is wrapped up before anything new starts: in a terminal
+    # with --notes, the postmortem comes right away, before the next problem is picked (`next`
+    # then asks whether to pick one at all).
+    wrap_up = (closed if args.notes and command in PICKING_COMMANDS and closed
+               and closed["status"] == "solved" and notes.interactive() else None)
     if closed:
         message = training.closing_message(closed)
-        if (command in ("done", "give-up") or wrap_up) and closed["status"] == "solved":
+        if command in ("done", "give-up") and closed["status"] == "solved":
             message = message.split("\n")[0]  # the hint to run `gitgud done` is moot here
         print(message)
     elif close_as and not active:
@@ -706,8 +697,7 @@ def run(args):
     if wrap_up:
         user["active"] = None
         training.save_json(USER_CACHE, cache)  # the solve is kept whatever happens during the questions
-        wrap_up_solve(args, tracker, wrap_up)
-        training.save_json(USER_CACHE, cache)
+        run_postmortem(args.handle, wrap_up)
 
     if command == "next":
         if active:
@@ -763,22 +753,6 @@ def confirm(question):
         print()
         return False
     return answer in ("", "y", "yes")
-
-
-def wrap_up_solve(args, tracker, session):
-    """Right after `next` / `start` notices a solve, in a terminal: ask for the report
-    `gitgud done TIME FEEL` would take, then (with --notes) the postmortem. Enter skips; `gitgud
-    done` can still report or edit later."""
-    try:
-        report = notes.ask_valid("How long did you actually work on it, and how did it feel? "
-                                 "(e.g. 40m hard; Enter to skip) ", lambda raw: report_from_words(raw.split()))
-    except (EOFError, KeyboardInterrupt):
-        print()
-        report = notes.SKIP
-    if report is not notes.SKIP:
-        print(tracker.record_report(*report))
-    if args.notes:
-        run_postmortem(args.handle, session)
 
 
 def start_chosen(args, tracker, problemset, contest_by_id, solved):

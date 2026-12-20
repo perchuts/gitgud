@@ -155,14 +155,14 @@ You can't just declare a problem solved. Every run checks your Codeforces submis
 problem counts as solved at your first Accepted. The run that notices it says so, e.g.
 `Solved 1858D after 58m 0s open (including breaks)`.
 
-When plain `gitgud` (or `gitgud start`) is the run that notices, in a terminal it wraps the solve
-up before anything new starts:
+If you run `gitgud done` after your Accepted, the next plain `gitgud` just gives you a new
+problem. If plain `gitgud` is the run that notices the solve instead, in a terminal it finishes
+the solve before anything new starts:
 
 ```console
 $ gitgud --notes
 Solved 1858D after 58m 0s open (including breaks). Nice!
-How long did you actually work on it, and how did it feel? (e.g. 40m hard; Enter to skip) 55m hard
-Recorded 55m 0s of work and felt hard on 1858D (Trees and Segments, solved).
+Tell gitgud how it went, e.g. `gitgud done 40m hard` (time worked; easy / ok / hard).
 
 Postmortem for 1858D (Trees and Segments, solved). Press Enter to skip a question.
 ...
@@ -172,9 +172,10 @@ Pick a new problem? [Y/n] n
 No new problem for now. Run `gitgud` for one, or `gitgud start PROBLEM` to choose one yourself.
 ```
 
-The postmortem only comes with `--notes`. Enter takes a new problem; `n` leaves you without one,
-e.g. to go on with the same contest using `gitgud start`. Outside a terminal (in a script),
-nothing is asked: the run reports the solve and picks the next problem.
+The postmortem only comes with `--notes`, and `gitgud start` does the same minus the last
+question. Enter takes a new problem; `n` leaves you without one, e.g. to go on with the same
+contest using `gitgud start`. Outside a terminal (in a script), nothing is asked: the run reports
+the solve and picks the next problem.
 
 gitgud can't tell thinking time from a break, and it doesn't know how hard the problem felt.
 Tell it with `gitgud done`. Both parts are optional and can come in either order:
@@ -304,7 +305,7 @@ With `--notes` in your config file, gitgud also:
 - reminds you to write a note once your problem has been open 15 minutes without one
   (`--note-reminder MIN`, `0` = never);
 - ends `gitgud done` and `gitgud give-up` with a short postmortem, like the one at the top of
-  this page (also asked right after plain `gitgud` notices a solve, see [Reporting a solve](#reporting-a-solve)). It lists your notes, then asks three questions. Press Enter to skip any of them:
+  this page (also asked when plain `gitgud` or `gitgud start` is the run that notices a solve, see [Reporting a solve](#reporting-a-solve)). It lists your notes, then asks three questions. Press Enter to skip any of them:
   1. Which note first contained the core idea of your solution? (Not after a give-up.)
   2. Which conjectures (notes with a confidence) were correct or incorrect? `1- 3+` marks
      note 1 incorrect and note 3 correct. An idea you dropped or never checked can stay ungraded.

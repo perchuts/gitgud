@@ -82,10 +82,11 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   picked one (session, notes, `done`, postmortem; clock starts at `start`), any filters; the session
   gets `chosen: true`; it is not added to `suggestions`. Refused for solved problems and for
   contest/virtual-attempted ones (like `log`).
-- Wrap-up: when `next` / `start` closes a solved active problem and stdin/stdout are terminals
-  (`notes.interactive()`), it saves the cache, asks for the `done` report (TIME FEEL, Enter skips),
-  then the postmortem (only with --notes), then `next` asks "Pick a new problem?" (Enter = yes)
-  before picking (`wrap_up_solve`). Not a terminal: nothing is asked and `next` picks as before.
+- Wrap-up: when the `next` / `start` run is the one that closes a solved active problem and
+  stdin/stdout are terminals (`notes.interactive()`), it saves the cache, runs the postmortem
+  (only with --notes), then `next` asks "Pick a new problem?" (Enter = yes) before picking. If an
+  earlier run (e.g. `done`) closed it, `next` just picks. Not a terminal: nothing is asked and
+  `next` picks as before. Time / feel are reported only with `gitgud done TIME FEEL`.
 - Sessions: status is one of active / solved / given_up / replaced (= `skip`) / already_solved /
   logged (= `gitgud log PROBLEM`: solved outside gitgud; started_at/ended_at = first submission /
   first AC, no `elapsed_seconds`, `spent_seconds` uncapped; counts as a solve in --smart but not in
@@ -107,8 +108,8 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   Otherwise say "unavailable" and why. Prior exposure to a problem is always flagged.
 - Upsolves never turn a contest/virtual failure into a success.
 - **Practice notes are opt-in**: without `--notes`, no notes question is asked and nothing
-  notes-related is printed (`note` / `notes` work either way; the wrap-up's report and
-  "new problem?" questions are not notes). Note times are always automatic; never ask the user for a time.
+  notes-related is printed (`note` / `notes` work either way; the wrap-up's
+  "Pick a new problem?" question is not a notes question). Note times are always automatic; never ask the user for a time.
   The postmortem (after `done` / `give-up`, on the session `done` reports on) runs only when stdin and
   stdout are terminals, after the cache is saved; Enter skips a question and keeps an earlier
   answer, `-` clears one. The report counts whole minutes since the suggestion (breaks included) and

@@ -8,11 +8,12 @@ User docs: README.md. Only dependency: `requests`.
 
 ## Run / test
 - Run: `python3 gitgud.py [COMMAND] --handle H [options]` (commands in `COMMANDS`: next (default),
-  done, give-up, skip, log, note, show, stats, solved, topics, vc, notes; the command must come first). Defaults come
+  start, done, give-up, skip, log, note, show, stats, solved, topics, vc, notes; the command must come first). Defaults come
   from `~/.config/gitgud/config` (options written as on the command line; CLI options override them).
   `[name]` lines start profiles: their options are appended after the top part only with
   `--profile name` (from the CLI, else from the top part; `read_config` / `config_args`).
-  Only `next` ever picks a problem; every other command records or reports. `note` and `notes`
+  Only `next` ever picks a problem and only `start PROBLEM` sets one the user chose
+  (`PICKING_COMMANDS`); every other command records or reports. `note` and `notes`
   (`OFFLINE_COMMANDS`) never contact Codeforces: they read the caches as the last run saved them.
 - Tests: `python3 -m unittest` — mocked API, temp caches, no network. Keep it that way.
 - Don't touch the user's real caches in `~/.cache/gitgud/` or notes in `~/.local/share/gitgud/`
@@ -50,7 +51,7 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   drives incremental sync), `active` (current problem + `picked_at`, `session_id`),
   `suggestions` (recent picks), `training` = Tracker data: `submissions` (by id, trimmed fields),
   `sessions` (optional `profile` = the config profile that picked it, also on `active` and
-  `suggestions`; optional `spent_seconds` = user-reported working time and `felt` = easy/ok/hard,
+  `suggestions`; optional `chosen: true` = set with `gitgud start`, also on `active`; optional `spent_seconds` = user-reported working time and `felt` = easy/ok/hard,
   both from `gitgud done` / `gitgud give-up TIME` / `gitgud log`),
   `virtual_reports`, `baseline`.
 - `contest_analysis/`: standings / rating changes of finished contests (immutable, cached forever).
@@ -75,14 +76,23 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   Hello/Good Bye, think-cell, unlabeled "Codeforces Round") -> combined, else its division(s).
   So `--divs 1` is plain Div. 1 only. `contest_divisions` (raw labels) is still the building block.
 - One active problem per handle, whatever the profile; `next` flags an active problem outside
-  the current filters instead of replacing it.
+  the current filters instead of replacing it (not one the user chose), and `start` refuses
+  while one is active (the user gives it up / skips it first).
+- `gitgud start PROBLEM` (`start_chosen`): the chosen problem becomes active exactly like a
+  picked one (session, notes, `done`, postmortem; clock starts at `start`), any filters; the session
+  gets `chosen: true`; it is not added to `suggestions`. Refused for solved problems and for
+  contest/virtual-attempted ones (like `log`).
+- Wrap-up: when `next` / `start` closes a solved active problem and stdin/stdout are terminals
+  (`notes.interactive()`), it saves the cache, asks for the `done` report (TIME FEEL, Enter skips),
+  then the postmortem (only with --notes), then `next` asks "Pick a new problem?" (Enter = yes)
+  before picking (`wrap_up_solve`). Not a terminal: nothing is asked and `next` picks as before.
 - Sessions: status is one of active / solved / given_up / replaced (= `skip`) / already_solved /
   logged (= `gitgud log PROBLEM`: solved outside gitgud; started_at/ended_at = first submission /
   first AC, no `elapsed_seconds`, `spent_seconds` uncapped; counts as a solve in --smart but not in
   `stats` totals or `gitgud done`; refused for gitgud-solved or contest/virtual-attempted problems).
   Solves are detected from synced submissions (first solo AC), never assumed. `gitgud done` reports on
-  the latest solved or given-up session, even when a new problem is active (plain `gitgud` picks one in
-  the run that notices an AC), until the user submits to the active problem: from then on `done` means
+  the latest solved or given-up session, even when a new problem is active (outside a terminal, plain `gitgud`
+  picks one in the run that notices an AC), until the user submits to the active problem: from then on `done` means
   that one and refuses while it has no AC. A run that closes the active problem says so (`closing_message`). Two times, never mixed:
   "time open" = suggestion to first AC **including breaks** (say so wherever it is shown;
   don't call it "wall clock"), and `spent_seconds` = the user's own estimate via `gitgud done TIME`
@@ -96,8 +106,9 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   validated against official results, >= 20 rated opponents, finished, nothing pending).
   Otherwise say "unavailable" and why. Prior exposure to a problem is always flagged.
 - Upsolves never turn a contest/virtual failure into a success.
-- **Practice notes are opt-in**: without `--notes`, no command asks anything or prints anything new
-  (`note` / `notes` work either way). Note times are always automatic; never ask the user for a time.
+- **Practice notes are opt-in**: without `--notes`, no notes question is asked and nothing
+  notes-related is printed (`note` / `notes` work either way; the wrap-up's report and
+  "new problem?" questions are not notes). Note times are always automatic; never ask the user for a time.
   The postmortem (after `done` / `give-up`, on the session `done` reports on) runs only when stdin and
   stdout are terminals, after the cache is saved; Enter skips a question and keeps an earlier
   answer, `-` clears one. The report counts whole minutes since the suggestion (breaks included) and

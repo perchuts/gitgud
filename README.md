@@ -138,8 +138,9 @@ gitgud done 40m hard    # how long you actually worked, and how it felt
 gitgud                  # the next problem
 ```
 
-Only plain `gitgud` ever gives you a problem. Every other command records something or prints
-a report, so you can run them at any time without a new problem showing up.
+Only plain `gitgud` gives you a problem, and only `gitgud start PROBLEM` sets one you chose
+(see [Choosing a problem yourself](#choosing-a-problem-yourself)). Every other command records
+something or prints a report, so you can run them at any time without a new problem showing up.
 
 Stuck or not interested?
 
@@ -154,6 +155,27 @@ You can't just declare a problem solved. Every run checks your Codeforces submis
 problem counts as solved at your first Accepted. The run that notices it says so, e.g.
 `Solved 1858D after 58m 0s open (including breaks)`.
 
+When plain `gitgud` (or `gitgud start`) is the run that notices, in a terminal it wraps the solve
+up before anything new starts:
+
+```console
+$ gitgud --notes
+Solved 1858D after 58m 0s open (including breaks). Nice!
+How long did you actually work on it, and how did it feel? (e.g. 40m hard; Enter to skip) 55m hard
+Recorded 55m 0s of work and felt hard on 1858D (Trees and Segments, solved).
+
+Postmortem for 1858D (Trees and Segments, solved). Press Enter to skip a question.
+...
+Postmortem saved; `gitgud notes` shows it.
+
+Pick a new problem? [Y/n] n
+No new problem for now. Run `gitgud` for one, or `gitgud start PROBLEM` to choose one yourself.
+```
+
+The postmortem only comes with `--notes`. Enter takes a new problem; `n` leaves you without one,
+e.g. to go on with the same contest using `gitgud start`. Outside a terminal (in a script),
+nothing is asked: the run reports the solve and picks the next problem.
+
 gitgud can't tell thinking time from a break, and it doesn't know how hard the problem felt.
 Tell it with `gitgud done`. Both parts are optional and can come in either order:
 
@@ -166,10 +188,31 @@ gitgud give-up 2h        # give up, recording 2h of work
 - `TIME` is `45m`, `2h`, `1h30m`, `1d`, or a bare number of minutes (`90`). It can't be longer
   than the time since the problem was suggested.
 - `FEEL` is `easy`, `ok` or `hard`.
-- It applies to your latest solved or given-up problem, so you can report later, even after
-  plain `gitgud` has given you the next problem. Reporting again overwrites what you reported before.
+- It applies to your latest solved or given-up problem, so you can report later (or again), even
+  after gitgud has given you the next problem. Reporting again overwrites what you reported before.
 - Once you have submitted to your current problem, `done` is about that one: until it has an
   Accepted, `done` says so and records nothing.
+
+### Choosing a problem yourself
+
+Want to go on with the contest your last problem came from? Make the next one your current
+problem yourself:
+
+```bash
+gitgud start 1858E
+gitgud start https://codeforces.com/contest/1858/problem/E
+```
+
+From then on it works exactly like a problem gitgud picked: the clock starts now, and
+`gitgud note`, `gitgud done`, `give-up`, `skip` and the postmortem all apply to it. It may be
+outside your filters (that's usually the point), and `gitgud stats` marks it `your choice`.
+
+- `PROBLEM` is written as for `gitgud log` below.
+- You can only have one current problem: if you have one, `start` refuses until you solve it or
+  drop it with `gitgud give-up` / `gitgud skip`.
+- Problems you already solved, and problems you tried in a contest or virtual contest (an upsolve
+  can't turn that attempt into a success), can't be started.
+- Already solved it without gitgud? Use `gitgud log` instead.
 
 ### Problems you solved on your own
 
@@ -261,7 +304,7 @@ With `--notes` in your config file, gitgud also:
 - reminds you to write a note once your problem has been open 15 minutes without one
   (`--note-reminder MIN`, `0` = never);
 - ends `gitgud done` and `gitgud give-up` with a short postmortem, like the one at the top of
-  this page. It lists your notes, then asks three questions. Press Enter to skip any of them:
+  this page (also asked right after plain `gitgud` notices a solve, see [Reporting a solve](#reporting-a-solve)). It lists your notes, then asks three questions. Press Enter to skip any of them:
   1. Which note first contained the core idea of your solution? (Not after a give-up.)
   2. Which conjectures (notes with a confidence) were correct or incorrect? `1- 3+` marks
      note 1 incorrect and note 3 correct. An idea you dropped or never checked can stay ungraded.
@@ -423,6 +466,7 @@ The command always comes first: `gitgud done 40m --no-progress`, not
 | `gitgud done [TIME] [FEEL]` | Reports on the problem you solved, see [Reporting a solve](#reporting-a-solve). |
 | `gitgud give-up [TIME]` | Closes the current problem as a give-up, optionally with the time you worked on it. |
 | `gitgud skip` | Drops the current problem without counting it as a give-up. |
+| `gitgud start PROBLEM` | Makes a problem you choose your current one, see [Choosing a problem yourself](#choosing-a-problem-yourself). |
 | `gitgud log PROBLEM [TIME] [FEEL]` | Adds a problem you solved outside gitgud, see [Problems you solved on your own](#problems-you-solved-on-your-own). |
 | `gitgud note ["TEXT" [CONFIDENCE]]` | Writes down a thought on the current problem, see [Practice notes](#practice-notes). |
 | `gitgud show` | Shows the current problem without ever picking one. |

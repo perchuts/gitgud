@@ -220,6 +220,8 @@ class Tracker:
         }
         if problem.get("profile"):  # the config profile that picked it; see gitgud.pick
             session["profile"] = problem.pop("profile")
+        if problem.pop("chosen", False):  # chosen by the user with `gitgud start`, not picked
+            session["chosen"] = True
         self.data["sessions"].append(session)
         return session
 
@@ -294,8 +296,7 @@ class Tracker:
             if self.identify(session["problem"]) == identity and session["status"] == "solved":
                 return (f"Not logged: {session_label(session)} is already a gitgud session; "
                         "report on it with `gitgud done TIME FEEL` instead.")
-        if any(self.identify(s["problem"]) == identity
-               for group in self.contest_groups().values() for s in group):
+        if self.attempted_in_contest(identity):
             return (f"Not logged: you attempted {name} in a contest or virtual contest, "
                     "which --smart already counts.")
         session = next((s for s in self.data["sessions"]
@@ -307,6 +308,11 @@ class Tracker:
         recorded = [f"{summary['failed_attempts']} wrong submission(s) before AC"]
         recorded += self._apply_report(session, seconds, felt)
         return f"Logged {session_label(session)}: {', '.join(recorded)}. --smart will learn from it."
+
+    def attempted_in_contest(self, identity):
+        """Whether the user submitted to this problem during a live or virtual contest."""
+        return any(self.identify(s["problem"]) == identity
+                   for group in self.contest_groups().values() for s in group)
 
     def _apply_report(self, session, seconds, felt):
         """Store a working time and/or feeling on `session`; returns what was recorded, as text."""
@@ -379,8 +385,9 @@ class Tracker:
                 timing = f"{duration_label(s['spent_seconds'])} reported ({timing})"
             felt = f" | felt {s['felt']}" if "felt" in s else ""
             profile = f" | profile {s['profile']}" if s.get("profile") else ""
+            chosen = " | your choice" if s.get("chosen") else ""
             print(f"    {p['contestId']}{p['index']}: {s['status']} | {timing}"
-                  f" | submissions={s.get('attempts', 0)}{felt}{profile}{details}")
+                  f" | submissions={s.get('attempts', 0)}{felt}{profile}{chosen}{details}")
         if not sessions:
             print("    no tracked sessions yet; request a problem to start one")
 

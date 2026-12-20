@@ -176,24 +176,36 @@ def problem_identity(p, contest_by_id):
     return ("key", problem_key(p))
 
 
+def solved_counts(problemset):
+    return {(s["contestId"], s["index"]): s["solvedCount"] for s in problemset["problemStatistics"]}
+
+
+def catalog_problem(p, contest, counts):
+    """A catalog problem with the fields gitgud shows and stores for an active problem. Rating and
+    year are left out when Codeforces doesn't have them (new problems are unrated for a while)."""
+    problem = {"contestId": p["contestId"], "index": p["index"], "name": p["name"],
+               "type": p.get("type", "PROGRAMMING"), "tags": p.get("tags", []), "contest": contest.get("name", ""),
+               "solvedCount": counts.get((p["contestId"], p["index"]), 0)}
+    if "rating" in p:
+        problem["rating"] = p["rating"]
+    if "startTimeSeconds" in contest:
+        problem["year"] = datetime.fromtimestamp(contest["startTimeSeconds"], timezone.utc).year
+    return problem
+
+
 def build_candidates(problemset, contest_by_id, args):
     """Problems matching the rating, year, and division filters."""
-    solved_counts = {(s["contestId"], s["index"]): s["solvedCount"] for s in problemset["problemStatistics"]}
+    counts = solved_counts(problemset)
     candidates = []
     for p in problemset["problems"]:
         contest = contest_by_id.get(p.get("contestId"), {})
         if "rating" not in p or "startTimeSeconds" not in contest:
             continue
-        year = datetime.fromtimestamp(contest["startTimeSeconds"], timezone.utc).year
+        problem = catalog_problem(p, contest, counts)
         if (args.min_rating <= p["rating"] <= args.max_rating
-                and args.from_year <= year <= args.to_year
+                and args.from_year <= problem["year"] <= args.to_year
                 and round_categories(contest["name"]) & args.divs):
-            candidates.append({
-                "contestId": p["contestId"], "index": p["index"], "name": p["name"],
-                "type": p.get("type", "PROGRAMMING"), "rating": p["rating"], "tags": p.get("tags", []),
-                "year": year, "contest": contest["name"],
-                "solvedCount": solved_counts.get((p["contestId"], p["index"]), 0),
-            })
+            candidates.append(problem)
     return candidates
 
 
@@ -354,6 +366,7 @@ def config_args(ap, argv):
 # Every command; plain `gitgud` (no command) is "next". Only "next" ever picks a problem.
 COMMANDS = {
     "next": "show your current problem, or pick a new one if you have none",
+    "start": "make a problem you choose the current one, e.g. the next one of the same contest",
     "done": "report on the problem you solved: time worked and/or how it felt",
     "give-up": "close the current problem as given up",
     "skip": "drop the current problem without counting it as a give-up",
@@ -366,6 +379,8 @@ COMMANDS = {
     "vc": "virtual contest reports",
     "notes": "your practice notes and postmortems as Markdown or CSV, e.g. for an LLM",
 }
+# Commands that can start a new active problem (and so wrap up a solve they notice first).
+PICKING_COMMANDS = ("next", "start")
 # Commands that only use the local files and never contact Codeforces (see run_offline).
 OFFLINE_COMMANDS = ("note", "notes")
 # Flags from before the subcommands, mapped to what replaced them (for a helpful error).
@@ -443,6 +458,9 @@ def command_parser(command):
         ap.add_argument("report", nargs="*", metavar="TIME|FEEL",
                         help="time you actually worked (45m, 1h30m, 90 = minutes) and/or how it felt: "
                              + ", ".join(training.FEELINGS) + "; either order")
+    elif command == "start":
+        ap.add_argument("problem", type=parse_problem_ref, metavar="PROBLEM",
+                        help="the problem to work on, e.g. 1234D or its Codeforces URL")
     elif command == "log":
         ap.add_argument("problem", type=parse_problem_ref, metavar="PROBLEM",
                         help="the problem you solved, e.g. 1234C or its Codeforces URL")
@@ -530,22 +548,31 @@ def parse_note(ap, words):
         ap.error(f"{error}; if it's part of the note, {quote}")
 
 
-def parse_report(ap, words):
-    """(seconds or None, feeling or None) from `gitgud done` arguments, in any order."""
+def report_from_words(words):
+    """(seconds or None, feeling or None) from words like "40m hard", in any order. Raises
+    ValueError saying what is wrong (shared by `gitgud done` and the question after a solve)."""
     seconds = felt = None
     for word in words:
         if word.lower() in training.FEELINGS:
             if felt is not None:
-                ap.error("give at most one feeling (easy, ok or hard)")
+                raise ValueError("give at most one feeling (easy, ok or hard)")
             felt = word.lower()
             continue
         if seconds is not None:
-            ap.error(f"unexpected {word!r}: give at most one TIME and one FEEL (easy, ok or hard)")
+            raise ValueError(f"unexpected {word!r}: give at most one TIME and one FEEL (easy, ok or hard)")
         try:
             seconds = parse_duration(word)
         except argparse.ArgumentTypeError as error:
-            ap.error(f"{word!r} is neither a feeling (easy, ok, hard) nor a time: {error}")
+            raise ValueError(f"{word!r} is neither a feeling (easy, ok, hard) nor a time: {error}") from None
     return seconds, felt
+
+
+def parse_report(ap, words):
+    """(seconds or None, feeling or None) from `gitgud done` arguments, in any order."""
+    try:
+        return report_from_words(words)
+    except ValueError as error:
+        ap.error(str(error))
 
 
 def load_user(cache, handle):
@@ -598,8 +625,9 @@ def pick(args, tracker, unsolved, profile, suggestions):
 
 
 def run(args):
-    """The single flow of every command: sync, close the active problem if it is finished,
-    then record / report / pick depending on `args.command`. `note` and `notes` stop early
+    """The single flow of every command: sync, close the active problem if it is finished (and
+    wrap a solve up, see wrap_up_solve), then record / report / pick / start depending on
+    `args.command`. `note` and `notes` stop early
     (run_offline): they never contact Codeforces."""
     if args.command in OFFLINE_COMMANDS:
         run_offline(args)
@@ -633,9 +661,14 @@ def run(args):
     closed = tracker.update_active(active, already_solved=active_solved, close_as=close_as)
     if active_solved or closed:
         active = None
+    # A solve noticed by `next` / `start` is wrapped up before anything new starts: in a terminal,
+    # gitgud asks how it went (and the postmortem, with --notes) right away, instead of picking
+    # the next problem first and leaving `gitgud done` to report on the previous one.
+    wrap_up = (closed if command in PICKING_COMMANDS and closed and closed["status"] == "solved"
+               and notes.interactive() else None)
     if closed:
         message = training.closing_message(closed)
-        if command in ("done", "give-up") and closed["status"] == "solved":
+        if (command in ("done", "give-up") or wrap_up) and closed["status"] == "solved":
             message = message.split("\n")[0]  # the hint to run `gitgud done` is moot here
         print(message)
     elif close_as and not active:
@@ -670,18 +703,31 @@ def run(args):
     profile = (tracker.topic_profile(args.min_rating, args.max_rating, args.training_window)
                if (command == "next" and args.smart) or command == "topics" else {})
 
+    if wrap_up:
+        user["active"] = None
+        training.save_json(USER_CACHE, cache)  # the solve is kept whatever happens during the questions
+        wrap_up_solve(args, tracker, wrap_up)
+        training.save_json(USER_CACHE, cache)
+
     if command == "next":
         if active:
             print("Your current problem (solve it, or run `gitgud give-up` / `gitgud skip`):")
             print_problem(active, args)
-            if identify(active) not in {identify(p) for p in unsolved}:
+            if not active.get("chosen") and identify(active) not in {identify(p) for p in unsolved}:
                 print("It doesn't match your current filters (picked with other options or profile?); "
                       "`gitgud skip` replaces it with one that does.")
             reminder = args.notes and open_notebook(args.handle)[1].reminder(active, tracker.now, args.note_reminder)
             if reminder:
                 print(reminder)
+        elif closed and notes.interactive() and not confirm("\nPick a new problem? [Y/n] "):
+            print("No new problem for now. Run `gitgud` for one, or `gitgud start PROBLEM` to choose one yourself.")
         else:
             active = pick(args, tracker, unsolved, profile, user["suggestions"])
+    elif command == "start" and active:
+        print(f"You already have a current problem, {active['contestId']}{active['index']}: solve it, or drop it "
+              "with `gitgud give-up` / `gitgud skip`, then run `gitgud start` again.")
+    elif command == "start":
+        active = start_chosen(args, tracker, problemset, contest_by_id, solved)
     elif command == "show":
         print_active(active, args)
         print(f"Unsolved problems matching your filters: {len(unsolved)}")
@@ -707,6 +753,65 @@ def run(args):
     training.save_json(USER_CACHE, cache)
     if postmortem:
         run_postmortem(args.handle, postmortem)
+
+
+def confirm(question):
+    """Ask a yes/no question; Enter means yes, Ctrl-C / Ctrl-D mean no."""
+    try:
+        answer = input(question).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return answer in ("", "y", "yes")
+
+
+def wrap_up_solve(args, tracker, session):
+    """Right after `next` / `start` notices a solve, in a terminal: ask for the report
+    `gitgud done TIME FEEL` would take, then (with --notes) the postmortem. Enter skips; `gitgud
+    done` can still report or edit later."""
+    try:
+        report = notes.ask_valid("How long did you actually work on it, and how did it feel? "
+                                 "(e.g. 40m hard; Enter to skip) ", lambda raw: report_from_words(raw.split()))
+    except (EOFError, KeyboardInterrupt):
+        print()
+        report = notes.SKIP
+    if report is not notes.SKIP:
+        print(tracker.record_report(*report))
+    if args.notes:
+        run_postmortem(args.handle, session)
+
+
+def start_chosen(args, tracker, problemset, contest_by_id, solved):
+    """`gitgud start PROBLEM`: make a problem the user chose the active one, exactly as if `next`
+    had picked it (same session, notes, `done`, postmortem; the clock starts now), whatever the
+    filters say. Returns the new active problem, or None after saying why it was refused.
+
+    Refused for a problem already solved, and for one attempted in a contest or virtual contest:
+    --smart already counts that attempt, and an upsolve must not turn it into a success.
+    """
+    contest_id, index = args.problem
+    name = f"{contest_id}{index}"
+    found = next((p for p in problemset["problems"]
+                  if p.get("contestId") == contest_id and p.get("index") == index), None)
+    if found is None:
+        print(f"{name} isn't in the Codeforces problemset catalog (if it's brand new, "
+              "try again with --refresh-catalog).")
+        return None
+    problem = catalog_problem(found, contest_by_id.get(contest_id, {}), solved_counts(problemset))
+    identity = tracker.identify(problem)
+    if identity in solved:
+        print(f"You already solved {name}.")
+        return None
+    if tracker.attempted_in_contest(identity):
+        print(f"Not started: you attempted {name} in a contest or virtual contest, which --smart already counts.")
+        return None
+    # `chosen` marks the session as the user's pick (shown in `stats`); `profile` as in pick().
+    active = {**problem, "picked_at": now_ts(), "chosen": True,
+              **({"profile": args.profile} if args.profile else {})}
+    tracker.ensure_session(active)
+    print("Your current problem (`gitgud note`, `gitgud done` and the rest work as usual):")
+    print_problem(active, args)
+    return active
 
 
 def open_notebook(handle):

@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ import requests
 
 import gitgud
 import gitgud_mashup as mashup
+import gitgud_render as render
 import gitgud_training as training
 
 ROUND = 1675209600  # 2023
@@ -52,6 +54,12 @@ def row(handle, score, results, start=START, mode="VIRTUAL", rank=1):
     if start is not None:
         party["startTimeSeconds"] = start
     return {"party": party, "rank": rank, "points": score, "penalty": 14, "problemResults": results}
+
+
+class Terminal(io.StringIO):
+    """Standard output as an interactive terminal would report it."""
+    def isatty(self):
+        return True
 
 
 def result(points=0, at=None, rejected=0):
@@ -114,8 +122,9 @@ class MashupTests(unittest.TestCase):
         start = params["from"] - 1
         return batch[start:start + params["count"]]
 
-    def cli(self, *args):
-        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+    def cli(self, *args, terminal=False):
+        with redirect_stdout(Terminal() if terminal else io.StringIO()) as out, \
+                redirect_stderr(io.StringIO()) as err:
             gitgud.main(args)
         return out.getvalue() + err.getvalue()
 
@@ -160,6 +169,11 @@ class MashupTests(unittest.TestCase):
         self.now = START + 9000
         self.api.reset_mock()
         return record
+
+    def no_upsolves(self):
+        """The fixture's accepted Gym submissions to B and D after the end become wrong answers."""
+        for s in self.native[:2]:
+            s["verdict"] = "WRONG_ANSWER"
 
     def event(self, identifier, letter, elapsed, verdict="OK", start=START, mode="VIRTUAL", handle="tester"):
         return submission(identifier, problem(GYM, letter), verdict, handle, mode, start + elapsed, start)
@@ -396,17 +410,18 @@ gitgud.main()
         execute("mashup", "import", str(transfer))
         execute("mashup", "note", "D", "switching back", now=START + 65)
         output = execute("mashup", "report")
-        self.assertIn("0:01:05 | D | Note — switching back", output)
+        self.assertIn("0:01:05 | D | Note | switching back", output)
         self.assertIn("Solved 2/4", output)
         training.save_json(data / "responses.json", {"user.status": []})
         self.assertEqual(output, execute("mashup", "report", "--offline"))
-        self.assertIn("(all time): 2", execute("solved"))
+        self.assertIn("(all time): 4", execute("solved"))  # A and C in the contest, B and D upsolved
 
     def test_reject_bad_inputs_and_preserve_unreadable_history(self):
         for args in (["attach", "0"], ["report", "more"], ["--list", "note"], ["--benchmark"],
                      ["--handles", "a,,b"], ["--duration", "0"], ["--preset", "missing"],
                      ["--define-preset", "broken:1:2100-2000"], ["report", "--benchmark-range", "bad"],
-                     ["note", "B"], ["report", "--benchmark", "--offline"]):
+                     ["note", "B", "a", "b", "c"], ["report", "--benchmark", "--offline"],
+                     ["status", "--format", "markdown"], ["report", "--format", "html"]):
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 self.run_mashup(*args)
         self.path.parent.mkdir(parents=True)
@@ -466,10 +481,13 @@ gitgud.main()
         self.assertIn("B | attempted, unsolved", output)
         self.assertIn("D | no submissions", output)
         self.assertIn("peer | virtual", output)
-        self.assertIn(r"0:03:00 | B | Note — switching \| from A", output)
+        self.assertIn(r"0:03:00 | B | Note | switching \| from A", output)
         self.assertLess(output.index("| CE |"), output.index("| WA |"))
-        self.assertLess(output.index("| WA |"), output.index("| Note"))
-        self.assertLess(output.index("| Note"), output.index("| AC |"))
+        self.assertLess(output.index("| WA |"), output.index("| B | Note"))
+        self.assertLess(output.index("| B | Note"), output.index("| AC |"))
+        self.assertEqual([s["id"] for s in saved["later_submissions"]], [70, 80])
+        self.assertIn("| B | upsolved (mashup) | 1:45:00 | 0:00:00 | 1 |", output)
+        self.assertIn("| 1:50:00 | 0:05:00 | D | mashup | AC |", output)
         self.api.reset_mock()
         self.assertEqual(self.run_mashup("report", "--offline"), output)
         self.assertEqual(self.run_mashup("report"), output)
@@ -598,9 +616,9 @@ gitgud.main()
         saved_bytes = self.path.read_bytes()
         self.histories["tester"] = self.native[3:8]  # the same native IDs are also visible via user.status
         solved = self.cli("solved")
-        self.assertIn("(all time): 2", solved)
-        self.assertIn("2025-12", solved)
-        self.assertNotIn("2026-01", solved)
+        self.assertIn("(all time): 4", solved)
+        self.assertRegex(solved, r"2025-12 +#+ 2\n")  # A and C in the contest
+        self.assertRegex(solved, r"2026-01 +#+ 2\n")  # B and D upsolved in the Gym
         topics = self.cli("topics", "--min-rating", "1000", "--max-rating", "3500")
         self.assertIn("3 observations", topics)
         self.assertIn("sessions: 0", self.cli("stats"))
@@ -647,6 +665,7 @@ gitgud.main()
 
     def test_later_final_user_status_verdict_survives_pending_native_snapshot(self):
         self.prepare_native()
+        self.no_upsolves()
         self.native[4]["verdict"] = "TESTING"
         self.run_mashup("report")
         self.save_catalog()
@@ -658,6 +677,7 @@ gitgud.main()
 
     def test_resubmit_only_lists_missing_public_ac_and_opens_pages_on_request(self):
         record = self.prepare_native()
+        self.no_upsolves()
         self.native.insert(3, self.event(52, "A", 901))  # first AC still wins
         self.save_catalog()
         self.histories["tester"] = [self.event(50, "C", 900), self.event(30, "A", 300)]
@@ -707,6 +727,164 @@ gitgud.main()
             self.assertNotIn("localkey", str(caught.exception))
             self.assertNotIn("apiSig", str(caught.exception))
 
+    # --- upsolves ----------------------------------------------------------------
+
+    def test_upsolves_in_the_gym_and_on_the_original_never_change_the_result(self):
+        record = self.prepare_native()
+        self.no_upsolves()  # B: a wrong answer at the end; D: a wrong answer in practice
+        d = record["originals"]["D"]
+        self.contests.append(contest(888, "2", d["contestId"], ROUND + d["contestId"]))
+        division_two = problem(888, "E", name=d["name"])
+        self.problems.append(division_two)
+        self.save_catalog()
+        output = self.run_mashup("report")
+        # A report that contacts Codeforces also syncs public history while letters are open.
+        self.assertEqual([c.args[0] for c in self.api.call_args_list],
+                         ["contest.list", "contest.standings", "contest.status", "user.status"])
+        self.assertIn("| B | not yet | — | — | 1 (1 rejected) |", output)
+        self.assertIn("| D | not yet | — | — | 1 (1 rejected) |", output)
+        fields = ("problems", "score", "penalty", "submissions", "participants", "started_at", "finished")
+        contest_result = {field: self.saved_report()[field] for field in fields}
+
+        self.native.insert(0, self.event(90, "B", 7200, mode="PRACTICE"))
+        self.histories["tester"] = [submission(95, division_two, at=START + 2 * 86400 + 600)]
+        self.api.reset_mock()
+        self.assertEqual(self.run_mashup("report"), output, "a final report is reused without --refresh")
+        self.api.assert_not_called()
+        self.cli("stats")  # any online command brings the public history up to date
+        output = self.run_mashup("report")
+        self.assertIn("| D | upsolved (original) | 2d 0h | 1d 22h | 2 (1 rejected) |", output)
+        self.assertIn("| B | not yet |", output)
+        self.api.reset_mock()
+        output = self.run_mashup("report", "--refresh")
+        self.assertEqual([c.args[0] for c in self.api.call_args_list], ["contest.standings", "contest.status"])
+        self.assertIn("| B | upsolved (mashup) | 2:00:00 | 0:15:00 | 2 (1 rejected) |", output)
+        self.assertIn("| 1:45:00 | 0:00:00 | B | mashup | WA |  |", output)
+        self.assertIn("| 2:00:00 | 0:15:00 | B | mashup | AC |  |", output)
+        self.assertIn("| 1:50:00 | 0:05:00 | D | mashup | WA |  |", output)
+        self.assertIn("| 2d 0h | 1d 22h | D | original | AC |  |", output)
+        self.assertIn("Solved 2/4", output)
+        self.assertIn("| B | attempted, unsolved | 0:06:00 | — | 1 |", output)
+        self.assertEqual({field: self.saved_report()[field] for field in fields}, contest_result)
+        self.assert_blind(output)
+        self.api.reset_mock()
+        self.assertEqual(self.run_mashup("report", "--offline"), output)
+        self.assertEqual(self.run_mashup("report"), output)
+        self.api.assert_not_called()
+
+    def test_upsolves_count_as_solves_and_resubmissions_but_not_as_contest_successes(self):
+        record = self.prepare_native()  # B and D are accepted in the Gym after the end
+        self.save_catalog()
+        self.run_mashup("report")
+        b, d = record["originals"]["B"], record["originals"]["D"]
+        self.assertIn("(all time): 4", self.cli("solved"))
+        # B's failed contest attempt stays a failure for --smart; D had no contest attempt.
+        self.assertIn("3 observations", self.cli("topics", "--min-rating", "1000", "--max-rating", "3500"))
+        self.assertIn("already solved", self.cli("start", f"{b['contestId']}{b['index']}"))
+        self.assertIn("Not logged", self.cli("log", f"{b['contestId']}{b['index']}"))
+        output = self.run_mashup("resubmit")
+        for submission_id in (30, 50, 70, 80):
+            self.assertIn(f"/gym/{GYM}/submission/{submission_id}", output)
+        self.histories["tester"] = [submission(96, d, at=START + 8000)]
+        output = self.run_mashup("resubmit")
+        self.assertNotIn("/submission/80", output)
+        self.assertIn("/submission/70", output)
+        self.assertIn("(all time): 4", self.cli("solved"))
+
+    def test_public_upsolve_logged_before_attachment_stays_a_contest_failure(self):
+        record = self.prepare_native()
+        self.no_upsolves()
+        self.save_catalog()
+        b = record["originals"]["B"]
+        self.histories["tester"] = [submission(97, b, at=START + 8640)]
+        self.assertIn("Logged", self.cli("log", f"{b['contestId']}{b['index']}"))
+        self.assertIn("logged solves", self.cli("stats"))
+        self.assertIn("| B | upsolved (original) |", self.run_mashup("report"))
+        self.assertNotIn("logged solves", self.cli("stats"))
+        self.assertIn("3 observations", self.cli("topics", "--min-rating", "1000", "--max-rating", "3500"))
+
+    # --- notes and terminal reports ---------------------------------------------
+
+    def test_mashup_note_asks_like_gitgud_note_and_the_report_shows_confidence(self):
+        record = self.prepare_native()
+        self.now = START + 120
+        with patch("builtins.input", side_effect=["  trying  greedy ", "abc", "75"]):
+            output = self.run_mashup("note", "b")
+        self.assertIn("'abc' is not a confidence", output)
+        self.assertIn("Note 1 on B (75% confident).", output)
+        self.now = START + 150
+        self.assertIn("Note 2 on B.", self.run_mashup("note", "B", "found a counterexample"))
+        self.now = START + 180
+        self.assertIn("Note 1 on C (40% confident).", self.run_mashup("note", "C", "sweep line?", "40%"))
+        with patch("builtins.input", side_effect=[""]):
+            self.assertIn("Nothing recorded.", self.run_mashup("note", "D"))
+        with patch("builtins.input", side_effect=AssertionError("nothing may be asked")), \
+                self.assertRaisesRegex(SystemExit, "no problem Z"):
+            self.run_mashup("note", "Z")
+        for args in (["note", "B", "trying", "greedy", "now"], ["note", "B", "idea", "150"], ["note", "BB", "x"],
+                     ["note"]):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                self.run_mashup(*args)
+        self.api.assert_not_called()
+        store = json.loads(gitgud.NOTES_FILE.read_text())
+        notes = store["tester"]["mashups"][record["manifest"]["id"]]
+        self.assertEqual([(n["letter"], n["text"], n["confidence"]) for n in notes],
+                         [("B", "trying greedy", 75), ("B", "found a counterexample", None), ("C", "sweep line?", 40)])
+        notes.append({"at": START + 200, "letter": "A", "text": "from an older version"})
+        training.save_json(gitgud.NOTES_FILE, store)
+        self.now = START + 9000
+        output = self.run_mashup("report")
+        self.assertIn("| 0:02:00 | B | Note (75%) | trying greedy |", output)
+        self.assertIn("| 0:02:30 | B | Note | found a counterexample |", output)
+        self.assertIn("| 0:03:20 | A | Note | from an older version |", output)
+
+    def test_terminal_layout_in_a_terminal_and_markdown_when_piped_or_asked(self):
+        self.prepare_native()
+        self.now = START + 200
+        self.run_mashup("note", "B", " ".join(["maybe greedy works"] * 12), "60")
+        self.now = START + 9000
+        piped = self.run_mashup("report")
+        self.assertIn("| Elapsed | Problem | Event | Note |", piped)
+        with patch.dict(os.environ, {"COLUMNS": "72", "NO_COLOR": "1"}):
+            self.assertEqual(self.cli("mashup", "report", "--format", "markdown", terminal=True), piped)
+            self.assert_blind(self.cli("mashup", "report", terminal=True))
+            shown = self.cli("mashup", "report", "--show-details", terminal=True)
+        lines = shown.splitlines()
+        self.assertTrue(all(len(line) <= 72 for line in lines), shown)
+        for markup in ("https://", "|", "**", "](", "# ", "\x1b["):
+            self.assertNotIn(markup, shown)
+        self.assertIn("Codeforces Gym 789123 · virtual · finished", shown)
+        self.assertRegex(shown, r"\n  A · \d+F1 · rating 1500 · solvers 998877\n")
+        self.assertRegex(shown, r"\n  B +upsolved \(mashup\) +1:45:00 +0:00:00 +1\n")
+        notes = [line for line in lines if "maybe" in line]
+        self.assertGreater(len(notes), 2, "a long note wraps")
+        self.assertEqual({line.index("maybe") for line in notes}, {notes[0].index("maybe")}, "under its column")
+        with patch.dict(os.environ, {"COLUMNS": "72", "TERM": "xterm"}):
+            os.environ.pop("NO_COLOR", None)
+            colored = self.cli("mashup", "report", terminal=True)
+            self.assertNotIn("\x1b[", self.cli("mashup", "report", "--format", "terminal"))
+        self.assertIn("\x1b[32mAC\x1b[0m", colored)
+        self.assertIn("\x1b[36mNote (60%)\x1b[0m", colored)
+        self.assertIn("\x1b[35mupsolved (mashup)\x1b[0m", colored)
+
+    def test_terminal_tables_wrap_the_last_column_and_keep_alignment_with_colors(self):
+        doc = [render.title("Report"), render.para([render.Span("Gym", url="https://example.test"), " · done"]),
+               render.table([("When", ">"), ("Event", "<"), ("Note", "<")],
+                            [["0:01:00", render.Span("WA", "bad"), "word " * 30], ["10:00:00", "AC", "x|y"]])]
+        plain = render.terminal(doc, width=60, color=False)
+        lines = plain.splitlines()
+        self.assertEqual(lines[:2], ["Report", "Gym · done"])
+        self.assertTrue(all(len(line) <= 60 for line in lines))
+        column = lines[4].index("word")
+        self.assertTrue(all(line.index("word") == column for line in lines[5:-1]))
+        self.assertEqual(lines[-1], "  10:00:00  AC     x|y")
+        colored = render.terminal(doc, width=60, color=True)
+        self.assertIn("\x1b[31mWA\x1b[0m", colored)
+        self.assertEqual(re.sub("\x1b\\[[0-9]+m", "", colored), plain)
+        markdown = render.markdown(doc)
+        self.assertIn("[Gym](https://example.test) · done", markdown)
+        self.assertIn("| 10:00:00 | AC | x\\|y |", markdown)
+
     # --- explicit historical comparison --------------------------------------
 
     def history_for(self, p):
@@ -741,10 +919,8 @@ gitgud.main()
         self.api.reset_mock()
         output = self.run_mashup("report", "--benchmark")
         self.assertEqual(self.api.call_count, 2 * len(self.rounds))
-        self.assertIn("2/3 (66.7%)", output)
-        self.assertIn("0:15:00 (2)", output)
-        self.assertIn("0 × 1, 1 × 1, 3 × 1", output)
-        self.assertIn("-600s vs median", output)
+        self.assertIn("| A | 2/3 (66.7%) | 0:15:00 (n=2) | — (n=0) | 1/2 | 0.5 | "
+                      "0:05:00 (-0:10:00 vs median), 1 rejected |", output)
         self.assertNotIn(TAG, output)
         self.assertEqual(len(list((self.root / "contest_analysis").glob("*.json"))), 2 * len(self.rounds))
         self.api.reset_mock()
@@ -752,6 +928,30 @@ gitgud.main()
         self.assertIn("1/1 (100.0%)", self.run_mashup("report", "--benchmark", "--benchmark-range", "2500-2600"))
         self.assertNotIn("Original rounds", self.run_mashup("report"))
         self.api.assert_not_called()
+
+    def test_benchmark_gap_after_the_previous_problem_needs_both_solved_in_order(self):
+        record = self.prepare_native()
+        self.run_mashup("report")
+        for p in record["manifest"]["problems"]:
+            rounds = self.history_for(p)
+            # lo solves the round's previous problem 5 minutes before this one; hi solves them in the
+            # other order; miss only solves the previous one.
+            previous = {"lo": result(1, 300, 2), "hi": result(1, 1500), "miss": result(1, 100)}
+            for entry in rounds["contest.standings"]["rows"]:
+                entry["problemResults"][0] = previous.get(entry["party"]["members"][0]["handle"], result())
+            self.rounds[p["contestId"]] = rounds
+        opening = self.rounds[record["manifest"]["problems"][0]["contestId"]]["contest.standings"]
+        opening["problems"].reverse()  # A's original opens its round
+        for entry in opening["rows"]:
+            entry["problemResults"].reverse()
+        output = self.run_mashup("report", "--benchmark")
+        self.assertIn("| A | 2/3 (66.7%) | 0:15:00 (n=2) | first in round | 1/2 | 0.5 |", output)
+        self.assertIn("| B | 2/3 (66.7%) | 0:15:00 (n=2) | 0:05:00 (n=1) | 1/2 | 0.5 | unsolved, 1 rejected |", output)
+        self.assertIn("It is not an isolated solving time", output)
+        with patch.dict(os.environ, {"COLUMNS": "80", "NO_COLOR": "1"}):
+            shown = self.cli("mashup", "report", "--benchmark", terminal=True)
+        self.assertRegex(shown, r"\n  B +2/3 67% +0:15:00 n=2 +0:05:00 n=1 +1/2 +0.5 +unsolved, 1 rej\n")
+        self.assertTrue(all(len(line) <= 80 for line in shown.splitlines()), shown)
 
     def test_missing_historical_results_do_not_damage_or_disclose_the_report(self):
         record = self.prepare_native()

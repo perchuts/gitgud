@@ -1,18 +1,21 @@
 """Reports from native Codeforces mashup standings and submissions.
 
 Keep the contest clock, score and submission timeline independent of the practice cache.
+Submissions after the participation ends are kept apart as upsolves: they never change the
+saved result. Reports are built once as gitgud_render documents (terminal or Markdown).
 Only an explicit benchmark reads original-round standings and prior ratings.
 """
 
 import itertools
 import statistics
-from collections import Counter, defaultdict
+from collections import defaultdict
 
 import requests
 
 import gitgud_notes as notes
 import gitgud_training as training
 from gitgud_mashup import source_problems
+from gitgud_render import Span, heading, items, para, table, title
 
 MODES = ("CONTESTANT", "VIRTUAL", "OUT_OF_COMPETITION")
 
@@ -85,11 +88,21 @@ def participation(standings, submissions, handle):
     return max(matches, key=lambda pair: pair[0])
 
 
+def native_letter(record, p):
+    """The mashup letter of a native problem (or of its original code in a Gym copy), else None."""
+    cid = record["contest_id"]
+    letters = {training.key(q): q["letter"] for q in record["manifest"]["problems"]}
+    letter = p["index"] if p.get("contestId", cid) == cid else letters.get(training.key(p))
+    return letter if letter in letters.values() else None
+
+
+def event(s, letter):
+    return {"at": s["creationTimeSeconds"], "letter": letter, "id": s["id"], "verdict": s.get("verdict")}
+
+
 def timeline(record, submissions, start, duration, mode):
     """Exclude practice, other participations and the exclusive end, even for an accepted upsolve."""
     cid = record["contest_id"]
-    mapping = {training.key(p): p["letter"] for p in record["manifest"]["problems"]}
-    letters = set(mapping.values())
     events = {}
     for s in submissions:
         party = s["author"]
@@ -100,11 +113,27 @@ def timeline(record, submissions, start, duration, mode):
         if (mode == "VIRTUAL" and "startTimeSeconds" not in party and "relativeTimeSeconds" in s
                 and at - s["relativeTimeSeconds"] != start):
             continue
-        p = s["problem"]
-        letter = p["index"] if p.get("contestId", cid) == cid else mapping.get(training.key(p))
-        if letter not in letters:
+        letter = native_letter(record, s["problem"])
+        if letter is None:
             raise RuntimeError("unrecognized native problem. Check the attached mashup.")
-        events[s["id"]] = {"at": at, "letter": letter, "id": s["id"], "verdict": s.get("verdict")}
+        events[s["id"]] = event(s, letter)
+    return sorted(events.values(), key=lambda s: (s["at"], s["id"]))
+
+
+def later_submissions(record, submissions, handle, end):
+    """The handle's own native submissions once the participation is over, in any mode (practice,
+    manager, another virtual): upsolve material, never part of the result. Teams never count."""
+    cid = record["contest_id"]
+    events = {}
+    for s in submissions:
+        party = s.get("author", {})
+        members = party.get("members", [])
+        if (s["creationTimeSeconds"] < end or s.get("contestId", cid) != cid or party.get("teamId")
+                or party.get("ghost") or len(members) != 1 or members[0].get("handle", "").lower() != handle):
+            continue
+        letter = native_letter(record, s["problem"])
+        if letter is not None:
+            events[s["id"]] = event(s, letter)
     return sorted(events.values(), key=lambda s: (s["at"], s["id"]))
 
 
@@ -151,47 +180,109 @@ def analyze(record, standings, submissions, handle, now):
     return {"started_at": start, "duration_seconds": duration, "finished": now >= start + duration,
             "synced_at": now, "mode": mode, "handle": handle, "score": row["points"],
             "penalty": row.get("penalty"), "problems": problems, "pending": pending,
-            "submissions": events, "participants": participants}
+            "submissions": events, "participants": participants,
+            "later_submissions": later_submissions(record, submissions, handle, start + duration)}
+
+
+def native_status(record, handle, api, page_size):
+    """All of the handle's submissions in the attached Gym, in pages. Never request source code."""
+    submissions = []
+    while True:
+        page = api("contest.status", {"contestId": record["contest_id"], "handle": handle,
+                                      "from": len(submissions) + 1, "count": page_size})
+        submissions.extend(page)
+        if len(page) < page_size:
+            return submissions
 
 
 def fetch(record, handle, api, now, page_size):
-    """Use the signed API only here and in discover(). Never request source code."""
-    cid = record["contest_id"]
-    standings = api("contest.standings", {"contestId": cid, "showUnofficial": "true"})
+    """Use the signed API only here and in discover(). The same contest.status pages give the
+    result and the later submissions, so `report --refresh` is also how upsolves are checked."""
+    standings = api("contest.standings", {"contestId": record["contest_id"], "showUnofficial": "true"})
     check_contest(record, standings)
-    submissions = []
-    while True:
-        page = api("contest.status", {"contestId": cid, "handle": handle, "from": len(submissions) + 1,
-                                      "count": page_size})
-        submissions.extend(page)
-        if len(page) < page_size:
-            break
-    return analyze(record, standings, submissions, handle, now())
+    return analyze(record, standings, native_status(record, handle, api, page_size), handle, now())
 
 
-def resubmission_links(record, report, tracker):
-    """Compare with public ACs only. The normal solved view intentionally includes the mashup."""
-    public = set()
+# --- Upsolves and public ACs, in original problem coordinates -----------------
+
+def letter_index(record, tracker):
+    """Map a problem in original coordinates (either division's copy) to its mashup letter."""
+    letters = {}
+    for letter, p in source_problems(record, tracker.by_code).items():
+        letters[tracker.identify(p)] = letter
+        letters[("key", training.key(p))] = letter
+    return lambda p: letters.get(tracker.identify(p)) or letters.get(("key", training.key(p)))
+
+
+def upsolves(record, report, tracker):
+    """Work after the participation ended on letters it left unsolved, from the native Gym (saved
+    later submissions, plus any synced user.status copy) and from the original problem.
+
+    Returns {"letters": {letter: summary}, "events": [...]}: a summary has the first AC after the
+    end ("solved_at", None if not yet), its "source" (mashup / original), the submissions up to it
+    ("attempts", "failed_attempts") and "pending"; events list those submissions. The contest
+    result is never touched. Requires apply_history() on the tracker.
+    """
+    unsolved = [letter for letter, p in report["problems"].items() if not p["solved"]]
+    if not report["finished"] or not unsolved:
+        return {"letters": {}, "events": []}
+    end = report["started_at"] + report["duration_seconds"]
+    letter_of = letter_index(record, tracker)
+    by_letter = defaultdict(list)
     for s in tracker.submissions.values():
-        if "mashupId" in s or s.get("verdict") != "OK" or not training.solo(s):
+        # Public submissions have no mashupId; another mashup with a shared task doesn't count.
+        if (s["creationTimeSeconds"] < end or not training.solo(s)
+                or s.get("mashupId", record["contest_id"]) != record["contest_id"]):
             continue
-        p = s["problem"]
-        public.add(tracker.identify(p))
-        public.add(("key", training.key(p)))
-    sources = source_problems(record, tracker.by_code)
-    first = {}
-    for s in report["submissions"]:
-        if s["verdict"] == "OK":
-            first.setdefault(s["letter"], s["id"])
-    links = []
-    for letter, submission_id in sorted(first.items()):
-        p = sources[letter]
-        if tracker.identify(p) in public or ("key", training.key(p)) in public:
-            continue
-        links.append((letter, f"https://codeforces.com/gym/{record['contest_id']}/submission/{submission_id}",
-                      f"https://codeforces.com/problemset/submit/{p['contestId']}/{p['index']}"))
-    return links
+        letter = letter_of(s["problem"])
+        if letter in unsolved:
+            by_letter[letter].append(s)
+    letters, events = {}, []
+    for letter in unsolved:
+        ordered = sorted(by_letter[letter], key=lambda s: (s["creationTimeSeconds"], s.get("id", 0)))
+        summary = training.attempt_summary(ordered)
+        solved_at = summary["solved_at"]
+        kept = [s for s in ordered if solved_at is None or s["creationTimeSeconds"] <= solved_at]
+        accepted = next((s for s in kept if s.get("verdict") == "OK"), None)
+        letters[letter] = {"solved_at": solved_at, "attempts": len(kept),
+                           "failed_attempts": summary["failed_attempts"], "pending": summary["pending"],
+                           "source": None if accepted is None else source_label(accepted)}
+        events += [{**event(s, letter), "source": source_label(s)} for s in kept]
+    return {"letters": letters, "events": sorted(events, key=lambda s: (s["at"], s["id"]))}
 
+
+def source_label(submission):
+    return "mashup" if "mashupId" in submission else "original"
+
+
+def open_letters(record, report, tracker):
+    """Letters left unsolved with no upsolve yet: only then is the public history worth a sync."""
+    return [letter for letter, info in upsolves(record, report, tracker)["letters"].items()
+            if info["solved_at"] is None]
+
+
+def resubmission_links(record, tracker):
+    """The first native AC per letter, in the contest or an upsolve in the Gym, when the original
+    (either division) has no public AC. The normal solved view intentionally includes the mashup."""
+    letter_of = letter_index(record, tracker)
+    public, native = set(), {}
+    for s in sorted(tracker.submissions.values(), key=lambda s: (s["creationTimeSeconds"], s.get("id", 0))):
+        if s.get("verdict") != "OK" or not training.solo(s):
+            continue
+        letter = letter_of(s["problem"])
+        if letter is None:
+            continue
+        if "mashupId" not in s:
+            public.add(letter)
+        elif s["mashupId"] == record["contest_id"]:
+            native.setdefault(letter, s["id"])
+    sources = source_problems(record, tracker.by_code)
+    return [(letter, f"https://codeforces.com/gym/{record['contest_id']}/submission/{submission_id}",
+             f"https://codeforces.com/problemset/submit/{sources[letter]['contestId']}/{sources[letter]['index']}")
+            for letter, submission_id in sorted(native.items()) if letter not in public]
+
+
+# --- Report documents -----------------------------------------------------------
 
 def elapsed(seconds):
     """Second resolution matters for the submission timeline and gaps between ACs."""
@@ -201,8 +292,57 @@ def elapsed(seconds):
     return f"{seconds // 3600}:{seconds // 60 % 60:02}:{seconds % 60:02}"
 
 
-def markdown(record, report, entries, show_details=False, show_topics=False):
-    start = report["started_at"]
+def signed(seconds):
+    return ("-" if seconds < 0 else "+") + elapsed(abs(seconds))
+
+
+def span(seconds):
+    """Upsolves can come days later: h:mm:ss within a day, then days and hours."""
+    return elapsed(seconds) if seconds < training.DAY else training.duration_label(seconds)
+
+
+def verdict_span(verdict):
+    if verdict == "OK":
+        style = "good"
+    elif verdict in training.NON_PENALIZED:  # still judging, compilation errors and the like
+        style = "warn"
+    else:
+        style = "bad"
+    return Span(notes.verdict_label(verdict), style)
+
+
+def note_cells(note):
+    confidence = note.get("confidence")
+    label = "Note" if confidence is None else f"Note ({confidence}%)"
+    return Span(label, "note"), note["text"]
+
+
+RESULT_STYLES = {"solved": "good", "attempted, unsolved": "bad", "no submissions": "dim"}
+
+
+def result_span(p):
+    first, ac = p["first_submission_at"], p["solved_at"]
+    status = "solved" if ac is not None else ("attempted, unsolved" if first is not None else "no submissions")
+    if p["incomplete"]:
+        status = "solved, incomplete timeline" if p["solved"] else "results pending"
+    elif p["pending"]:
+        status = "judging" if ac is None else "solved, judging"
+    return Span(status, RESULT_STYLES.get(status, "warn"))
+
+
+def joined(parts, separator=" · "):
+    """Spans separated by `separator`, for a line that mixes links and plain text."""
+    line = []
+    for part in parts:
+        line += [separator, part] if line else [part]
+    return line
+
+
+def document(record, report, entries, later, show_details=False, show_topics=False, terminal=False):
+    """The report as a gitgud_render document: `entries` are the mashup notes, `later` is the
+    upsolves() view. Only a few headers are shorter in the terminal; the content is the same."""
+    start, duration = report["started_at"], report["duration_seconds"]
+    end = start + duration
     problems = report["problems"]
     count = sum(p["solved"] for p in problems.values())
     solves = sorted((p["solved_at"], letter) for letter, p in problems.items()
@@ -210,61 +350,103 @@ def markdown(record, report, entries, show_details=False, show_topics=False):
     state = "finished" if report["finished"] else "in progress"
     if report["pending"]:
         state += ", provisional (judging or standings pending, run the report again)"
-    lines = [f"# {record['manifest']['name']} · {report['handle']}", "",
-             (f"[Codeforces Gym {record['contest_id']}](https://codeforces.com/gym/{record['contest_id']}) "
-             f"· {report['mode'].lower()} · {state}"), "",
-             (f"Started {training.date_label(start)} · duration {elapsed(report['duration_seconds'])} "
-             f"· synced {training.date_label(report['synced_at'])}"), "",
-             f"**Solved {count}/{len(problems)}** · Codeforces score **{report['score']:g}**", "",
-             "Times are h:mm:ss from the native start. Gaps between submissions include time on other problems.",
-             "", "| Problem | Result | First submission | First AC | Unsuccessful |",
-             "|---|---|---|---|---|"]
-    for letter, p in problems.items():
-        first, ac = p["first_submission_at"], p["solved_at"]
-        status = "solved" if ac is not None else ("attempted, unsolved" if first is not None else "no submissions")
-        if p["incomplete"]:
-            status = "solved, incomplete timeline" if p["solved"] else "results pending"
-        elif p["pending"]:
-            status = "judging" if ac is None else "solved, judging"
-        unsuccessful = "—" if p["incomplete"] else p["unsuccessful"]
-        lines.append(f"| {letter} | {status} | {elapsed(first - start if first is not None else None)} "
-                     f"| {elapsed(ac - start if ac is not None else None)} | {unsuccessful} |")
+    gym = record["contest_id"]
+    penalty = f" · penalty {report['penalty']}" if report.get("penalty") else ""
+    doc = [title(f"{record['manifest']['name']} · {report['handle']}"),
+           para([Span(f"Codeforces Gym {gym}", url=f"https://codeforces.com/gym/{gym}"),
+                 f" · {report['mode'].lower()} · {state}"],
+                f"Started {training.date_label(start)} · duration {elapsed(duration)} "
+                f"· synced {training.date_label(report['synced_at'])}",
+                [Span(f"Solved {count}/{len(problems)}", "bold"), " · Codeforces score ",
+                 Span(f"{report['score']:g}", "bold"), penalty]),
+           para("Times are h:mm:ss from the native start. Gaps between submissions include time on other problems.",
+                style="dim")]
+
+    def since_start(at):
+        return elapsed(at - start) if at is not None else "—"
+
+    doc.append(table([("Problem", "<"), ("Result", "<"), ("First sub." if terminal else "First submission", ">"),
+                      ("First AC", ">"), ("Unsuccessful", ">")],
+                     [[letter, result_span(p), since_start(p["first_submission_at"]), since_start(p["solved_at"]),
+                       "—" if p["incomplete"] else str(p["unsuccessful"])] for letter, p in problems.items()]))
     if count == len(solves) and count >= 2:
-        lines += ["", "Time between first ACs", ""]
-        for (t1, a), (t2, b) in itertools.pairwise(solves):
-            lines.append(f"- {a} → {b} in {elapsed(t2 - t1)}")
-    lines += ["", "## Timeline", "", "| Elapsed | Problem | Event |", "|---|---|---|"]
-    events = [(s["at"], s["letter"], notes.verdict_label(s["verdict"])) for s in report["submissions"]]
-    for note in entries:
-        events.append((note["at"], note["letter"], "Note — " + notes.cell(note["text"])))
-    for at, letter, event in sorted(events, key=lambda item: item[0]):
-        when = elapsed(at - start) if start <= at < start + report["duration_seconds"] else training.date_label(at)
-        lines.append(f"| {when} | {letter} | {event} |")
-    if not events:
-        lines.append("| — | — | No submissions or notes |")
+        doc += [para("Time between first ACs"),
+                items([f"{a} → {b} in {elapsed(t2 - t1)}" for (t1, a), (t2, b) in itertools.pairwise(solves)])]
+
+    doc.append(heading("Timeline"))
+    rows = [(s["at"], [s["letter"], verdict_span(s["verdict"]), ""]) for s in report["submissions"]]
+    rows += [(n["at"], [n["letter"], *note_cells(n)]) for n in entries if n["at"] < end]
+    rows.sort(key=lambda row: row[0])  # stable: a submission stays before a note in the same second
+    if rows:
+        doc.append(table([("Elapsed", ">"), ("Problem", "<"), ("Event", "<"), ("Note", "<")],
+                         [[elapsed(at - start) if at >= start else training.date_label(at), *cells]
+                          for at, cells in rows]))
+    else:
+        doc.append(para("No submissions or notes."))
+    doc += upsolve_blocks(report, [n for n in entries if n["at"] >= end], later)
+
     if len(report["participants"]) > 1:
-        lines += ["", "## Native standings", "", "| Handle | Participation | Rank | Score | Penalty |",
-                  "|---|---|---|---|---|"]
-        for other in report["participants"]:
-            penalty = other["penalty"] if other["penalty"] is not None else "—"
-            lines.append(f"| {notes.cell(other['handle'])} | {other['mode'].lower()} | {other['rank'] or '—'} "
-                         f"| {other['score']:g} | {penalty} |")
+        doc += [heading("Native standings"),
+                table([("Handle", "<"), ("Participation", "<"), ("Rank", ">"), ("Score", ">"), ("Penalty", ">")],
+                      [[other["handle"], other["mode"].lower(), str(other["rank"] or "—"), f"{other['score']:g}",
+                        str(other["penalty"]) if other["penalty"] is not None else "—"]
+                       for other in report["participants"]])]
     if report["finished"] and (show_details or show_topics):
-        lines += ["", "## Original problems", ""]
+        lines = []
         for letter, p in source_problems(record, {}).items():
             details = [letter]
             if show_details:
-                details += [f"[{notes.problem_name(p)}]({training.problem_url(p)})",
+                details += [Span(notes.problem_name(p), url=training.problem_url(p)),
                             f"rating {p.get('rating', 'unknown')}", f"solvers {p.get('solvedCount', 'unknown')}"]
             if show_topics:
                 details.append(", ".join(p.get("tags", [])) or "topics unknown")
-            lines.append("- " + " · ".join(details))
-    return "\n".join(lines)
+            lines.append(joined(details))
+        doc += [heading("Original problems"), items(lines)]
+    return doc
+
+
+def upsolve_blocks(report, notes_after, later):
+    """Upsolves and notes after the end, kept apart from the result. Each row gives the time since
+    the native start and since the end; a timeline row is a submission up to the upsolve or a note."""
+    letters = later["letters"]
+    if not letters and not notes_after:
+        return []
+    start = report["started_at"]
+    end = start + report["duration_seconds"]
+    blocks = [heading("Upsolves" if letters else "After the contest"),
+              para("After the participation ended, so the result above doesn't change. "
+                   "Times count from the native start and from its end.", style="dim")]
+    if letters:
+        rows = []
+        for letter, info in letters.items():
+            at = info["solved_at"]
+            if at is None:
+                status = Span("judging", "warn") if info["pending"] else Span("not yet", "dim")
+            else:
+                status = Span(f"upsolved ({info['source']})", "upsolve")
+            tries = str(info["attempts"]) + (f" ({info['failed_attempts']} rejected)" if info["failed_attempts"] else "")
+            rows.append([letter, status, "—" if at is None else span(at - start), "—" if at is None else span(at - end),
+                         tries])
+        blocks.append(table([("Problem", "<"), ("Upsolve", "<"), ("Since start", ">"), ("Since end", ">"),
+                             ("Submissions", "<")], rows))
+    events = [(s["at"], [s["letter"], s["source"], verdict_span(s["verdict"]), ""]) for s in later["events"]]
+    events += [(n["at"], [n["letter"], "", *note_cells(n)]) for n in notes_after]
+    if events:
+        events.sort(key=lambda row: row[0])
+        blocks.append(table([("Since start", ">"), ("Since end", ">"), ("Problem", "<"), ("Where", "<"),
+                             ("Event", "<"), ("Note", "<")],
+                            [[span(at - start), span(at - end), *cells] for at, cells in events]))
+    return blocks
 
 
 def historical_result(standings, changes, index, handle, interval):
     """Use oldRating at that round and official solo rows only. Neither current ratings
-    nor virtual scores are comparable substitutes. Missing AC times stay unknown."""
+    nor virtual scores are comparable substitutes. Missing AC times stay unknown.
+
+    "after_previous" is the median time from solving the round's preceding problem to solving this
+    one, over entrants who solved both in that order: a problem late in its round has a large
+    median AC partly because of the problems before it. It is still not an isolated solving time.
+    """
     contest = standings["contest"]
     if (contest.get("phase") != "FINISHED" or contest.get("frozen")
             or contest.get("type") not in ("CF", "ICPC")):
@@ -284,25 +466,27 @@ def historical_result(standings, changes, index, handle, interval):
             continue
         result = row["problemResults"][column]
         if result.get("type") != "PRELIMINARY" and "points" in result:
-            group[name] = result
+            group[name] = (result, row["problemResults"][column - 1] if column else None)
     if not group:
         return None
-    successes = [r for r in group.values() if r["points"] > 0]
-    times = [r["bestSubmissionTimeSeconds"] for r in successes if r.get("bestSubmissionTimeSeconds") is not None]
-    rejected = Counter(r["rejectedAttemptCount"] for r in group.values() if "rejectedAttemptCount" in r)
+    successes = [(r, previous) for r, previous in group.values() if r["points"] > 0]
+    times = [r["bestSubmissionTimeSeconds"] for r, _ in successes if r.get("bestSubmissionTimeSeconds") is not None]
+    gaps = [r["bestSubmissionTimeSeconds"] - previous["bestSubmissionTimeSeconds"] for r, previous in successes
+            if previous and previous.get("points", 0) > 0 and r.get("bestSubmissionTimeSeconds") is not None
+            and previous.get("bestSubmissionTimeSeconds") is not None
+            and previous["bestSubmissionTimeSeconds"] <= r["bestSubmissionTimeSeconds"]]
+    rejections = [r["rejectedAttemptCount"] for r, _ in successes if "rejectedAttemptCount" in r]
     return {"n": len(group), "solved": len(successes), "timed": len(times),
-            "median": statistics.median(times) if times else None, "rejected": rejected}
+            "median": statistics.median(times) if times else None,
+            "first": column == 0, "after_previous": statistics.median(gaps) if gaps else None,
+            "after_previous_n": len(gaps), "rejection_counts": len(rejections),
+            "first_try": sum(count == 0 for count in rejections),
+            "mean_rejections": statistics.mean(rejections) if rejections else None}
 
 
-def benchmark(manifest, report, handle, interval, data):
+def benchmark(manifest, report, handle, interval, data, terminal=False):
     """The only mashup code path reading historical data. Reuse the public VC disk cache."""
-    lines = ["", f"## Original rounds · pre-contest rating {interval[0]}–{interval[1]}", "",
-             ("Official solo entrants with a published prior rating, excluding you. Rejections are shown "
-             "as attempts × people across the whole group. Your count uses the native attempt summary."),
-             "", ("AC times use contest clocks. The historical proxy is time to best score. Round length, "
-             "problem order and other tasks vary, so these times cannot measure isolated work or a performance rating."),
-             "", "| Problem | Solved / group | Median AC (timed) | Rejections | You |",
-             "|---|---|---|---|---|"]
+    rows = []
     for p in manifest["problems"]:
         letter, cid = p["letter"], p["contestId"]
         try:
@@ -311,21 +495,43 @@ def benchmark(manifest, report, handle, interval, data):
             reference = historical_result(standings, changes, p["index"], handle, interval)
         except (requests.RequestException, RuntimeError, OSError, ValueError, KeyError, TypeError):
             reference = None
-        mine = report["problems"][letter]
-        at = mine["solved_at"]
-        own = "unsolved" if mine["attempts"] else "no submissions"
-        if at is not None:
-            own = elapsed(at - report["started_at"])
-        if reference:
-            median = reference["median"]
-            if at is not None and median is not None:
-                delta = at - report["started_at"] - median
-                own += f" ({delta:+g}s vs median)"
-            n, solved = reference["n"], reference["solved"]
-            rate = f"{solved}/{n} ({solved / n:.1%})"
-            time = f"{elapsed(median)} ({reference['timed']})"
-            counts = ", ".join(f"{k} × {v}" for k, v in sorted(reference["rejected"].items())) or "—"
-        else:
-            rate, time, counts = "unavailable", "—", "—"
-        lines.append(f"| {letter} | {rate} | {time} | {counts} | {own}, {mine['rejected']} rejected |")
-    return "\n".join(lines)
+        rows.append(benchmark_row(letter, reference, report, terminal))
+    columns = [("" if terminal else "Problem", "<"), ("Solved", "<"), ("Median AC", "<"),
+               ("After prev." if terminal else "After previous AC", "<"), ("1st try" if terminal else "First try", "<"),
+               ("Rej." if terminal else "Avg. rejections", "<"), ("You", "<")]
+    return [heading(f"Original rounds · pre-contest rating {interval[0]}–{interval[1]}"),
+            para("Official solo entrants with a published prior rating, excluding you.", style="dim"),
+            table(columns, rows),
+            para("Median AC: time to best score on the round's own clock, among solvers (n = solvers with a time).",
+                 "After previous AC: median time from solving the preceding problem of the same round to solving "
+                 "this one, among entrants who solved both in that order (n). It is not an isolated solving time: "
+                 "they may have read or worked on other problems in between.",
+                 "First try: solvers without a rejected attempt. Avg. rejections (Rej. in the terminal): rejected attempts "
+                 "per solver. Yours come from the native results.",
+                 "Round length, problem order and other tasks vary, so none of these times measure isolated work "
+                 "or give a performance rating.", style="dim")]
+
+
+def benchmark_row(letter, reference, report, terminal):
+    mine = report["problems"][letter]
+    at = mine["solved_at"]
+    own = "unsolved" if mine["attempts"] else "no submissions"
+    if at is not None:
+        own = elapsed(at - report["started_at"])
+    rejected = f"{mine['rejected']} rej" if terminal else f"{mine['rejected']} rejected"
+    if not reference:
+        return [letter, "unavailable", "—", "—", "—", "—", f"{own}, {rejected}"]
+    median, n, solved = reference["median"], reference["n"], reference["solved"]
+    if at is not None and median is not None:
+        delta = signed(at - report["started_at"] - median)
+        own += f" ({delta})" if terminal else f" ({delta} vs median)"
+
+    def sample(seconds, size):
+        return f"{elapsed(seconds)} n={size}" if terminal else f"{elapsed(seconds)} (n={size})"
+
+    rate = f"{solved}/{n} {solved / n:.0%}" if terminal else f"{solved}/{n} ({solved / n:.1%})"
+    previous = "first in round" if reference["first"] else sample(reference["after_previous"], reference["after_previous_n"])
+    first_try = f"{reference['first_try']}/{reference['rejection_counts']}" if reference["rejection_counts"] else "—"
+    mean = reference["mean_rejections"]
+    return [letter, rate, sample(median, reference["timed"]), previous, first_try,
+            "—" if mean is None else f"{mean:.1f}", f"{own}, {rejected}"]

@@ -22,6 +22,7 @@ import requests
 import gitgud_mashup as mashup
 import gitgud_mashup_report as mashup_report
 import gitgud_notes as notes
+import gitgud_render as render
 import gitgud_training as training
 import gitgud_virtual as virtual
 
@@ -596,6 +597,8 @@ def parse_args(argv=None):
     args = ap.parse_args(combined)
     if command == "mashup":
         mashup.check_options(ap, args)
+        if args.action == "note":
+            args.text, args.confidence = parse_note(ap, args.values[1:], "gitgud mashup note B")
     if args.count < 1:
         ap.error("--count must be at least 1")
     if args.training_window < 0 or getattr(args, "days", 0) < 0:
@@ -615,13 +618,13 @@ def parse_args(argv=None):
     return args
 
 
-def parse_note(ap, words):
-    """(text, confidence or None) from `gitgud note TEXT [CONFIDENCE]`; (None, None) without
-    words, so that gitgud asks for them. More words mean the note wasn't quoted: refuse rather
-    than guess which word is the confidence."""
+def parse_note(ap, words, command="gitgud note"):
+    """(text, confidence or None) from `gitgud note TEXT [CONFIDENCE]` (or the words after the
+    letter of `gitgud mashup note`); (None, None) without words, so that gitgud asks for them.
+    More words mean the note wasn't quoted: refuse rather than guess which word is the confidence."""
     if not words:
         return None, None
-    quote = 'put the note in quotes, e.g. gitgud note "maybe greedy by deadline" 60'
+    quote = f'put the note in quotes, e.g. {command} "maybe greedy by deadline" 60'
     if len(words) > 2:
         ap.error(f"too many words: {quote}")
     text = notes.clean(words[0])
@@ -809,37 +812,59 @@ def open_creator(record):
 
 
 def sync_mashup_report(args, history, record):
+    """(report, whether this run fetched it). A final report is reused without any request until
+    `--refresh`, which also brings its later native submissions (upsolves) up to date."""
     handle = args.handle.lower()
     report = record["reports"].get(handle)
     if args.offline:
         if report is None:
             raise RuntimeError("no saved report yet. Run `gitgud mashup report` online first.")
-        return report
+        return report, False
     if report and report["finished"] and not report["pending"] and not args.refresh:
-        return report
+        return report, False
     api = private_api(not args.no_progress)
     if record["contest_id"] is None:
         history.attach(record, mashup_report.discover(record["manifest"], api))
     report = mashup_report.fetch(record, handle, api, now_ts, SUBMISSION_PAGE_SIZE)
     record["reports"][handle] = report
     history.save()
-    return report
+    return report, True
+
+
+def mashup_practice(args, history, sync):
+    """The practice log with attached mashups in original problem coordinates, for upsolves and
+    resubmission. It reads the caches as the last run saved them (public upsolves arrive with any
+    online gitgud command) and syncs the public history only when `sync(that log)` is true, never
+    with --offline. The cached catalog is enough to match shared Div. 1/2 copies, so it is only
+    downloaded when missing or with --refresh-catalog."""
+    cached = load_json(CATALOG_CACHE)
+    problemset, contests = cached.get("problemset") or {"problems": []}, cached.get("contests", [])
+    cache = load_json(USER_CACHE)
+    records = history.for_handle(args.handle)
+    contest_by_id = {c["id"]: c for c in contests}
+    user = load_user(cache, args.handle)
+    tracker = training.Tracker(user["training"], problemset["problems"], contest_by_id,
+                               lambda p: problem_identity(p, contest_by_id), now_ts())
+    mashup.apply_history(tracker, records, args.handle)
+    if args.offline or not sync(tracker):
+        return tracker
+    if not cached.get("problemset") or not contests or args.refresh_catalog:
+        problemset, contests = load_catalog(not args.no_progress, refresh=args.refresh_catalog)
+    _, tracker = sync_tracker(args, args.handle, cache, problemset, {c["id"]: c for c in contests}, records)
+    training.save_json(USER_CACHE, cache)
+    return tracker
 
 
 def resubmit(args, history, record, report):
     if not report["finished"] or report["pending"]:
         raise RuntimeError("wait for the contest and judging to finish before resubmitting")
-    if not any(s["verdict"] == "OK" for s in report["submissions"]):
-        print("No accepted mashup submissions to resubmit.")
-        return
-    problemset, contests = load_catalog(not args.no_progress, refresh=args.refresh_catalog)
-    cache = load_json(USER_CACHE)
-    records = history.for_handle(args.handle)
-    _, tracker = sync_tracker(args, args.handle, cache, problemset, {c["id"]: c for c in contests}, records)
-    training.save_json(USER_CACHE, cache)
-    links = mashup_report.resubmission_links(record, report, tracker)
+    # Today's public ACs decide what is missing, so the public history is always synced here.
+    tracker = mashup_practice(args, history, lambda _: True)
+    links = mashup_report.resubmission_links(record, tracker)
     if not links:
-        print("All accepted mashup problems already have a public AC.")
+        native = any(s["verdict"] == "OK" for s in report["submissions"] + report.get("later_submissions", []))
+        print("All accepted mashup problems already have a public AC." if native
+              else "No accepted mashup submissions to resubmit.")
     for letter, source, submit in links:
         print(f"{letter}  Accepted solution  {source}\n   Submit manually    {submit}")
         if args.open:
@@ -884,13 +909,14 @@ def run_mashup(args, history):
         for p in manifest["problems"]:
             print(f"{p['letter']}  {p['contestId']}{p['index']}")
     elif action == "note":
-        letter, text = args.values[0].upper(), notes.clean(args.values[1])
-        if letter not in {p["letter"] for p in manifest["problems"]} or not text:
-            raise RuntimeError("give a letter in this mashup and a nonempty note")
-        store, notebook = open_notebook(handle)
-        notebook.add_mashup(manifest["id"], letter, text, now_ts())
-        training.save_json(NOTES_FILE, store)
-        print(f"Note saved on {letter}.")
+        letter = args.values[0].upper()
+        if letter not in {p["letter"] for p in manifest["problems"]}:
+            raise RuntimeError(f"this mashup has no problem {letter}")
+        text, confidence = note_text(args)  # the letter is checked first: nobody types a note in vain
+        if text:
+            store, notebook = open_notebook(handle)
+            print(notebook.add_mashup(manifest["id"], letter, text, confidence, now_ts()))
+            training.save_json(NOTES_FILE, store)
     elif action == "attach":
         history.attach(record, int(args.values[0]))
         print(mashup.status(record, handle))
@@ -898,19 +924,25 @@ def run_mashup(args, history):
         if args.refresh:
             sync_mashup_report(args, history, record)
         print(mashup.status(record, handle))
+    elif action == "resubmit":
+        resubmit(args, history, record, sync_mashup_report(args, history, record)[0])
     else:
-        report = sync_mashup_report(args, history, record)
-        if action == "resubmit":
-            resubmit(args, history, record, report)
-            return
+        report, fetched = sync_mashup_report(args, history, record)
+        # A run that already contacted Codeforces also looks for public upsolves of open letters.
+        tracker = mashup_practice(args, history, lambda tracker: fetched and report["finished"]
+                                  and mashup_report.open_letters(record, report, tracker))
+        fmt = args.format or ("terminal" if sys.stdout.isatty() else "markdown")
+        later = mashup_report.upsolves(record, report, tracker)
         notebook = open_notebook(handle)[1]
-        print(mashup_report.markdown(record, report, notebook.mashup_notes(manifest["id"]),
-                                     args.show_details, args.show_topics))
+        print(render.render(mashup_report.document(record, report, notebook.mashup_notes(manifest["id"]), later,
+                                                   args.show_details, args.show_topics, fmt == "terminal"), fmt))
         if args.benchmark:
             if not report["finished"] or report["pending"]:
                 raise RuntimeError("benchmarking is available after the contest and judging finish")
             data = virtual.ContestData(os.path.dirname(USER_CACHE), get_json, not args.no_progress)
-            print(mashup_report.benchmark(manifest, report, handle, args.benchmark_range, data))
+            print()
+            print(render.render(mashup_report.benchmark(manifest, report, handle, args.benchmark_range, data,
+                                                        fmt == "terminal"), fmt))
 
 
 def run(args):
@@ -1125,18 +1157,25 @@ def add_note(args, active, store, notebook):
     if not active or not active.get("session_id") or not isinstance(active.get("picked_at"), int):
         print("No active problem to take notes on; run `gitgud` to get one.")
         return
-    text, confidence = args.text, args.confidence
-    if text is None:
-        try:
-            text, confidence = notes.ask_note()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            text = ""
-        if not text:
-            print("Nothing recorded.")
-            return
-    print(notebook.add(active, text, confidence, now_ts()))
-    training.save_json(NOTES_FILE, store)
+    text, confidence = note_text(args)
+    if text:
+        print(notebook.add(active, text, confidence, now_ts()))
+        training.save_json(NOTES_FILE, store)
+
+
+def note_text(args):
+    """(text, confidence) from the command line, else asked for, as `gitgud note` and
+    `gitgud mashup note` both do. Says so and returns ("", None) when nothing was written."""
+    if args.text is not None:
+        return args.text, args.confidence
+    try:
+        text, confidence = notes.ask_note()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        text, confidence = "", None
+    if not text:
+        print("Nothing recorded.")
+    return text, confidence
 
 
 def main(argv=None):

@@ -68,7 +68,8 @@ def add_options(parser):
     parser.usage = "%(prog)s [ACTION [ARGS...]] [options]"
     parser.add_argument("action", nargs="?", choices=ACTIONS, default="generate",
                         help="generate (default), list, status, open, export FILE, import FILE, manual "
-                             "(reveals codes), attach CONTEST_ID, note LETTER TEXT, report or resubmit")
+                             "(reveals codes), attach CONTEST_ID, note LETTER [TEXT [CONFIDENCE]], report "
+                             "or resubmit")
     parser.add_argument("values", nargs="*", metavar="ARG")
     parser.add_argument("--id", dest="local_id", help="local mashup ID (default: latest for your handle)")
     parser.add_argument("--list", action="store_true", help="list saved mashups")
@@ -76,8 +77,11 @@ def add_options(parser):
     parser.add_argument("--no-open", action="store_true", help="generate without opening the creator")
     parser.add_argument("--open", action="store_true", help="open both links per problem for resubmit")
     parser.add_argument("--benchmark", action="store_true", help="compare a finished report with original rounds")
-    parser.add_argument("--refresh", action="store_true", help="fetch native results again for status/report/resubmit")
+    parser.add_argument("--refresh", action="store_true",
+                        help="fetch native results again for status/report/resubmit, e.g. to look for upsolves")
     parser.add_argument("--offline", action="store_true", help="read the last saved report without network access")
+    parser.add_argument("--format", choices=("terminal", "markdown"),
+                        help="report layout (default: terminal when printing to one, else Markdown)")
 
 
 def check_options(parser, args):
@@ -86,9 +90,14 @@ def check_options(parser, args):
             parser.error("--list takes no action or arguments")
         args.action = "list"
     action = args.action
-    required = {"export": "FILE", "import": "FILE", "attach": "CONTEST_ID", "note": "LETTER TEXT"}
+    required = {"export": "FILE", "import": "FILE", "attach": "CONTEST_ID"}
     usage = required.get(action, "")
-    if len(args.values) != len(usage.split()):
+    if action == "note":
+        # Like `gitgud note`: the text and confidence are optional, and asked for when missing.
+        # gitgud.parse_note checks the words after the letter (and suggests quotes).
+        if not args.values or not re.fullmatch("[A-Za-z]", args.values[0]):
+            parser.error('usage: gitgud mashup note LETTER ["TEXT" [CONFIDENCE]]')
+    elif len(args.values) != len(usage.split()):
         parser.error(f"usage: gitgud mashup {action} {usage}".rstrip())
     if action == "attach" and (not args.values[0].isascii() or not args.values[0].isdigit()
                                or not 0 < int(args.values[0]) <= 2147483647):
@@ -105,6 +114,8 @@ def check_options(parser, args):
         parser.error("--benchmark is only for mashup report")
     if args.offline and (action != "report" or args.refresh or args.benchmark):
         parser.error("--offline is for a saved report without --refresh or --benchmark")
+    if args.format and action != "report":
+        parser.error("--format is only for mashup report")
     if action == "generate":
         presets = {**PRESETS, **LEGACY_PRESETS, **dict(args.define_preset)}
         if args.preset not in presets:
@@ -372,6 +383,8 @@ def apply_history(tracker, records, handle):
 
     Signed contest.status can see submissions missing from the public user history. Match by
     submission ID so a later public sync, cache rebuild or problemset AC can't duplicate a solve.
+    Submissions after the participation (upsolves) count as solves but are given a practice author,
+    so contest groups, --smart's contest evidence and the VC estimator never see them.
     """
     attached = {r["contest_id"]: r for r in records if r["contest_id"]}
     if not attached:
@@ -394,15 +407,17 @@ def apply_history(tracker, records, handle):
         tracker.contests[cid] = {"durationSeconds": report["duration_seconds"]}
         author = {"participantType": report["mode"], "startTimeSeconds": report["started_at"],
                   "members": [{"handle": handle}]}
-        for s in report["submissions"]:
-            identifier = str(s["id"])
-            verdict = s["verdict"]
-            # An incremental user.status sync can finish judging before the next signed
-            # report. Never replace a final verdict with an older pending snapshot.
-            raw = tracker.submissions.get(identifier)
-            if verdict in PENDING and raw and raw.get("verdict") not in PENDING:
-                verdict = raw["verdict"]
-            tracker.submissions[identifier] = {
-                "id": s["id"], "mashupId": cid, "creationTimeSeconds": s["at"],
-                "problem": originals[cid][s["letter"]], "verdict": verdict, "author": author,
-            }
+        later = {"participantType": "PRACTICE", "members": [{"handle": handle}]}
+        for events, party in ((report["submissions"], author), (report.get("later_submissions", []), later)):
+            for s in events:
+                identifier = str(s["id"])
+                verdict = s["verdict"]
+                # An incremental user.status sync can finish judging before the next signed
+                # report. Never replace a final verdict with an older pending snapshot.
+                raw = tracker.submissions.get(identifier)
+                if verdict in PENDING and raw and raw.get("verdict") not in PENDING:
+                    verdict = raw["verdict"]
+                tracker.submissions[identifier] = {
+                    "id": s["id"], "mashupId": cid, "creationTimeSeconds": s["at"],
+                    "problem": originals[cid][s["letter"]], "verdict": verdict, "author": party,
+                }

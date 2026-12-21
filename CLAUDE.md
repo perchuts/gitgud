@@ -44,7 +44,10 @@ gitgud_notes.py      Practice notes: Notebook (notes per session, reminder, stor
 gitgud_virtual.py    Virtual contest reports: score reconstruction (CF / ICPC), scoring
                      validation, Elo expected-rank inversion for performance, report printing.
 gitgud_mashup.py     Mashup defaults, selection and exposure, wire format, history, native ID mapping.
-gitgud_mashup_report.py   Signed native results, Markdown, public AC links and opt-in historical comparison.
+gitgud_mashup_report.py   Signed native results, upsolves, report documents, public AC links and opt-in
+                     historical comparison (incl. the gap after the round's previous problem).
+gitgud_render.py     Report documents (title / heading / para / table / items with styled, linked spans)
+                     rendered as Markdown or as aligned, width-aware, sparingly colored terminal text.
 userscripts/gitgud-mashup.user.js   Tampermonkey companion for the native new mashup editor.
 test_mashup.py       End-to-end CLI tests with temporary files and mocked public/private APIs.
 userscripts/test-mashup.cjs   Optional offline Chrome fixture tests (see README).
@@ -52,7 +55,8 @@ test_gitgud.py       CLI-level behaviour (picking, filters, identity, config, ca
 test_training.py     Tracker sessions, --smart profile, virtual reports.
 test_notes.py        Notes, postmortems and the notes report, on sessions played through Tracker.
 ```
-Dependency direction: gitgud.py -> gitgud_notes.py -> gitgud_training.py <- gitgud_virtual.py. The API function is
+Dependency direction: gitgud.py -> gitgud_notes.py -> gitgud_training.py <- gitgud_virtual.py, and
+gitgud_mashup_report.py -> gitgud_render.py (which imports nothing of gitgud). The API function is
 passed into gitgud_virtual (not imported) so tests can mock it.
 
 ## Data (JSON caches in ~/.cache/gitgud/)
@@ -75,9 +79,11 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   postmortem answers (`core_note` = 1-based note number, `lesson` after a solve, `blocker` after a
   give-up). `load_store` raises on an unreadable file instead of starting over; keep it that way.
 - `mashups.json` next to `NOTES_FILE` is also durable. A record holds a minimal v1 manifest,
-  original problems, parameters, handles, native contest ID and saved reports per handle.
-  Mashup notes in `notes.json` use a separate `mashups` map keyed by local ID. Their clock
-  comes from native results, never the generation time.
+  original problems, parameters, handles, native contest ID and saved reports per handle. A
+  report keeps the contest result plus `later_submissions` (native submissions after the end, any
+  mode; missing in older reports). Mashup notes in `notes.json` use a separate `mashups` map
+  keyed by local ID (`at`, `letter`, `text`, `confidence`, the last missing in older notes). Their
+  clock comes from native results, never the generation time.
 
 ## Invariants (decided behaviour — tests guard most of them)
 - **No spoilers by default**: rating, solve count and tags appear only with `--show-details` /
@@ -93,6 +99,15 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   `apply_history` builds `tracker.submissions` in original problem coordinates, merging private
   submissions by ID. Native attempts feed --smart, never the public VC performance estimator.
   Only `mashup report --benchmark` reads original standings and rating changes for mashups.
+- Upsolves (`upsolves()`): after the participation ends, on a letter it left unsolved, in the Gym
+  or on the original (either division). They never change the saved result, score or contest
+  timeline; they count in `solved` and resubmission; `apply_history` gives them a practice author
+  so contest groups and `mashup_attempts` ignore them, and a logged solve of a problem attempted in
+  a mashup participation stays hidden (`practice_sessions`). A final report makes no request
+  unless `--refresh`; a run that does fetch also syncs public history while a letter is open.
+- `mashup report` prints the terminal layout when stdout is a terminal, Markdown otherwise
+  (`--format` overrides). Build reports as gitgud_render documents rather than printing text, so
+  both formats stay in step; colors only on a terminal without NO_COLOR.
 - No solution submission, login, sharing or automatic creation from the browser script. Its only
   save click needs a trusted confirmation after verifying the native draft. Test with fixtures
   and distinguish a local check from a test on an authenticated Codeforces account.

@@ -317,13 +317,17 @@ class Tracker:
         recorded += self._apply_report(session, seconds, felt)
         return f"Logged {session_label(session)}: {', '.join(recorded)}. --smart will learn from it."
 
+    def mashup_attempts(self):
+        """Identities submitted to during a mashup participation. An attached mashup may be present
+        in user.status before its duration and standings are synced, so this doesn't wait for
+        them. Upsolves carry a practice author (see gitgud_mashup.apply_history) and don't count."""
+        return {self.identify(s["problem"]) for s in self.submissions.values()
+                if "mashupId" in s and solo(s)
+                and s["author"].get("participantType") in ("VIRTUAL", "CONTESTANT", "OUT_OF_COMPETITION")}
+
     def attempted_in_contest(self, identity):
         """Whether the user submitted to this problem during a live or virtual contest."""
-        # An attached mashup may be present in user.status before its duration and
-        # standings are synced. Don't turn that solve into a separate logged session.
-        if any("mashupId" in s and solo(s) and self.identify(s["problem"]) == identity
-               and s["author"].get("participantType") in ("VIRTUAL", "CONTESTANT", "OUT_OF_COMPETITION")
-               for s in self.submissions.values()):
+        if identity in self.mashup_attempts():  # don't turn that attempt into a separate logged session
             return True
         return any(self.identify(s["problem"]) == identity
                    for group in self.contest_groups().values() for s in group)
@@ -358,20 +362,14 @@ class Tracker:
         return f"Recorded {' and '.join(recorded)} on {label}."
 
     def practice_sessions(self):
-        """A public AC can be logged before the private contest is attached. Preserve the
-        entry on disk, but once the earlier mashup AC is known it is the same solve."""
+        """A public AC can be logged before the private contest is attached. Preserve the entry on
+        disk, but once the mashup participation is known, its attempt is the evidence: a public
+        solve of the same problem, even the upsolve of a letter left unsolved, adds no success."""
         sessions = self.data["sessions"]
         if not any(s["status"] == "logged" for s in sessions):
             return sessions
-        first = self.first_accepts()
-        visible = []
-        for session in sessions:
-            if session["status"] == "logged":
-                ac = first.get(self.identify(session["problem"]), {})
-                if "mashupId" in ac and ac["creationTimeSeconds"] <= session["ended_at"]:
-                    continue
-            visible.append(session)
-        return visible
+        attempted = self.mashup_attempts()
+        return [s for s in sessions if s["status"] != "logged" or self.identify(s["problem"]) not in attempted]
 
     def print_stats(self, window_days=0, show_details=False):
         sessions = self.practice_sessions()

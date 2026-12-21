@@ -116,6 +116,9 @@ class Notebook:
     "blocker" (after a give-up). A note has "text", "confidence" (0-100 or None), "at" (when it
     was written), "elapsed_seconds" (since the suggestion, breaks included) and "correct"
     (True / False, or None = ungraded: an abandoned or unverified idea isn't necessarily wrong).
+
+    Mashup notes live apart, in {"mashups": {local id: [note]}}: a note there has "at", "letter",
+    "text" and "confidence" (missing in notes from older versions). They are never graded.
     """
 
     def __init__(self, data):
@@ -125,10 +128,14 @@ class Notebook:
     def mashup_notes(self, local_id):
         return self.data.get("mashups", {}).get(local_id, [])
 
-    def add_mashup(self, local_id, letter, text, now):
-        """The real participation start may only be known later, when the report is synced."""
+    def add_mashup(self, local_id, letter, text, confidence, now):
+        """Add a note to a mashup letter; returns the confirmation to print. The real participation
+        start may only be known later, when the report is synced, so no elapsed time is stored."""
         entries = self.data.setdefault("mashups", {}).setdefault(local_id, [])
-        entries.append({"at": now, "letter": letter, "text": clean(text)})
+        entries.append({"at": now, "letter": letter, "text": clean(text), "confidence": confidence})
+        number = sum(entry["letter"] == letter for entry in entries)
+        sure = f" ({confidence}% confident)" if confidence is not None else ""
+        return f"Note {number} on {letter}{sure}."
 
     @staticmethod
     def new_entry(problem, started_at):

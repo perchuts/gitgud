@@ -415,11 +415,14 @@ and attach the contest they entered. Their API key needs access to that contest.
 ### Notes, reports and public ACs
 
 ```bash
-gitgud mashup note B "trying greedy"       # instant, offline
+gitgud mashup note B                       # asks for the note and a confidence; instant, offline
+gitgud mashup note B "trying greedy" 60    # or give both; the confidence (0-100) is optional
 gitgud mashup note C "switching from B"
-gitgud mashup report > review.md
+gitgud mashup report                       # aligned and wrapped in the terminal
+gitgud mashup report > review.md           # Markdown when redirected or piped
+gitgud mashup report --format markdown     # Markdown in the terminal too
 gitgud mashup report --offline             # last saved snapshot
-gitgud mashup report --refresh             # e.g. after a rejudge
+gitgud mashup report --refresh             # after a rejudge, or to look for upsolves in the Gym
 gitgud mashup report --benchmark --id LOCAL_ID
 gitgud mashup resubmit                     # links only
 gitgud mashup resubmit --open              # open each pair of pages
@@ -432,26 +435,91 @@ Gym list. If it can't find a unique match, or you renamed the contest, run
 no key. It doesn't grant access to private standings.
 
 Reports use the latest timed solo participation, native score and visible solo standings.
-The timeline combines timestamped notes and submissions, including failed attempts. It shows
-first submissions, first ACs, gaps between solves, attempted problems left unsolved and
-untouched letters. These timestamps can't tell how long you spent thinking. Practice, manager
-submissions and later upsolves stay out. A live or pending report refreshes next time. A final
-one is saved and reused. Review any private notes before sharing the Markdown.
-After the clock ends, `report --show-details` adds original links, ratings and solver counts
-when known. Use `--show-topics` to include tags. The default report only uses mashup letters.
+The timeline combines timestamped notes, with their confidence, and submissions, including
+failed attempts. It shows first submissions, first ACs, gaps between solves, attempted problems
+left unsolved and untouched letters. These timestamps can't tell how long you spent thinking.
+Practice and manager submissions stay out of the result; work after the end goes to
+[Upsolves](#upsolves). A live or pending report refreshes next time. A final one is saved and
+reused without contacting Codeforces until you pass `--refresh`. Review any private notes before
+sharing the Markdown. After the clock ends, `report --show-details` adds original problem codes
+(links in Markdown), ratings and solver counts when known. Use `--show-topics` to include tags.
+The default report only uses mashup letters.
+
+In a terminal, the report is a compact layout: aligned columns, notes wrapped to the window
+width, no URLs or Markdown syntax, and a few colors for verdicts, notes and upsolves (set
+`NO_COLOR` to turn them off). Redirected or piped, it prints Markdown. Choose either explicitly
+with `--format terminal` or `--format markdown`.
+
+<details>
+<summary>Example terminal report (excerpt)</summary>
+
+```text
+Solved 2/4 · Codeforces score 2 · penalty 14
+
+  Problem  Result               First sub.  First AC  Unsuccessful
+  A        solved                  0:01:00   0:05:00             2
+  B        attempted, unsolved     0:06:00         —             1
+  C        solved                  0:15:00   0:15:00             0
+  D        no submissions                —         —             0
+
+Timeline
+  Elapsed  Problem  Event       Note
+  0:01:00  A        CE
+  0:02:00  A        WA
+  0:03:20  B        Note (60%)  maybe a greedy over the sorted deadlines works,
+                                but I worry about ties when two jobs share a
+                                deadline and the same penalty
+  0:05:00  A        AC
+  0:06:00  B        TLE
+  0:15:00  C        AC
+
+Upsolves
+After the participation ended, so the result above doesn't change. Times count
+from the native start and from its end.
+
+  Problem  Upsolve              Since start  Since end  Submissions
+  B        upsolved (mashup)        2:00:00    0:15:00  2 (1 rejected)
+  D        upsolved (original)        2d 0h     1d 22h  1
+```
+
+</details>
 
 Once synced, accepted mashup submissions count under their original problems in `gitgud solved`
 and contest attempts feed `--smart`. Your active individual problem and session counts are
 independent. **Resubmit** checks for missing public ACs after judging finishes, then links
-each first accepted Gym submission and the original submission form. Copy and submit the code
-yourself. A later public AC counts once, keeping the original mashup solve time and report.
+each first accepted Gym submission (in the contest or an upsolve) and the original submission
+form. Copy and submit the code yourself. A later public AC counts once, keeping the original
+mashup solve time and report.
 
 Only `report --benchmark` requests historical data. It compares each problem with official
-solo participants whose published **pre-contest** rating was 2300–2499 by default. It shows
-the group size, solve fraction, median time to best score among solvers and a distribution of
-rejected attempts. The original standings and rating changes share the virtual-contest cache.
-Some rounds have no usable data. Round length, task order and competing demands vary widely,
-so the comparison gives neither an isolated solve time nor an official performance rating.
+solo participants whose published **pre-contest** rating was 2300–2499 by default. For each
+problem it shows the group size and solve fraction, the median time to best score among
+solvers, how many solvers got it on the first try and their average rejections, and your own
+time and rejections. **After previous AC** is the median time from solving the preceding
+problem of the same round to solving this one, among participants who solved both in that
+order. It helps when a mashup mixes problems from different positions, since a late problem's
+median AC includes the problems before it. It is still not an isolated solving time: they may
+have read or worked on other problems in between. Each median shows its sample size (`n`).
+The original standings and rating changes share the virtual-contest cache. Some rounds have
+no usable data. Round length, task order and competing demands vary widely, so the comparison
+gives neither an isolated solve time nor an official performance rating.
+
+### Upsolves
+
+An upsolve is the first accepted submission after your participation ends on a problem you
+left unsolved, either in the Gym (practice, manager mode or a later virtual) or on the original
+problem in either division. The report lists upsolves in their own section with the time since
+the native start and since the end. A second table shows every submission after the end up to
+the upsolve, plus any notes you wrote after the end. The score, penalty, results and contest
+timeline never change, and `--benchmark` compares only your contest times.
+
+- A final report doesn't contact Codeforces. Public upsolves appear after any online gitgud
+  command, since every command syncs your submissions. For upsolves in the Gym, run
+  `gitgud mashup report --refresh`. `--offline` shows what was last saved.
+- Upsolves count in `gitgud solved`, and `gitgud start` refuses them like any solved problem.
+  `resubmit` also links an upsolve made in the Gym when the original has no public AC.
+- `--smart` keeps your contest attempt: an upsolve never turns a failed problem into a success,
+  even one you logged with `gitgud log` before attaching the mashup.
 
 ### Recovery and troubleshooting
 
@@ -583,7 +651,8 @@ These only work with the commands listed, so they can't go in the config file:
 | `--list` | `vc`, `mashup` | List saved reports or mashups |
 | `--handles H1,H2`, `--no-open` | `mashup` | Include other handles when generating, or skip the browser launch |
 | `--id LOCAL_ID` | `mashup` actions | Select an older local mashup |
-| `--refresh` | `mashup status`, `report`, `resubmit` | Refresh the native results |
+| `--refresh` | `mashup status`, `report`, `resubmit` | Refresh the native results, including upsolves in the Gym |
+| `--format terminal\|markdown` | `mashup report` | Report layout (default: terminal when printing to one, else Markdown) |
 | `--offline`, `--benchmark` | `mashup report` | Read the saved snapshot or request historical comparisons |
 | `--open` | `mashup resubmit` | Open the accepted sources and original submission forms |
 

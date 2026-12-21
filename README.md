@@ -520,15 +520,19 @@ form. Copy and submit the code yourself. A later public AC counts once, keeping 
 mashup solve time and report.
 
 Only `report --benchmark` requests historical data. It compares each problem with official
-solo participants whose published **pre-contest** rating was 2300–2499 by default. For each
-problem it shows the group size and solve fraction, the median time to best score among
-solvers, how many solvers got it on the first try and their average rejections, and your own
-time and rejections. **After previous AC** is the median time from solving the preceding
-problem of the same round to solving this one, among participants who solved both in that
-order. It helps when a mashup mixes problems from different positions, since a late problem's
-median AC includes the problems before it. It is still not an isolated solving time: they may
-have read or worked on other problems in between. Each median shows its sample size (`n`).
-The original standings and rating changes share the virtual-contest cache. Some rounds have
+solo participants whose published **pre-contest** rating was 2300–2499 by default, in two tables:
+
+- **Time since the previous AC** counts from a solver's latest earlier AC on any problem, or from
+  the start for their first. Yours is measured the same way in the mashup, so a problem late in
+  its round doesn't carry the time of everything before it. The table shows the number of solvers
+  with a time, their 25%, median and 75% times (quartiles need at least 4 solvers), your time, its
+  difference from the median and the share of solvers you were faster than. Another version of the
+  same task isn't a previous AC: solving F2 right after F1 doesn't count as a fast F2.
+- **Solves and rejections** shows the solve fraction, how many solvers got it on the first try,
+  their average rejections and your own result.
+
+Times include any work on other problems in between, and only entrants who solved the problem have
+one. The original standings and rating changes share the virtual-contest cache. Some rounds have
 no usable data. Round length, task order and competing demands vary widely, so the comparison
 gives neither an isolated solve time nor an official performance rating.
 

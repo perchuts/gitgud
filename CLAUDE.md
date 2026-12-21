@@ -48,7 +48,7 @@ gitgud_virtual.py    Virtual contest reports: score reconstruction (CF / ICPC), 
 gitgud_mashup.py     Mashup defaults, selection and exposure, wire format, history, native ID mapping,
                      status line and `list` table.
 gitgud_mashup_report.py   Signed native results, upsolves, report documents, public AC links and opt-in
-                     historical comparison (incl. the gap after the round's previous problem).
+                     historical comparison (time since the previous AC).
 gitgud_render.py     Documents (heading / para / fields / items / table with styled, linked spans)
                      rendered as Markdown or as aligned, width-aware, sparingly colored terminal text.
 userscripts/gitgud-mashup.user.js   Tampermonkey companion for the native new mashup editor.
@@ -104,7 +104,9 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   submissions by ID. Native attempts feed --smart, never the public VC performance estimator.
   A mashup report is `finished` when its time is over or, earlier, when every problem is solved with
   nothing pending (`analyze`); use that flag, not the clock, to unlock final-only features.
-  Only `mashup report --benchmark` reads original standings and rating changes for mashups.
+  Only `mashup report --benchmark` reads original standings and rating changes for mashups. It compares
+  times only as time since the solver's own previous AC (`since_previous_ac`, same rule for the user and
+  the entrants), never as accumulated contest time.
 - Upsolves (`upsolves()`): after the participation ends, on a letter it left unsolved, in the Gym
   or on the original (either division). They never change the saved result, score or contest
   timeline; they count in `solved` and resubmission; `apply_history` gives them a practice author

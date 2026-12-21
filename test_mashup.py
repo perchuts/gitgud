@@ -926,8 +926,12 @@ gitgud.main()
         self.api.reset_mock()
         output = self.run_mashup("report", "--benchmark")
         self.assertEqual(self.api.call_count, 2 * len(self.rounds))
-        self.assertIn("| A | 2/3 (66.7%) | 0:15:00 (n=2) | — (n=0) | 1/2 | 0.5 | "
-                      "0:05:00 (-0:10:00 vs median), 1 rejected |", output)
+        self.assertIn("| A | 2 | — | 0:15:00 | — | 0:05:00 | -0:10:00 | 100% |", output)
+        # C was solved at 0:15:00, but only 0:10:00 after A: a tie with one of the two solvers.
+        self.assertIn("| C | 2 | — | 0:15:00 | — | 0:10:00 | -0:05:00 | 50% |", output)
+        self.assertIn("| D | 2 | — | 0:15:00 | — | no submissions | — | — |", output)
+        self.assertIn("| A | 2/3 (66.7%) | 1/2 | 0.5 | solved, 1 rejected |", output)
+        self.assertIn("| B | 2/3 (66.7%) | 1/2 | 0.5 | unsolved, 1 rejected |", output)
         self.assertNotIn(TAG, output)
         self.assertEqual(len(list((self.root / "contest_analysis").glob("*.json"))), 2 * len(self.rounds))
         self.api.reset_mock()
@@ -936,28 +940,30 @@ gitgud.main()
         self.assertNotIn("Original rounds", self.run_mashup("report"))
         self.api.assert_not_called()
 
-    def test_benchmark_gap_after_the_previous_problem_needs_both_solved_in_order(self):
+    def test_benchmark_gaps_count_from_the_latest_earlier_ac_of_another_task(self):
         record = self.prepare_native()
         self.run_mashup("report")
+        # Columns: Z, the target F1 and its other version F2. (time per column, None = unsolved) -> gap
+        solvers = {"start": (None, 600, None), "after": (300, 1500, None), "before": (2400, 1800, None),
+                   "version": (300, 2700, 2600)}  # 600, 1200, 1800 and 2400 seconds
         for p in record["manifest"]["problems"]:
-            rounds = self.history_for(p)
-            # lo solves the round's previous problem 5 minutes before this one; hi solves them in the
-            # other order; miss only solves the previous one.
-            previous = {"lo": result(1, 300, 2), "hi": result(1, 1500), "miss": result(1, 100)}
-            for entry in rounds["contest.standings"]["rows"]:
-                entry["problemResults"][0] = previous.get(entry["party"]["members"][0]["handle"], result())
-            self.rounds[p["contestId"]] = rounds
-        opening = self.rounds[record["manifest"]["problems"][0]["contestId"]]["contest.standings"]
-        opening["problems"].reverse()  # A's original opens its round
-        for entry in opening["rows"]:
-            entry["problemResults"].reverse()
+            rows = [row(name, 1, [result(1, at) if at else result() for at in times], mode="CONTESTANT")
+                    for name, times in solvers.items()]
+            untimed = [result(1, 100), result(1), result()]  # solved, but Codeforces gives no time
+            rows.append(row("untimed", 2, untimed, mode="CONTESTANT"))
+            self.rounds[p["contestId"]] = {
+                "contest.standings": {"contest": {"id": p["contestId"], "phase": "FINISHED", "type": "CF"},
+                                      "problems": [{"index": "Z"}, p, {"index": "F2"}], "rows": rows},
+                "contest.ratingChanges": [{"handle": r["party"]["members"][0]["handle"], "oldRating": 2400}
+                                          for r in rows]}
         output = self.run_mashup("report", "--benchmark")
-        self.assertIn("| A | 2/3 (66.7%) | 0:15:00 (n=2) | first in round | 1/2 | 0.5 |", output)
-        self.assertIn("| B | 2/3 (66.7%) | 0:15:00 (n=2) | 0:05:00 (n=1) | 1/2 | 0.5 | unsolved, 1 rejected |", output)
-        self.assertIn("It is not an isolated solving time", output)
+        self.assertIn("| A | 4 | 0:17:30 | 0:25:00 | 0:32:30 | 0:05:00 | -0:20:00 | 100% |", output)
+        self.assertIn("| C | 4 | 0:17:30 | 0:25:00 | 0:32:30 | 0:10:00 | -0:15:00 | 75% |", output)
+        self.assertIn("| B | 4 | 0:17:30 | 0:25:00 | 0:32:30 | unsolved | — | — |", output)
+        self.assertIn("| B | 5/5 (100.0%) | 5/5 | 0.0 | unsolved, 1 rejected |", output)
         with patch.dict(os.environ, {"COLUMNS": "80", "NO_COLOR": "1"}):
             shown = self.cli("mashup", "report", "--benchmark", terminal=True)
-        self.assertRegex(shown, r"\n  B +2/3 67% +0:15:00 n=2 +0:05:00 n=1 +1/2 +0.5 +unsolved, 1 rej\n")
+        self.assertRegex(shown, r"\n  C +4 +0:17:30 +0:25:00 +0:32:30 +0:10:00 +-0:15:00 +75%\n")
         self.assertTrue(all(len(line) <= 80 for line in shown.splitlines()), shown)
 
     def test_missing_historical_results_do_not_damage_or_disclose_the_report(self):
@@ -969,6 +975,7 @@ gitgud.main()
         output = self.run_mashup("report", "--benchmark")
         self.assertIn("| A | unavailable", output)
         self.assertIn("| B | 2/3", output)
+        self.assertIn("| A | unavailable | — | — | — | 0:05:00 | — | — |", output)
         self.assertEqual(self.run_mashup("report"), original)
         self.assertEqual(self.path.read_bytes(), saved)
 

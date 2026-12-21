@@ -22,6 +22,10 @@ MAX_PROBLEMS = 26
 MAX_MANIFEST_BYTES = 16384
 ORIGINAL_INDEX = re.compile("[A-Z][0-9]{0,2}")
 PRESETS = {
+    "trio": (105, [(1400, 1700), (1700, 2100), (1800, 2200)]),
+    "four": (150, [(1400, 1700), (1700, 2100), (1900, 2200), (2100, 2400)]),
+}
+LEGACY_PRESETS = {
     "short": (105, [(1500, 1800), (1800, 2100), (1900, 2300), (2100, 2500)]),
     "full": (180, [(1500, 1800), (1800, 2100), (2000, 2300), (2200, 2600),
                    (2400, 2800), (2700, 3200)]),
@@ -52,7 +56,7 @@ def preset_definition(value):
 
 def add_defaults(parser):
     group = parser.add_argument_group("mashup defaults (also accepted in config profiles)")
-    group.add_argument("--preset", default="short", help="short (default), full or a custom mashup preset")
+    group.add_argument("--preset", default="trio", help="trio (default), four or a custom mashup preset")
     group.add_argument("--duration", type=int, metavar="MIN", help="override the mashup duration in minutes")
     group.add_argument("--define-preset", type=preset_definition, action="append", default=[],
                        metavar="NAME:MIN:LOW-HIGH,...", help="define an ordered mashup preset, repeatable")
@@ -102,7 +106,7 @@ def check_options(parser, args):
     if args.offline and (action != "report" or args.refresh or args.benchmark):
         parser.error("--offline is for a saved report without --refresh or --benchmark")
     if action == "generate":
-        presets = {**PRESETS, **dict(args.define_preset)}
+        presets = {**PRESETS, **LEGACY_PRESETS, **dict(args.define_preset)}
         if args.preset not in presets:
             parser.error(f"unknown preset {args.preset!r}, choose from {', '.join(presets)}")
         default, args.ranges = presets[args.preset]

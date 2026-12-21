@@ -141,7 +141,7 @@ class MashupTests(unittest.TestCase):
             self.assertNotIn(detail, output)
 
     def prepare_native(self, *args):
-        self.run_mashup("--no-open", "--seed", "27", *args)
+        self.run_mashup("--preset", "four", "--duration", "105", "--no-open", "--seed", "27", *args)
         record = self.latest()
         c = {"id": GYM, "name": record["manifest"]["name"], "startTimeSeconds": START - 120000,
              "durationSeconds": 6300, "phase": "FINISHED", "type": "ICPC"}
@@ -184,7 +184,8 @@ class MashupTests(unittest.TestCase):
         self.assertEqual(record["seed"], 83172)
         self.assertFalse(record["reports"])
         self.assertIsNone(record["contest_id"])
-        self.assertEqual(record["preset"], "short")
+        self.assertEqual(record["preset"], "trio")
+        self.assertEqual(record["parameters"]["ranges"], [[1400, 1700], [1700, 2100], [1800, 2200]])
         self.assertEqual(record["created_at"], self.now)
         self.assertEqual(record["parameters"]["from_year"], 2022)
         self.assertTrue(links[0].startswith(mashup.CREATOR + "#gitgud="))
@@ -192,7 +193,7 @@ class MashupTests(unittest.TestCase):
         manifest = mashup.decode_manifest(links[0])
         self.assertEqual(manifest, record["manifest"])
         self.assertEqual(manifest["durationMinutes"], 105)
-        self.assertEqual([p["letter"] for p in manifest["problems"]], list("ABCD"))
+        self.assertEqual([p["letter"] for p in manifest["problems"]], list("ABC"))
         self.assertEqual(set(manifest), {"id", "v", "durationMinutes", "name", "problems"})
         self.assertNotIn("tester", json.dumps(manifest))
         self.assert_blind(self.run_mashup("--list") + self.run_mashup("status") + self.run_mashup("open"))
@@ -201,20 +202,21 @@ class MashupTests(unittest.TestCase):
         self.assertNotIn("active", self.user())
         self.assertEqual(self.user()["training"]["sessions"], [])
 
-    def test_full_seed_is_deterministic_with_unchanged_pool_and_reversed_catalog(self):
-        original = self.run_mashup("--preset", "full", "--seed", "495", "--no-open")
-        self.assertIn("180 min", original)
+    def test_four_seed_is_deterministic_with_unchanged_pool_and_reversed_catalog(self):
+        original = self.run_mashup("--preset", "four", "--seed", "495", "--no-open")
+        self.assertIn("150 min", original)
         first = self.latest()
-        self.assertEqual(len(first["originals"]), 6)
+        self.assertEqual(len(first["originals"]), 4)
+        self.assertEqual(first["parameters"]["ranges"], [[1400, 1700], [1700, 2100], [1900, 2200], [2100, 2400]])
         self.path.rename(self.root / "other-history.json")
         self.problems.reverse()
         self.save_catalog()
-        self.run_mashup("--preset", "full", "--seed", "495", "--duration", "150", "--no-open")
+        self.run_mashup("--preset", "four", "--seed", "495", "--duration", "120", "--no-open")
         second = self.latest()
-        self.assertEqual(second["manifest"]["durationMinutes"], 150)
+        self.assertEqual(second["manifest"]["durationMinutes"], 120)
         self.assertNotEqual(first["manifest"]["id"], second["manifest"]["id"])
         self.assertEqual(first["manifest"]["problems"], second["manifest"]["problems"])
-        for (lo, hi), p in zip(mashup.PRESETS["full"][1], first["originals"].values()):
+        for (lo, hi), p in zip(mashup.PRESETS["four"][1], first["originals"].values()):
             self.assertTrue(lo <= p["rating"] <= hi)
         self.browser.assert_not_called()
 

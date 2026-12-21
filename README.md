@@ -459,9 +459,9 @@ only the private contest requests. It never requests submission sources.
 ### Choosing a contest
 
 ```bash
-gitgud mashup --preset short               # default, 4 problems in 105 minutes
-gitgud mashup --preset full                # 6 problems in 180 minutes
-gitgud mashup --preset full --duration 150
+gitgud mashup --preset trio                # default, 3 problems in 105 minutes
+gitgud mashup --preset four                # 4 problems in 150 minutes
+gitgud mashup --preset four --duration 120
 gitgud mashup --seed 83172 --from-year 2023 --divs 1,combined,2
 gitgud mashup --handles perchuts,handle2,handle3
 gitgud mashup --list
@@ -477,10 +477,12 @@ and `--smart`. Picks favor Div. 1 and combined rounds, different sources and var
 <details>
 <summary>Show the preset bands and how to define your own</summary>
 
-| Preset | A | B | C | D | E | F |
-|---|---|---|---|---|---|---|
-| short | 1500–1800 | 1800–2100 | 1900–2300 | 2100–2500 | | |
-| full | 1500–1800 | 1800–2100 | 2000–2300 | 2200–2600 | 2400–2800 | 2700–3200 |
+| Preset | A | B | C | D |
+|---|---|---|---|---|
+| trio | 1400–1700 | 1700–2100 | 1800–2200 | |
+| four | 1400–1700 | 1700–2100 | 1900–2200 | 2100–2400 |
+
+Existing profiles that explicitly select `short` or `full` keep their original settings.
 
 In your [config or a profile](#profiles), define a preset with its name, duration in minutes
 and one inclusive interval per letter, up to 26. Later definitions of the same name win.
@@ -676,7 +678,7 @@ Every command accepts these, so any of them can go in your config file:
 | `--training-window DAYS` | 180 | Days of history `--smart` learns from (`0` = all) |
 | `--seed N` | random | Reproducible picks |
 | `--preserve-unseen` / `--no-preserve-unseen` | on | Prefer touched contests for practice and mashups |
-| `--preset NAME` | short | Mashup preset (`short`, `full` or a custom name) |
+| `--preset NAME` | trio | Mashup preset (`trio`, `four` or a custom name) |
 | `--duration MIN` | preset | Mashup duration in minutes |
 | `--define-preset NAME:MIN:LOW-HIGH,...` | none | Define an ordered mashup preset, repeatable |
 | `--benchmark-range LOW-HIGH` | 2300–2499 | Pre-contest participant ratings for an explicit mashup benchmark |
@@ -749,7 +751,7 @@ The fixture models the [desktop editor](https://codeforces.com/blog/entry/120346
 and its [native controls](https://github.com/7oSkaaa/Codeforces-Sheet-Generator/blob/e4b6edb2e7f70d7f3ebf924a685ae454c885f8e8/Sheet_Generator.py).
 It can't verify current authenticated markup, row links, the creation redirect or private API
 access. To check those with an eligible account, use a disposable practice selection.
-Run `gitgud mashup`, confirm that the cover reaches four verified problems in 105 minutes,
+Run `gitgud mashup`, confirm that the cover shows three verified problems and 105 minutes,
 reload before confirming and check that no duplicate rows appear. For an independent check,
 use `gitgud mashup manual` and compare the links and letters in the editor (this reveals them).
 Confirm creation only when ready. Check the Gym ID, native duration and order, start a virtual

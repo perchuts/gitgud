@@ -67,6 +67,8 @@ unless you ask for them.
   the idea and how well your confidence matched reality. See [Practice notes](#practice-notes).
 - **Grades virtual contests**: rebuilds your score and estimates your performance rating. See
   [Virtual contest reports](#virtual-contest-reports).
+- **Builds blind [Codeforces mashups](#native-codeforces-mashups)** for solo or shared practice.
+  You confirm creation in the browser. Codeforces runs the contest and gitgud saves a report.
 
 ## Getting started
 
@@ -138,9 +140,9 @@ gitgud done 40m hard    # how long you actually worked, and how it felt
 gitgud                  # the next problem
 ```
 
-Only plain `gitgud` gives you a problem, and only `gitgud start PROBLEM` sets one you chose
+Only plain `gitgud` picks an individual problem, and only `gitgud start PROBLEM` sets one you chose
 (see [Choosing a problem yourself](#choosing-a-problem-yourself)). Every other command records
-something or prints a report, so you can run them at any time without a new problem showing up.
+something, prints a report or works on a separate mashup. Your individual session stays independent.
 
 Stuck or not interested?
 
@@ -242,6 +244,7 @@ gitgud log https://codeforces.com/contest/1858/problem/D easy
 | `--divs` | `1,2,educational,combined` | Rounds to pick from, e.g. `1` or `1,combined` or `3,4` |
 | `--count N` | 1 | Suggest N problems; the first becomes your current one |
 | `--smart` | off | Favor weak topics (see below) |
+| `--preserve-unseen` | on | Favor rounds you've already touched, falling back to untouched rounds |
 
 `--divs` lists the kinds of round to pick from: `1` to `4` are the plain rounds of that
 division, `educational` the Educational rounds and `combined` the rounds open to both Div. 1
@@ -252,6 +255,12 @@ rounds and `--divs 2` included combined and Educational ones; add those words to
 
 To see more about a problem, add `--show-details` (rating and number of solvers) or
 `--show-topics` (tags).
+
+To save whole rounds for virtual contests, gitgud first tries contests where you already
+submitted or encountered another problem. A shared task also counts in its other division
+when gitgud can match the copies. This works with `--smart`, `--count` and mashups. If there
+aren't enough matches, fresh rounds are still available. Set `--no-preserve-unseen` to turn
+the preference off, including in a profile.
 
 ### Smart picks
 
@@ -394,6 +403,179 @@ attempt still appears in the list.
 `gitgud notes` works offline too, so it shows your submissions as of your last other gitgud
 command. Notes don't affect `--smart`.
 
+## Native Codeforces mashups
+
+After [getting started](#getting-started) and the one-time setup below, the usual loop is
+
+```bash
+gitgud mashup
+# Confirm creation, start a virtual participation on Codeforces and compete there.
+gitgud mashup report
+```
+
+### One-time browser setup
+
+1. Install [Tampermonkey](https://www.tampermonkey.net/) in the browser gitgud opens. On Chrome,
+   enable [Allow User Scripts](https://www.tampermonkey.net/faq.php?ext=dhdg&q=Q209) for Tampermonkey.
+2. [Install gitgud-mashup.user.js](https://raw.githubusercontent.com/perchuts/gitgud/main/userscripts/gitgud-mashup.user.js)
+   and confirm in Tampermonkey. For a local checkout or a change that hasn't reached `main`,
+   choose **Create a new script**, replace the template with the entire
+   [local userscript](userscripts/gitgud-mashup.user.js) and save it.
+3. Sign in to Codeforces in that browser and check that your account can open the desktop
+   [Create Mashup Contest](https://codeforces.com/mashup/new) page under **Gym → Mashups**.
+   The **Import gitgud mashup** button on a blank form confirms the userscript is active.
+
+The CLI saves your selection before opening a tab. The script reads a versioned Base64url
+fragment and removes it from the address bar. It fills the name and duration in minutes, adds
+problems one by one and checks each original link and assigned letter under a spoiler cover.
+Click **Create mashup on Codeforces** once the count and duration look right. The native
+[creation form](https://codeforces.com/blog/entry/10099?locale=en) accepts problems before
+creation. The script never edits an existing Gym, shares a contest, handles passwords or submits code.
+
+In Gym, disable manager mode if necessary and use Codeforces' virtual participation or a
+scheduled live contest. **Only the native start counts.** Generation and setup take no contest
+time. The script tries to cover the problem table on the first matching Gym landing page.
+Registration, the contest clock, judging and standings all stay on Codeforces. Avoid opening
+the problem list before starting. Browser redirects or other extensions can defeat the cover.
+
+### Optional API setup for results
+
+Generation, recovery and notes need no API key. Codeforces
+[requires signed requests for Gym and mashup standings](https://codeforces.com/apiHelp/methods?locale=en#contest.standings).
+For automatic attachment, reports and resubmission assistance, create a key at
+[Codeforces API settings](https://codeforces.com/settings/api) on an account that can view the contest.
+Save it **outside the checkout**, next to your config in
+`~/.config/gitgud/codeforces.json` (or under `$XDG_CONFIG_HOME/gitgud/`).
+
+```json
+{"key": "YOUR_API_KEY", "secret": "YOUR_API_SECRET"}
+```
+
+Keep the file private, e.g. `chmod 600 ~/.config/gitgud/codeforces.json`. Alternatively set
+both `GITGUD_CF_KEY` and `GITGUD_CF_SECRET` in the CLI environment. These values stay out of
+the userscript, manifest and reports. gitgud [signs](https://codeforces.com/apiHelp/?locale=en)
+only the private contest requests. It never requests submission sources.
+
+### Choosing a contest
+
+```bash
+gitgud mashup --preset short               # default, 4 problems in 105 minutes
+gitgud mashup --preset full                # 6 problems in 180 minutes
+gitgud mashup --preset full --duration 150
+gitgud mashup --seed 83172 --from-year 2023 --divs 1,combined,2
+gitgud mashup --handles perchuts,handle2,handle3
+gitgud mashup --list
+gitgud mashup status                       # local, no API call
+gitgud mashup status --refresh             # look for native results
+```
+
+Both presets use overlapping bands in letter order. A later problem can be easier. Your
+year and division filters still apply, starting in 2022 by default. The preset supplies its
+own bands independently of individual practice's `--min-rating`, `--max-rating`, `--count`
+and `--smart`. Picks favor Div. 1 and combined rounds, different sources and varied topics.
+
+<details>
+<summary>Show the preset bands and how to define your own</summary>
+
+| Preset | A | B | C | D | E | F |
+|---|---|---|---|---|---|---|
+| short | 1500–1800 | 1800–2100 | 1900–2300 | 2100–2500 | | |
+| full | 1500–1800 | 1800–2100 | 2000–2300 | 2200–2600 | 2400–2800 | 2700–3200 |
+
+In your [config or a profile](#profiles), define a preset with its name, duration in minutes
+and one inclusive interval per letter, up to 26. Later definitions of the same name win.
+
+```bash
+[sprint]
+--define-preset sprint:75:1600-1900,1800-2200,2000-2400
+--preset sprint
+--from-year 2023 --divs 1,combined,2
+--preserve-unseen
+--benchmark-range 2300-2499
+```
+
+Run `gitgud mashup --profile sprint`. An explicit `--duration` overrides the preset.
+
+</details>
+
+gitgud excludes every known submission, even a wrong or pending one, plus recorded practice
+sessions, suggestions and earlier mashups. A reserved problem stays out of later automatic
+picks even if you never submit to it. Shared Div. 1/2 tasks count once. A seed reproduces
+the **selection** given the same catalog, filters and exposure history. Generating again
+changes that history. Use `gitgud mashup open` to recover exactly the same selection.
+
+For a shared mashup, `--handles` adds people to your configured handle. gitgud checks everyone's
+available submission history and local exposure records. It can't see private practice on
+someone else's computer. Create the contest **once** and [add it to your Codeforces group](https://codeforces.com/blog/entry/120346?locale=en)
+or use native invitations. Each participant can import the same manifest for their own report
+and attach the contest they entered. Their API key needs access to that contest.
+
+### Notes, reports and public ACs
+
+```bash
+gitgud mashup note B "trying greedy"       # instant, offline
+gitgud mashup note C "switching from B"
+gitgud mashup report > review.md
+gitgud mashup report --offline             # last saved snapshot
+gitgud mashup report --refresh             # e.g. after a rejudge
+gitgud mashup report --benchmark --id LOCAL_ID
+gitgud mashup resubmit                     # links only
+gitgud mashup resubmit --open              # open each pair of pages
+```
+
+Commands use your latest local mashup. Use `--id LOCAL_ID` from `gitgud mashup --list` for
+an older one. On the first report, gitgud matches the unique generated name in your signed
+Gym list. If it can't find a unique match, or you renamed the contest, run
+`gitgud mashup attach CONTEST_ID` with the number from the Gym URL. This local command needs
+no key. It doesn't grant access to private standings.
+
+Reports use the latest timed solo participation, native score and visible solo standings.
+The timeline combines timestamped notes and submissions, including failed attempts. It shows
+first submissions, first ACs, gaps between solves, attempted problems left unsolved and
+untouched letters. These timestamps can't tell how long you spent thinking. Practice, manager
+submissions and later upsolves stay out. A live or pending report refreshes next time. A final
+one is saved and reused. Review any private notes before sharing the Markdown.
+After the clock ends, `report --show-details` adds original links, ratings and solver counts
+when known. Use `--show-topics` to include tags. The default report only uses mashup letters.
+
+Once synced, accepted mashup submissions count under their original problems in `gitgud solved`
+and contest attempts feed `--smart`. Your active individual problem and session counts are
+independent. **Resubmit** checks for missing public ACs after judging finishes, then links
+each first accepted Gym submission and the original submission form. Copy and submit the code
+yourself. A later public AC counts once, keeping the original mashup solve time and report.
+
+Only `report --benchmark` requests historical data. It compares each problem with official
+solo participants whose published **pre-contest** rating was 2300–2499 by default. It shows
+the group size, solve fraction, median time to best score among solvers and a distribution of
+rejected attempts. The original standings and rating changes share the virtual-contest cache.
+Some rounds have no usable data. Round length, task order and competing demands vary widely,
+so the comparison gives neither an isolated solve time nor an official performance rating.
+
+### Recovery and troubleshooting
+
+```bash
+gitgud mashup --no-open                    # generate and save without launching a browser
+gitgud mashup open                         # reopen the saved selection
+gitgud mashup export mashup.json           # local JSON file for the browser or another CLI
+gitgud mashup import mashup.json           # save an existing selection without opening it
+gitgud mashup manual                       # explicitly reveal original codes in letter order
+gitgud mashup attach 123456                # example native Gym ID
+```
+
+- If the browser drops the fragment, use **Import gitgud mashup** on a fresh creation page
+  and select the exported file. The fragment and JSON contain original codes. Base64url is
+  reversible, so keep them private if you want a blind contest.
+- If sign-in or a security check interrupts setup, finish it yourself and return to the
+  creator. A pending selection survives reloads in the same tab for an hour. **Reload and
+  retry** starts from a fresh form after a timeout. **Stop and reveal page** can expose spoilers.
+  Check Gym before repeating a creation click.
+- If the layout changed or the script cannot verify a row, use `manual`. Enter the exact
+  name, minutes and codes in order with the green **+** control, checking the letters before
+  creating. If the pool is too small, widen `--divs` or the year range.
+- For a missing report, check the handle, API access, local clock and contest ID. A regular
+  practice submission doesn't establish a timed participation. Use `--offline` for a saved
+  report during an outage.
+
 ## Looking back
 
 ### Stats
@@ -476,6 +658,7 @@ The command always comes first: `gitgud done 40m --no-progress`, not
 | `gitgud topics` | What `--smart` has learned, see [Smart picks](#smart-picks). |
 | `gitgud notes` | Your practice notes as a report, see [The report](#the-report). |
 | `gitgud vc [CONTEST_ID]` | Virtual contest reports, see [Virtual contest reports](#virtual-contest-reports). |
+| `gitgud mashup [ACTION]` | Generate, recover or analyze [native Codeforces mashups](#native-codeforces-mashups). |
 
 ### Options
 
@@ -492,6 +675,11 @@ Every command accepts these, so any of them can go in your config file:
 | `--smart` | off | Favor weak topics |
 | `--training-window DAYS` | 180 | Days of history `--smart` learns from (`0` = all) |
 | `--seed N` | random | Reproducible picks |
+| `--preserve-unseen` / `--no-preserve-unseen` | on | Prefer touched contests for practice and mashups |
+| `--preset NAME` | short | Mashup preset (`short`, `full` or a custom name) |
+| `--duration MIN` | preset | Mashup duration in minutes |
+| `--define-preset NAME:MIN:LOW-HIGH,...` | none | Define an ordered mashup preset, repeatable |
+| `--benchmark-range LOW-HIGH` | 2300–2499 | Pre-contest participant ratings for an explicit mashup benchmark |
 | `--show-details` | off | Show ratings and solve counts |
 | `--show-topics` | off | Show tags and topic analysis |
 | `--notes` | off | Note reminders and postmortems |
@@ -508,14 +696,19 @@ These only work with the commands listed, so they can't go in the config file:
 | `--format markdown\|csv` | `notes` | Report format (default: Markdown) |
 | `--max-break MIN` | `notes` | Leave solves whose time open exceeds the reported time by more than MIN minutes out of the timing statistics (default: 5) |
 | `--limit N` | `vc` | Recent virtual contests to analyze (default: 5) |
-| `--list` | `vc` | List saved reports instead |
+| `--list` | `vc`, `mashup` | List saved reports or mashups |
+| `--handles H1,H2`, `--no-open` | `mashup` | Include other handles when generating, or skip the browser launch |
+| `--id LOCAL_ID` | `mashup` actions | Select an older local mashup |
+| `--refresh` | `mashup status`, `report`, `resubmit` | Refresh the native results |
+| `--offline`, `--benchmark` | `mashup report` | Read the saved snapshot or request historical comparisons |
+| `--open` | `mashup resubmit` | Open the accepted sources and original submission forms |
 
 Older versions used flags for everything (`--give-up`, `--training-stats`, `--spent`, ...).
 Those now fail with a message naming the command that replaced them.
 
 ### Your data
 
-- **Caches** live in `~/.cache/gitgud/`. Delete the folder to start from scratch.
+- **Caches** live in `~/.cache/gitgud/`. Deleting them also removes individual practice sessions.
   - `catalog_cache.json`: all problems and contests, refreshed every 24 hours.
   - `solved_cache.json`: your submissions, current problem and practice sessions. Only new
     submissions are fetched on each run.
@@ -523,11 +716,15 @@ Those now fail with a message naming the command that replaced them.
     contest is over.
 - **Practice notes** live in `~/.local/share/gitgud/notes.json`, apart from the caches: they're
   your own words and can't be downloaded again, so deleting `~/.cache/gitgud/` keeps them.
+- **Mashups** live alongside notes in `mashups.json` under `$XDG_DATA_HOME/gitgud/`
+  (default `~/.local/share/gitgud/`). This file includes source problems, generation settings,
+  participants, native IDs and reports. Keep it private and back it up with `notes.json`.
 
 ### How it works
 
-- **Data** comes from the public [Codeforces API](https://codeforces.com/apiHelp). You don't need
-  a login or an API key. Requests are spaced 2 seconds apart, as the API requires.
+- **Data** comes from the [Codeforces API](https://codeforces.com/apiHelp). Public practice works
+  without credentials. Only private mashup results and discovery use signed requests. API
+  requests are spaced at least 2 seconds apart.
 - **Shared Div. 1/Div. 2 problems** are matched by identical title in rounds with the same
   start time and the same name apart from the division label.
 
@@ -538,6 +735,25 @@ python3 -m unittest
 ```
 
 The tests use mocked API responses and temporary caches. They need no network access.
+
+For the optional browser fixture tests, use Node, Chrome and a development-only installation
+of `playwright-core`. They intercept every page request. Normal use needs none of these tools.
+
+```bash
+test_dir=$(mktemp -d)
+npm install --prefix "$test_dir" playwright-core
+NODE_PATH="$test_dir/node_modules" CHROME=/usr/bin/google-chrome node --test userscripts/test-mashup.cjs
+```
+
+The fixture models the [desktop editor](https://codeforces.com/blog/entry/120346?locale=en)
+and its [native controls](https://github.com/7oSkaaa/Codeforces-Sheet-Generator/blob/e4b6edb2e7f70d7f3ebf924a685ae454c885f8e8/Sheet_Generator.py).
+It can't verify current authenticated markup, row links, the creation redirect or private API
+access. To check those with an eligible account, use a disposable practice selection.
+Run `gitgud mashup`, confirm that the cover reaches four verified problems in 105 minutes,
+reload before confirming and check that no duplicate rows appear. For an independent check,
+use `gitgud mashup manual` and compare the links and letters in the editor (this reveals them).
+Confirm creation only when ready. Check the Gym ID, native duration and order, start a virtual
+participation, and compare `gitgud mashup report` with the final standings and submission times.
 
 ## License
 

@@ -155,9 +155,13 @@ class Tracker:
         self.contests = contests
         self.identify = identify
         self.now = now
-        self.catalog = {identify(p): p for p in problems if "contestId" in p and "index" in p}
+        self.by_code = {key(p): p for p in problems if "contestId" in p and "index" in p}
+        self.catalog = {identify(p): p for p in self.by_code.values()}
         for field, default in (("submissions", {}), ("sessions", []), ("virtual_reports", {})):
             data.setdefault(field, default)
+        # The raw cache stays in Codeforces coordinates. After sync a mashup can supply an
+        # in-memory view in original problem coordinates, including private submissions.
+        self.submissions = data["submissions"]
 
     def enrich(self, problem):
         catalog = self.catalog.get(self.identify(problem), {})
@@ -171,13 +175,17 @@ class Tracker:
         for submission in submissions:
             p = submission.get("problem", {})
             ts = submission.get("creationTimeSeconds")
+            if "contestId" not in p and "contestId" in submission:
+                p = {**p, "contestId": submission["contestId"]}
             if "contestId" not in p or "index" not in p or not isinstance(ts, int):
                 continue
+            if not p.get("name") and key(p) in self.by_code:
+                p = {**self.by_code[key(p)], **p}
             author = submission.get("author", {})
             identifier = str(submission.get("id", f"{key(p)}:{ts}:{author.get('participantType')}"))
             self.data["submissions"][identifier] = {
                 field: submission[field]
-                for field in ("id", "creationTimeSeconds", "relativeTimeSeconds", "verdict", "points")
+                for field in ("id", "contestId", "creationTimeSeconds", "relativeTimeSeconds", "verdict", "points")
                 if field in submission
             }
             stored = self.data["submissions"][identifier]
@@ -195,8 +203,8 @@ class Tracker:
     def first_accepts(self):
         """The earliest accepted submission for each solved problem, keyed by identity."""
         first = {}
-        for s in self.data["submissions"].values():
-            if s.get("verdict") != "OK":
+        for s in self.submissions.values():
+            if s.get("verdict") != "OK" or not solo(s):
                 continue
             identity = self.identify(s["problem"])
             if identity not in first or s["creationTimeSeconds"] < first[identity]["creationTimeSeconds"]:
@@ -229,8 +237,8 @@ class Tracker:
         """Solo submissions grouped by problem identity (both divisions' copies together).
         Team submissions are left out: they never count as personal attempts."""
         groups = defaultdict(list)
-        for s in self.data["submissions"].values():
-            if solo(s):
+        for s in self.submissions.values():
+            if solo(s) and "mashupId" not in s:
                 groups[self.identify(s["problem"])].append(s)
         return groups
 
@@ -282,12 +290,12 @@ class Tracker:
         must not turn that attempt into a success).
         """
         name = f"{contest_id}{index}"
-        known = [s for s in self.data["submissions"].values()
+        known = [s for s in self.submissions.values()
                  if s["problem"]["contestId"] == contest_id and s["problem"]["index"] == index]
         if not known:
             return f"Not logged: no submissions to {name} in your Codeforces history."
         identity = self.identify(known[0]["problem"])
-        matching = [s for s in self.data["submissions"].values()
+        matching = [s for s in self.submissions.values()
                     if self.identify(s["problem"]) == identity and solo(s)]
         summary = attempt_summary(matching)
         if summary["solved_at"] is None:
@@ -311,6 +319,12 @@ class Tracker:
 
     def attempted_in_contest(self, identity):
         """Whether the user submitted to this problem during a live or virtual contest."""
+        # An attached mashup may be present in user.status before its duration and
+        # standings are synced. Don't turn that solve into a separate logged session.
+        if any("mashupId" in s and solo(s) and self.identify(s["problem"]) == identity
+               and s["author"].get("participantType") in ("VIRTUAL", "CONTESTANT", "OUT_OF_COMPETITION")
+               for s in self.submissions.values()):
+            return True
         return any(self.identify(s["problem"]) == identity
                    for group in self.contest_groups().values() for s in group)
 
@@ -343,8 +357,24 @@ class Tracker:
         recorded = self._apply_report(session, seconds, felt)
         return f"Recorded {' and '.join(recorded)} on {label}."
 
-    def print_stats(self, window_days=0, show_details=False):
+    def practice_sessions(self):
+        """A public AC can be logged before the private contest is attached. Preserve the
+        entry on disk, but once the earlier mashup AC is known it is the same solve."""
         sessions = self.data["sessions"]
+        if not any(s["status"] == "logged" for s in sessions):
+            return sessions
+        first = self.first_accepts()
+        visible = []
+        for session in sessions:
+            if session["status"] == "logged":
+                ac = first.get(self.identify(session["problem"]), {})
+                if "mashupId" in ac and ac["creationTimeSeconds"] <= session["ended_at"]:
+                    continue
+            visible.append(session)
+        return visible
+
+    def print_stats(self, window_days=0, show_details=False):
+        sessions = self.practice_sessions()
         if window_days:
             sessions = [s for s in sessions if s.get("ended_at", self.now) >= self.now - window_days * DAY]
         counts = Counter(s["status"] for s in sessions)
@@ -395,15 +425,19 @@ class Tracker:
         """Solo submissions made during a live or virtual participation, grouped by
         (contestId, participation start, participantType)."""
         groups = defaultdict(list)
-        for s in self.data["submissions"].values():
+        for s in self.submissions.values():
             if not solo(s):
                 continue
             p, author = s["problem"], s["author"]
-            contest = self.contests.get(p["contestId"], {})
+            contest_id = s.get("mashupId", p["contestId"])
+            contest = self.contests.get(contest_id, {})
             mode = author.get("participantType")
-            if mode not in ("CONTESTANT", "VIRTUAL") or not contest.get("durationSeconds"):
+            if "mashupId" in s:
+                # Keep these attempts in --smart, but out of the public VC rating model.
+                mode = "MASHUP" if mode in ("VIRTUAL", "CONTESTANT", "OUT_OF_COMPETITION") else None
+            if mode not in ("CONTESTANT", "VIRTUAL", "MASHUP") or not contest.get("durationSeconds"):
                 continue
-            if mode == "VIRTUAL":
+            if mode in ("VIRTUAL", "MASHUP"):
                 start = author.get("startTimeSeconds")
                 if start is None and isinstance(s.get("relativeTimeSeconds"), int):
                     start = s["creationTimeSeconds"] - s["relativeTimeSeconds"]
@@ -412,7 +446,7 @@ class Tracker:
             if not isinstance(start, int):
                 continue
             if 0 <= s["creationTimeSeconds"] - start < contest["durationSeconds"]:
-                groups[(p["contestId"], start, mode)].append(s)
+                groups[(contest_id, start, mode)].append(s)
         return groups
 
     def topic_profile(self, min_rating, max_rating, window_days=180):
@@ -423,7 +457,7 @@ class Tracker:
         """
         observations = []
         session_intervals = []
-        for session in self.data["sessions"]:
+        for session in self.practice_sessions():
             if session["status"] not in ("solved", "given_up", "replaced", "logged"):
                 continue
             p = self.enrich(session["problem"])

@@ -120,6 +120,15 @@ class Notebook:
 
     def __init__(self, data):
         self.sessions = data.setdefault("sessions", {})
+        self.data = data
+
+    def mashup_notes(self, local_id):
+        return self.data.get("mashups", {}).get(local_id, [])
+
+    def add_mashup(self, local_id, letter, text, now):
+        """The real participation start may only be known later, when the report is synced."""
+        entries = self.data.setdefault("mashups", {}).setdefault(local_id, [])
+        entries.append({"at": now, "letter": letter, "text": clean(text)})
 
     @staticmethod
     def new_entry(problem, started_at):

@@ -3,12 +3,13 @@
 CLI training buddy for Codeforces: keeps one **active problem** (unsolved, matching the user's
 filters) until it's Accepted, logs practice sessions, can bias picks toward weak topics
 (`--smart`), keeps opt-in practice notes with postmortems (`--notes`, `gitgud note` / `notes`)
-and rebuilds virtual contests into a score + estimated performance.
+and rebuilds virtual contests into a score + estimated performance. `gitgud mashup` separately
+builds blind practice contests for the native Codeforces Gym editor.
 User docs: README.md. Only dependency: `requests`.
 
 ## Run / test
 - Run: `python3 gitgud.py [COMMAND] --handle H [options]` (commands in `COMMANDS`: next (default),
-  start, done, give-up, skip, log, note, show, stats, solved, topics, vc, notes; the command must come first). Defaults come
+  start, done, give-up, skip, log, note, show, stats, solved, topics, vc, mashup, notes; the command must come first). Defaults come
   from `~/.config/gitgud/config` (options written as on the command line; CLI options override them).
   `[name]` lines start profiles: their options are appended after the top part only with
   `--profile name` (from the CLI, else from the top part; `read_config` / `config_args`).
@@ -20,7 +21,9 @@ User docs: README.md. Only dependency: `requests`.
   while experimenting; tests patch those paths (`USER_CACHE`, `CATALOG_CACHE`, `CONFIG_FILE`,
   `NOTES_FILE`), and so should any manual experiment. Prompts call `input()` at call time, so
   tests patch `builtins.input` and `gitgud_notes.interactive`.
-- Codeforces API: max ~1 request / 2 s (`API_REQUEST_INTERVAL_SECONDS`), public, no key.
+- Codeforces API: max ~1 request / 2 s (`API_REQUEST_INTERVAL_SECONDS`). Public catalog, user history
+  and regular contest standings are anonymous. Only mashup discovery and native results use
+  `private_api`. Never log signed URLs or read real keys in tests.
 
 ## Layout
 ```
@@ -37,6 +40,11 @@ gitgud_notes.py      Practice notes: Notebook (notes per session, reminder, stor
                      with calibration and timing statistics. Its defaults are at the top of the file.
 gitgud_virtual.py    Virtual contest reports: score reconstruction (CF / ICPC), scoring
                      validation, Elo expected-rank inversion for performance, report printing.
+gitgud_mashup.py     Mashup defaults, selection and exposure, wire format, history, native ID mapping.
+gitgud_mashup_report.py   Signed native results, Markdown, public AC links and opt-in historical comparison.
+userscripts/gitgud-mashup.user.js   Tampermonkey companion for the native new mashup editor.
+test_mashup.py       End-to-end CLI tests with temporary files and mocked public/private APIs.
+userscripts/test-mashup.cjs   Optional offline Chrome fixture tests (see README).
 test_gitgud.py       CLI-level behaviour (picking, filters, identity, config, caches, notes commands).
 test_training.py     Tracker sessions, --smart profile, virtual reports.
 test_notes.py        Notes, postmortems and the notes report, on sessions played through Tracker.
@@ -63,6 +71,10 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   null, `at`, `elapsed_seconds` since the suggestion, `correct` true / false / null = ungraded) and
   postmortem answers (`core_note` = 1-based note number, `lesson` after a solve, `blocker` after a
   give-up). `load_store` raises on an unreadable file instead of starting over; keep it that way.
+- `mashups.json` next to `NOTES_FILE` is also durable. A record holds a minimal v1 manifest,
+  original problems, parameters, handles, native contest ID and saved reports per handle.
+  Mashup notes in `notes.json` use a separate `mashups` map keyed by local ID. Their clock
+  comes from native results, never the generation time.
 
 ## Invariants (decided behaviour — tests guard most of them)
 - **No spoilers by default**: rating, solve count and tags appear only with `--show-details` /
@@ -71,6 +83,16 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   (`problem_identity`: same title, same start time, round names equal apart from the division
   label). Use `tracker.identify` / `identify(p)` for every "is this the same problem" check,
   never raw `contestId:index`.
+- Prefer touched contests unless `--no-preserve-unseen`. Every automatic pick excludes reserved
+  mashup problems. Mashup generation also excludes all attempts and recorded exposure for
+  every participant. Preserve slot order. Keep browser and Python manifest checks in sync.
+- Mashups never close individual sessions. The public cache retains raw submissions. After sync
+  `apply_history` builds `tracker.submissions` in original problem coordinates, merging private
+  submissions by ID. Native attempts feed --smart, never the public VC performance estimator.
+  Only `mashup report --benchmark` reads original standings and rating changes for mashups.
+- No solution submission, login, sharing or automatic creation from the browser script. Its only
+  save click needs a trusted confirmation after verifying the native draft. Test with fixtures
+  and distinguish a local check from a test on an authenticated Codeforces account.
 - Divisions: `--divs` takes 1-4, educational, combined; each contest has one category
   (`round_categories`): Educational -> educational, open to both 1 and 2 (Div.1+2, Global,
   Hello/Good Bye, think-cell, unlabeled "Codeforces Round") -> combined, else its division(s).

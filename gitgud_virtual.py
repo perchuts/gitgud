@@ -124,7 +124,7 @@ def analyze_virtual(tracker, contest_id, start, submissions, standings, changes,
     }
     prior = {
         tracker.identify(s["problem"])
-        for s in tracker.data["submissions"].values()
+        for s in tracker.submissions.values()
         if s["creationTimeSeconds"] < start
     }
     report["prior_exposure"] = []

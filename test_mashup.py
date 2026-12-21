@@ -1,0 +1,781 @@
+"""Offline mashup tests with temporary practice data, the real CLI and mocked Codeforces calls."""
+
+import copy
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from collections import Counter
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+import requests
+
+import gitgud
+import gitgud_mashup as mashup
+import gitgud_training as training
+
+ROUND = 1675209600  # 2023
+START = 1767222000  # public resubmissions will fall in a different year
+GYM = 789123
+NAME = "Secret title"
+TAG = "secret topic"
+
+
+def problem(cid, index="F1", rating=1700, name=None):
+    return {"contestId": cid, "index": index, "type": "PROGRAMMING",
+            "name": name or f"{NAME} {cid} {index}", "rating": rating, "tags": [TAG]}
+
+
+def contest(cid, division="1", number=None, at=None):
+    return {"id": cid, "name": f"Codeforces Round {number or cid} (Div. {division})",
+            "startTimeSeconds": at or ROUND + cid, "durationSeconds": 7200}
+
+
+def submission(identifier, p, verdict="OK", handle="tester", mode="PRACTICE", at=ROUND, start=None):
+    author = {"participantType": mode, "members": [{"handle": handle}]}
+    result = {"id": identifier, "contestId": p["contestId"], "problem": p, "author": author,
+              "creationTimeSeconds": at, "verdict": verdict}
+    if start is not None:
+        author["startTimeSeconds"] = start
+        result["relativeTimeSeconds"] = at - start
+    return result
+
+
+def row(handle, score, results, start=START, mode="VIRTUAL", rank=1):
+    party = {"participantType": mode, "members": [{"handle": handle}]}
+    if start is not None:
+        party["startTimeSeconds"] = start
+    return {"party": party, "rank": rank, "points": score, "penalty": 14, "problemResults": results}
+
+
+def result(points=0, at=None, rejected=0):
+    r = {"points": points, "rejectedAttemptCount": rejected, "type": "FINAL"}
+    if at is not None:
+        r["bestSubmissionTimeSeconds"] = at
+    return r
+
+
+class MashupTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.patch(patch.multiple(gitgud, CONFIG_FILE=self.root / "config", USER_CACHE=self.root / "solved.json",
+                                  CATALOG_CACHE=self.root / "catalog.json", NOTES_FILE=self.root / "data/notes.json"))
+        self.patch(patch.dict(os.environ, GITGUD_CF_KEY="key-for-mock-api", GITGUD_CF_SECRET="not-a-real-secret"))
+        self.now = START - 86400
+        self.patch(patch.object(gitgud, "now_ts", side_effect=lambda: self.now))
+        self.browser = self.patch(patch.object(gitgud.webbrowser, "open", return_value=True))
+        self.api = self.patch(patch.object(gitgud, "get_json", side_effect=self.respond))
+        self.path = self.root / "data/mashups.json"
+        gitgud.CONFIG_FILE.write_text("--handle Tester\n--no-progress\n")
+        self.contests = [contest(cid) for cid in range(501, 513)]
+        self.problems = [problem(c["id"], rating=rating) for c, rating in
+                         zip(self.contests, [1500, 1800, 2100, 2200, 2500, 2900] * 2)]
+        self.histories = {}
+        self.native = []
+        self.rounds = {}
+        self.save_catalog()
+
+    def patch(self, patcher):
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def save_catalog(self):
+        stats = [{"contestId": p["contestId"], "index": p["index"], "solvedCount": 998877} for p in self.problems]
+        training.save_json(gitgud.CATALOG_CACHE, {"updated_at": self.now, "contests": self.contests,
+                                                "problemset": {"problems": self.problems, "problemStatistics": stats}})
+
+    def respond(self, method, params=None, verbose=False):
+        if method == "user.status":
+            batch = self.histories.get(params["handle"].lower(), [])
+        elif method in ("contest.standings", "contest.ratingChanges") and params["contestId"] != GYM:
+            self.assertEqual(set(params), {"contestId"})
+            return self.rounds[params["contestId"]][method]
+        else:
+            self.assertIn("apiSig", params)
+            self.assertNotIn("includeSources", params)
+            self.assertNotIn("asManager", params)
+            if method == "contest.list":
+                self.assertEqual(params["gym"], "true")
+                return self.gyms
+            self.assertEqual(params["contestId"], GYM)
+            if method == "contest.standings":
+                self.assertEqual(params["showUnofficial"], "true")
+                return self.standings
+            self.assertEqual(method, "contest.status")
+            batch = self.native
+        start = params["from"] - 1
+        return batch[start:start + params["count"]]
+
+    def cli(self, *args):
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            gitgud.main(args)
+        return out.getvalue() + err.getvalue()
+
+    def run_mashup(self, *args):
+        return self.cli("mashup", *args)
+
+    def records(self):
+        return json.loads(self.path.read_text())["mashups"]
+
+    def latest(self):
+        return self.records()[-1]
+
+    def saved_report(self):
+        return self.latest()["reports"]["tester"]
+
+    def user(self):
+        return gitgud.load_json(gitgud.USER_CACHE)["tester"]
+
+    def assert_blind(self, output):
+        self.assertNotRegex(output, r"\b(998877|1500|2900)\b")
+        for detail in (TAG, NAME, "Codeforces Round", "F1", "#gitgud=",
+                       "key-for-mock-api", "not-a-real-secret"):
+            self.assertNotIn(detail, output)
+
+    def prepare_native(self, *args):
+        self.run_mashup("--no-open", "--seed", "27", *args)
+        record = self.latest()
+        c = {"id": GYM, "name": record["manifest"]["name"], "startTimeSeconds": START - 120000,
+             "durationSeconds": 6300, "phase": "FINISHED", "type": "ICPC"}
+        self.gyms = [{"id": GYM + 1, "name": "something else"}, c]
+        self.standings = {
+            "contest": c, "problems": [{**p, "contestId": GYM, "index": letter}
+                                       for letter, p in record["originals"].items()],
+            "rows": [row("TESTER", 2, [result(1, 300, 1), result(0, None, 1), result(1, 900), result()]),
+                     row("Peer", 1, [result(1, 1400)] + [result()] * 3, rank=2)]
+        }
+        self.native = [self.event(80, "D", 6600, mode="PRACTICE"), self.event(70, "B", 6300),
+                       self.event(60, "B", 1500, handle="Peer"), self.event(50, "C", 900),
+                       self.event(40, "B", 360, "TIME_LIMIT_EXCEEDED"), self.event(30, "A", 300),
+                       self.event(20, "A", 120, "WRONG_ANSWER"), self.event(10, "A", 60, "COMPILATION_ERROR"),
+                       self.event(8, "D", 60, start=START - 9000)]
+        self.now = START + 9000
+        self.api.reset_mock()
+        return record
+
+    def event(self, identifier, letter, elapsed, verdict="OK", start=START, mode="VIRTUAL", handle="tester"):
+        return submission(identifier, problem(GYM, letter), verdict, handle, mode, start + elapsed, start)
+
+    # --- generation, profiles and transfer -----------------------------------
+
+    def test_default_browser_transfer_does_not_leak_details_and_persists_first(self):
+        links = []
+
+        def browser(url, new):
+            self.assertTrue(self.path.exists())
+            self.assertTrue(all(name not in os.environ for name in gitgud.AUTH_ENV))
+            links.append(url)
+            return False
+
+        self.browser.side_effect = browser
+        output = self.run_mashup("--seed", "83172")
+        self.assertEqual(os.environ["GITGUD_CF_SECRET"], "not-a-real-secret")
+        self.assert_blind(output)
+        self.assertIn("gitgud mashup open", output)
+        record = self.latest()
+        self.assertEqual(record["seed"], 83172)
+        self.assertFalse(record["reports"])
+        self.assertIsNone(record["contest_id"])
+        self.assertEqual(record["preset"], "short")
+        self.assertEqual(record["created_at"], self.now)
+        self.assertEqual(record["parameters"]["from_year"], 2022)
+        self.assertTrue(links[0].startswith(mashup.CREATOR + "#gitgud="))
+        self.assertRegex(links[0].split("=")[1], "^[a-zA-Z0-9_-]+$")
+        manifest = mashup.decode_manifest(links[0])
+        self.assertEqual(manifest, record["manifest"])
+        self.assertEqual(manifest["durationMinutes"], 105)
+        self.assertEqual([p["letter"] for p in manifest["problems"]], list("ABCD"))
+        self.assertEqual(set(manifest), {"id", "v", "durationMinutes", "name", "problems"})
+        self.assertNotIn("tester", json.dumps(manifest))
+        self.assert_blind(self.run_mashup("--list") + self.run_mashup("status") + self.run_mashup("open"))
+        self.assertEqual(links, [links[0], links[0]])
+        self.assertEqual(self.api.call_count, 1)
+        self.assertNotIn("active", self.user())
+        self.assertEqual(self.user()["training"]["sessions"], [])
+
+    def test_full_seed_is_deterministic_with_unchanged_pool_and_reversed_catalog(self):
+        original = self.run_mashup("--preset", "full", "--seed", "495", "--no-open")
+        self.assertIn("180 min", original)
+        first = self.latest()
+        self.assertEqual(len(first["originals"]), 6)
+        self.path.rename(self.root / "other-history.json")
+        self.problems.reverse()
+        self.save_catalog()
+        self.run_mashup("--preset", "full", "--seed", "495", "--duration", "150", "--no-open")
+        second = self.latest()
+        self.assertEqual(second["manifest"]["durationMinutes"], 150)
+        self.assertNotEqual(first["manifest"]["id"], second["manifest"]["id"])
+        self.assertEqual(first["manifest"]["problems"], second["manifest"]["problems"])
+        for (lo, hi), p in zip(mashup.PRESETS["full"][1], first["originals"].values()):
+            self.assertTrue(lo <= p["rating"] <= hi)
+        self.browser.assert_not_called()
+
+    def test_custom_profile_and_overlapping_slots_keep_order(self):
+        gitgud.CONFIG_FILE.write_text("--handle Tester\n--define-preset small:52:2000-2100,1500-1500\n"
+                                      "--min-rating 3000 --max-rating 3200\n"
+                                      "[fast]\n--preset small --duration 47 --no-preserve-unseen\n")
+        self.run_mashup("--profile", "fast", "--no-open", "--duration", "43")
+        record = self.latest()
+        self.assertEqual(record["manifest"]["durationMinutes"], 43)
+        self.assertEqual([p["rating"] for p in record["originals"].values()], [2100, 1500])
+        self.assertEqual(record["parameters"]["profile"], "fast")
+        self.assertFalse(record["parameters"]["preserve_unseen"])
+        self.cli("stats", "--profile", "fast")
+        self.assertEqual(gitgud.parse_args(["mashup", "--profile", "fast"]).duration, 47)
+
+    def test_matching_leaves_only_feasible_slot_for_later_letter(self):
+        self.problems = [problem(501, rating=1800), problem(502, rating=1700)]
+        self.save_catalog()
+        self.histories["tester"] = [submission(3, problem(501, "A"), "WRONG_ANSWER")]
+        self.run_mashup("--define-preset", "two:15:1600-1800,1800-1800", "--preset", "two", "--no-open")
+        self.assertEqual([p["contestId"] for p in self.latest()["manifest"]["problems"]], [502, 501])
+
+    def test_matching_preserves_fresh_round_if_touched_assignment_exists(self):
+        self.problems = [problem(501, rating=1800), problem(502, rating=1700), problem(503, rating=1800)]
+        self.save_catalog()
+        self.histories["tester"] = [submission(1, problem(501, "A")), submission(2, problem(502, "A"))]
+        self.run_mashup("--define-preset", "two:15:1600-1800,1800-1800", "--preset", "two", "--seed", "1")
+        self.assertEqual([p["contestId"] for p in self.latest()["manifest"]["problems"]], [502, 501])
+
+    def test_no_duplicates_even_for_shared_divisions_or_duplicate_catalog_entries(self):
+        self.contests = [contest(501, "1"), contest(502, "2", 501, ROUND + 501)]
+        a, b = problem(501, "A", name="Shared"), problem(502, "C", name="Shared")
+        self.problems = [a, a, b]
+        self.save_catalog()
+        with self.assertRaisesRegex(SystemExit, "not enough distinct"):
+            self.run_mashup("--define-preset", "two:15:1600-1800,1500-1900", "--preset", "two")
+        self.browser.assert_not_called()
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.cli("--min-rating", "1700", "--count", "2").count("https://"), 1)
+
+    def test_year_and_division_filters_exclude_out_of_range(self):
+        self.contests = [contest(501, "1", at=ROUND - 3 * 365 * 86400), contest(502, "2"), contest(503)]
+        self.problems = [problem(c["id"]) for c in self.contests]
+        self.save_catalog()
+        self.run_mashup("--preset", "one", "--define-preset", "one:57:1700-1700", "--divs", "1", "--no-open")
+        self.assertEqual(self.latest()["originals"]["A"]["contestId"], 503)
+        with self.assertRaisesRegex(SystemExit, "not enough distinct"):
+            self.run_mashup("--preset", "one", "--define-preset", "one:57:1700-1700", "--divs", "2",
+                            "--to-year", "2022")
+        self.assertEqual(len(self.records()), 1)
+
+    def test_shared_histories_attempts_active_skips_and_notes_are_excluded(self):
+        self.contests.append(contest(801, "2", 501, ROUND + 501))
+        self.problems = [problem(n) for n in range(501, 509)]
+        self.save_catalog()
+        alias = problem(801, "G", name=self.problems[0]["name"])
+        self.histories["peer"] = [submission(9, alias, "WRONG_ANSWER", "Peer"),
+                                  submission(10, self.problems[1], "TESTING", "Peer")]
+        self.histories["tester"] = [submission(11, self.problems[2])]
+        active = {**self.problems[3], "picked_at": ROUND, "session_id": "independent"}
+        sessions = [{"problem": self.problems[4], "id": "skipped", "started_at": ROUND, "ended_at": ROUND + 20,
+                     "status": "replaced"}]
+        training.save_json(gitgud.USER_CACHE, {"tester": {"active": active, "training": {"sessions": sessions}},
+                                              "peer": {"suggestions": [self.problems[5]]}})
+        training.save_json(gitgud.NOTES_FILE, {"peer": {"sessions": {"old": {"problem": self.problems[6]}}}})
+        args = ["--handles", "tester,Peer,PEER", "--define-preset", "one:10:1700-1700", "--preset", "one"]
+        self.run_mashup(*args)
+        self.assertEqual(self.latest()["handles"], ["tester", "peer"])
+        self.assertEqual(self.latest()["originals"]["A"]["contestId"], 508)
+        self.assertEqual(self.user()["active"], active)
+        self.assertEqual(self.user()["training"]["sessions"], sessions)
+        self.assertEqual(self.api.call_count, 2)
+        self.browser.assert_called_once()
+        self.assertNotIn("peer", json.dumps(self.latest()["manifest"]))
+        with self.assertRaisesRegex(SystemExit, "not enough distinct"):
+            self.run_mashup(*args)
+        with self.assertRaisesRegex(SystemExit, "not enough distinct"):
+            self.run_mashup("--handle", "Peer", "--define-preset", "one:10:1700-1700", "--preset", "one",
+                            "--divs", "3")
+        self.assertIn(self.latest()["manifest"]["id"], self.run_mashup("status", "--handle", "peer"))
+
+    def test_preservation_uses_other_division_then_falls_back_for_count_and_smart(self):
+        self.contests.append(contest(801, "2", 501, ROUND + 501))
+        self.problems = [problem(501, "B", name="Shared"), problem(501, "D"), problem(502, "C")]
+        self.histories["tester"] = [submission(12, problem(801, "F", name="Shared"))]
+        self.save_catalog()
+        for smart in ([], ["--smart"]):
+            output = self.cli("--min-rating", "1700", "--count", "2", *smart)
+            self.assertLess(output.index("501D"), output.index("502C"))
+            self.assertNotIn("501B", output)
+            gitgud.USER_CACHE.unlink()
+        opts = ["--define-preset", "one:10:1700-1700", "--preset", "one", "--no-open"]
+        self.run_mashup(*opts)
+        self.assertEqual(self.latest()["originals"]["A"]["contestId"], 501)
+        self.run_mashup(*opts)
+        self.assertEqual(self.latest()["originals"]["A"]["contestId"], 502)
+        self.assertIn("No unsolved", self.cli("--min-rating", "1700"))
+
+    def test_reservation_survives_cache_reset_and_includes_shared_counterpart(self):
+        self.contests.append(contest(801, "2", 501, ROUND + 501))
+        self.problems = [problem(501, "B", name="Shared"), problem(801, "E", name="Shared")]
+        self.save_catalog()
+        self.run_mashup("--handles", "Peer", "--define-preset", "one:10:1700-1700", "--preset", "one", "--divs", "1")
+        gitgud.USER_CACHE.unlink()
+        self.assertIn("No unsolved", self.cli("--min-rating", "1700", "--handle", "Peer", "--divs", "2"))
+        self.assertIn("801E", self.cli("--min-rating", "1700", "--handle", "Other", "--divs", "2"))
+
+    def test_export_import_idempotence_and_recovery_of_old_selection_without_api(self):
+        self.run_mashup("--seed", "4", "--no-open")
+        first = self.latest()
+        local_id = first["manifest"]["id"]
+        self.run_mashup("--no-open", "--seed", "5")
+        self.api.reset_mock()
+        path = self.root / "transfer.json"
+        self.run_mashup("export", str(path), "--id", local_id)
+        self.assertEqual(json.loads(path.read_text()), first["manifest"])
+        self.assertNotIn(NAME, path.read_text())
+        with self.assertRaisesRegex(SystemExit, "already exists"):
+            self.run_mashup("export", str(path))
+        self.assertIn("F1", self.run_mashup("manual", "--id", local_id))
+        self.path.rename(self.root / "old.json")
+        for _ in range(2):
+            self.run_mashup("import", str(path))
+        self.assertEqual(len(self.records()), 1)
+        self.assertEqual(self.latest()["manifest"], first["manifest"])
+        self.run_mashup("open")
+        self.assertEqual(mashup.decode_manifest(self.browser.call_args.args[0]), first["manifest"])
+        self.api.assert_not_called()
+
+    def test_offline_import_checks_equivalence_in_the_cached_catalog(self):
+        self.contests.append(contest(801, "2", 501, ROUND + 501))
+        self.problems.append(problem(801, "G", name=self.problems[0]["name"]))
+        self.save_catalog()
+        local_id = "bc0123456789abcd"
+        manifest = {"id": local_id, "v": 1, "name": "gitgud " + local_id, "durationMinutes": 75,
+                    "problems": [{"letter": "A", "contestId": 501, "index": "F1"},
+                                 {"letter": "B", "contestId": 801, "index": "G"}]}
+        path = self.root / "shared.json"
+        path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(SystemExit, "two copies"):
+            self.run_mashup("import", str(path))
+        self.assertFalse(self.path.exists())
+        self.api.assert_not_called()
+
+    def test_process_restart_preserves_the_selection_notes_and_report(self):
+        self.prepare_native()
+        self.save_catalog()
+        data = self.root / "separate" / "gitgud"
+        data.mkdir(parents=True)
+        home = self.root / "home"
+        env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(self.root / "separate"),
+               "XDG_DATA_HOME": str(self.root / "separate")}
+        (data / "config").write_text("--handle Tester --no-progress\n")
+        cache = home / ".cache/gitgud"
+        cache.mkdir(parents=True)
+        (cache / "catalog_cache.json").write_bytes(gitgud.CATALOG_CACHE.read_bytes())
+        training.save_json(data / "responses.json", {"contest.list": self.gyms, "contest.standings": self.standings,
+                                                     "contest.status": self.native, "user.status": []})
+        transfer = self.root / "blind.json"
+        self.run_mashup("export", str(transfer))
+        script = """
+import json
+import os
+from pathlib import Path
+import gitgud
+responses = json.loads(Path(gitgud.CONFIG_FILE).with_name("responses.json").read_text())
+gitgud.get_json = lambda method, params=None, verbose=False: responses[method]
+gitgud.now_ts = lambda: int(os.environ["TEST_NOW"])
+gitgud.main()
+"""
+        def execute(*args, now=START + 9000):
+            return subprocess.run([sys.executable, "-c", script, *args], env={**env, "TEST_NOW": str(now)},
+                                  cwd=Path(gitgud.__file__).parent, text=True,
+                                  capture_output=True, check=True, timeout=10).stdout
+
+        execute("mashup", "import", str(transfer))
+        execute("mashup", "note", "D", "switching back", now=START + 65)
+        output = execute("mashup", "report")
+        self.assertIn("0:01:05 | D | Note — switching back", output)
+        self.assertIn("Solved 2/4", output)
+        training.save_json(data / "responses.json", {"user.status": []})
+        self.assertEqual(output, execute("mashup", "report", "--offline"))
+        self.assertIn("(all time): 2", execute("solved"))
+
+    def test_reject_bad_inputs_and_preserve_unreadable_history(self):
+        for args in (["attach", "0"], ["report", "more"], ["--list", "note"], ["--benchmark"],
+                     ["--handles", "a,,b"], ["--duration", "0"], ["--preset", "missing"],
+                     ["--define-preset", "broken:1:2100-2000"], ["report", "--benchmark-range", "bad"],
+                     ["note", "B"], ["report", "--benchmark", "--offline"]):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                self.run_mashup(*args)
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text("corrupt")
+        with self.assertRaisesRegex(SystemExit, "can't read mashups"):
+            self.run_mashup()
+        self.assertEqual(self.path.read_text(), "corrupt")
+        self.api.assert_not_called()
+
+    def test_manifest_validation_catches_malformed_letters_ids_duration_and_extras(self):
+        self.run_mashup("--no-open")
+        valid = self.latest()["manifest"]
+        self.assertEqual(mashup.decode_manifest(mashup.encode_manifest(valid)), valid)
+        for changes in ({"v": 2}, {"v": True}, {"id": "?"}, {"name": "other"}, {"durationMinutes": 0},
+                        {"durationMinutes": True}, {"problems": []}, {"key": "unknown"}, {"problems": [{}]}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                mashup.decode_manifest(json.dumps({**valid, **changes}))
+        for changes in ({"letter": "C"}, {"index": "B?x=1"}, {"contestId": -1}, {"contestId": True},
+                        {"rating": 2100}, {**valid["problems"][1], "letter": "A"}):
+            invalid = copy.deepcopy(valid)
+            invalid["problems"][0].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                mashup.encode_manifest(invalid)
+        for text in ("x", "%%%%%%", "a" * 20000, "{", "[]", "NOT-valid"):
+            with self.assertRaises(ValueError):
+                mashup.decode_manifest(text)
+
+    # --- native results and durable practice mapping -------------------------
+
+    def test_discovery_report_virtual_clock_notes_and_offline_replay(self):
+        before = self.prepare_native("--handles", "Tester,Peer")
+        self.now = START + 180
+        self.run_mashup("note", "b", "  switching  |  from A ")
+        self.api.assert_not_called()
+        self.assertEqual(self.latest(), before)
+        self.assertEqual(self.user()["training"]["sessions"], [])
+        self.assertIn("No", self.cli("notes"))
+        self.now = START + 9000
+        output = self.run_mashup("report")
+        self.assert_blind(output)
+        self.assertEqual([c.args[0] for c in self.api.call_args_list],
+                         ["contest.list", "contest.standings", "contest.status"])
+        self.assertEqual(self.latest()["contest_id"], GYM)
+        saved = self.saved_report()
+        self.assertEqual(saved["started_at"], START)
+        self.assertEqual(saved["duration_seconds"], 6300)
+        self.assertTrue(saved["finished"])
+        self.assertFalse(saved["pending"])
+        self.assertEqual(saved["score"], 2)
+        self.assertEqual(saved["problems"]["A"]["first_submission_at"], START + 60)
+        self.assertEqual(saved["problems"]["A"]["solved_at"], START + 300)
+        self.assertEqual(saved["problems"]["A"]["unsuccessful"], 2)
+        self.assertEqual(saved["problems"]["A"]["failed_attempts"], 1)
+        self.assertEqual([s["id"] for s in saved["submissions"]], [10, 20, 30, 40, 50])
+        self.assertIn("Solved 2/4", output)
+        self.assertIn("A → C in 0:10:00", output)
+        self.assertIn("B | attempted, unsolved", output)
+        self.assertIn("D | no submissions", output)
+        self.assertIn("peer | virtual", output)
+        self.assertIn(r"0:03:00 | B | Note — switching \| from A", output)
+        self.assertLess(output.index("| CE |"), output.index("| WA |"))
+        self.assertLess(output.index("| WA |"), output.index("| Note"))
+        self.assertLess(output.index("| Note"), output.index("| AC |"))
+        self.api.reset_mock()
+        self.assertEqual(self.run_mashup("report", "--offline"), output)
+        self.assertEqual(self.run_mashup("report"), output)
+        self.assertIn("finished", self.run_mashup("status"))
+        self.api.assert_not_called()
+        self.assertNotIn("key-for-mock-api", self.path.read_text())
+        self.assertNotIn("not-a-real-secret", self.path.read_text())
+
+    def test_no_ambiguous_auto_attachment_and_manual_recovery(self):
+        self.prepare_native()
+        self.gyms.append({**self.standings["contest"], "id": GYM + 1})
+        with self.assertRaisesRegex(SystemExit, "attach CONTEST_ID"):
+            self.run_mashup("report")
+        self.assertIsNone(self.latest()["contest_id"])
+        self.api.reset_mock()
+        self.run_mashup("attach", str(GYM))
+        self.api.assert_not_called()
+        self.run_mashup("report")
+        self.assertEqual(self.api.call_count, 2)
+        with self.assertRaisesRegex(SystemExit, "can't change"):
+            self.run_mashup("attach", str(GYM + 1))
+        with self.assertRaisesRegex(SystemExit, "already attached"):
+            self.run_mashup("open")
+
+    def test_native_credit_waits_for_the_actual_submission_time_and_id(self):
+        self.prepare_native()
+        accepted = self.native.pop(3)
+        output = self.run_mashup("report")
+        self.assertIn("Solved 2/4", output)
+        self.assertIn("C | solved, incomplete timeline | — | —", output)
+        self.assertTrue(self.saved_report()["pending"])
+        self.assertIsNone(self.saved_report()["problems"]["C"]["solved_at"])
+        self.native.insert(3, accepted)
+        self.assertIn("C | solved | 0:15:00 | 0:15:00", self.run_mashup("report"))
+        self.assertFalse(self.saved_report()["pending"])
+
+    def test_details_are_separate_opt_ins_only_after_time_expires(self):
+        self.prepare_native()
+        self.now = START + 1500
+        self.assert_blind(self.run_mashup("report", "--show-details", "--show-topics"))
+        self.now = START + 7500
+        details = self.run_mashup("report", "--show-details")
+        self.assertIn("solvers 998877", details)
+        self.assertNotIn(TAG, details)
+        topics = self.run_mashup("report", "--show-topics")
+        self.assertIn(TAG, topics)
+        self.assertNotIn("solvers", topics)
+        self.assert_blind(self.run_mashup("report"))
+
+    def test_native_order_and_title_are_validated_before_status_requests(self):
+        self.prepare_native()
+        self.standings["problems"][0]["name"] = "Unexpected"
+        with self.assertRaisesRegex(SystemExit, "doesn't match"):
+            self.run_mashup("report")
+        self.standings["problems"].reverse()
+        with self.assertRaisesRegex(SystemExit, "letters"):
+            self.run_mashup("report")
+        self.assertEqual(self.latest()["reports"], {})
+        self.assertNotIn("contest.status", [c.args[0] for c in self.api.call_args_list])
+
+    def test_pending_and_live_reports_refresh_only_until_final(self):
+        self.prepare_native()
+        self.now = START + 2000
+        self.run_mashup("report")
+        self.assertFalse(self.saved_report()["finished"])
+        with self.assertRaisesRegex(SystemExit, "wait for"):
+            self.run_mashup("resubmit")
+        self.now += 9000
+        self.native[4]["verdict"] = "TESTING"
+        output = self.run_mashup("report")
+        self.assertTrue(self.saved_report()["pending"])
+        self.assertIn("provisional", output)
+        self.assertEqual(self.saved_report()["problems"]["B"]["unsuccessful"], 0)
+        with self.assertRaisesRegex(SystemExit, "judging"):
+            self.run_mashup("report", "--benchmark")
+        self.native[4]["verdict"] = "OK"
+        self.standings["rows"][0]["problemResults"][1] = result(1, 360)
+        self.standings["rows"][0]["points"] = 3
+        self.assertIn("Solved 3/4", self.run_mashup("report"))
+        self.assertFalse(self.saved_report()["pending"])
+        self.api.reset_mock()
+        self.run_mashup("report")
+        self.api.assert_not_called()
+        self.run_mashup("report", "--refresh")
+        self.assertEqual(self.api.call_count, 2)
+
+    def test_official_start_fallback_native_duration_and_paginated_submissions(self):
+        self.prepare_native()
+        self.standings["contest"].update(startTimeSeconds=START, durationSeconds=500)
+        own = self.standings["rows"][0]
+        own["party"] = row("tester", 0, [], start=None, mode="CONTESTANT")["party"]
+        own["points"] = 437
+        own["problemResults"][2] = result()
+        for s in self.native:
+            if s["author"]["participantType"] == "VIRTUAL":
+                s["author"]["participantType"] = "CONTESTANT"
+        with patch.object(gitgud, "SUBMISSION_PAGE_SIZE", 3):
+            self.run_mashup("report")
+        self.assertEqual(self.saved_report()["score"], 437)
+        self.assertEqual(self.saved_report()["duration_seconds"], 500)
+        self.assertEqual(self.saved_report()["started_at"], START)
+        self.assertEqual([s["id"] for s in self.saved_report()["submissions"]], [10, 20, 30, 40])
+        self.assertEqual([c.args[1]["from"] for c in self.api.call_args_list if c.args[0] == "contest.status"],
+                         [1, 4, 7, 10])
+
+    def test_derive_virtual_start_and_reject_team_and_practice_only(self):
+        self.prepare_native()
+        self.native.pop()
+        self.standings["rows"][0]["party"].pop("startTimeSeconds")
+        for s in self.native:
+            s["author"].pop("startTimeSeconds")
+        self.run_mashup("report")
+        self.assertEqual(self.saved_report()["started_at"], START)
+        snapshot = self.saved_report()
+        for fields in ({"teamId": 12}, {"participantType": "PRACTICE"}):
+            self.standings["rows"][0]["party"] = {"members": [{"handle": "tester"}],
+                                                 "participantType": "VIRTUAL", **fields}
+            with self.assertRaisesRegex(SystemExit, "no timed solo"):
+                self.run_mashup("report", "--refresh")
+            self.assertEqual(self.saved_report(), snapshot)
+
+    def test_native_and_public_ac_count_once_keep_training_and_first_ac_time(self):
+        record = self.prepare_native()
+        self.run_mashup("report")
+        self.save_catalog()
+        saved_bytes = self.path.read_bytes()
+        self.histories["tester"] = self.native[3:8]  # the same native IDs are also visible via user.status
+        solved = self.cli("solved")
+        self.assertIn("(all time): 2", solved)
+        self.assertIn("2025-12", solved)
+        self.assertNotIn("2026-01", solved)
+        topics = self.cli("topics", "--min-rating", "1000", "--max-rating", "3500")
+        self.assertIn("3 observations", topics)
+        self.assertIn("sessions: 0", self.cli("stats"))
+        self.assertIn("No solo virtual sessions", self.cli("vc"))
+        native_problem = self.user()["training"]["submissions"]["30"]["problem"]
+        self.assertEqual(native_problem["contestId"], GYM)
+        source = record["originals"]["A"]
+        code = f"{source['contestId']}{source['index']}"
+        self.assertIn("already solved", self.cli("start", code))
+        self.histories["tester"].insert(0, submission(91, source, at=START + 8640))
+        self.assertEqual(self.cli("solved"), solved)
+        self.assertEqual(self.cli("topics", "--min-rating", "1000", "--max-rating", "3500"), topics)
+        self.assertIn("Not logged", self.cli("log", code))
+        self.assertEqual(self.path.read_bytes(), saved_bytes)
+        gitgud.USER_CACHE.unlink()
+        self.histories["tester"] = self.histories["tester"][:1]
+        self.assertEqual(self.cli("solved", "--refresh-solved-cache"), solved)
+        self.assertEqual(self.cli("topics", "--min-rating", "1000", "--max-rating", "3500"), topics)
+
+    def test_raw_attached_mashup_submissions_map_before_a_report(self):
+        record = self.prepare_native()
+        self.run_mashup("attach", str(GYM))
+        self.histories["tester"] = [self.event(30, "A", 360)]
+        self.histories["tester"][0]["problem"].pop("contestId")
+        self.save_catalog()
+        p = record["originals"]["A"]
+        self.assertIn("already solved", self.cli("start", f"{p['contestId']}{p['index']}"))
+        self.assertIn("Not logged", self.cli("log", f"{p['contestId']}{p['index']}"))
+        self.assertIn("Tracked virtual contests: 0", self.cli("vc", "--list"))
+        self.assertTrue(all(c.args[0] == "user.status" for c in self.api.call_args_list))
+
+    def test_public_ac_logged_before_attachment_is_not_a_second_training_observation(self):
+        record = self.prepare_native()
+        self.save_catalog()
+        a = record["originals"]["A"]
+        self.histories["tester"] = [submission(90, a, at=START + 8640)]
+        self.assertIn("Logged", self.cli("log", f"{a['contestId']}{a['index']}", "hard"))
+        before = self.user()["training"]["sessions"]
+        self.run_mashup("report")
+        topics = self.cli("topics", "--min-rating", "1000", "--max-rating", "3500")
+        self.assertIn("3 observations", topics)
+        self.assertIn("sessions: 0", self.cli("stats"))
+        self.assertEqual(self.user()["training"]["sessions"], before)
+
+    def test_later_final_user_status_verdict_survives_pending_native_snapshot(self):
+        self.prepare_native()
+        self.native[4]["verdict"] = "TESTING"
+        self.run_mashup("report")
+        self.save_catalog()
+        self.assertIn("(all time): 2", self.cli("solved"))
+        self.histories["tester"] = [{**self.native[4], "verdict": "OK"}]
+        self.assertIn("(all time): 3", self.cli("solved"))
+        self.assertTrue(self.saved_report()["pending"])
+        self.assertIn("provisional", self.run_mashup("report", "--offline"))
+
+    def test_resubmit_only_lists_missing_public_ac_and_opens_pages_on_request(self):
+        record = self.prepare_native()
+        self.native.insert(3, self.event(52, "A", 901))  # first AC still wins
+        self.save_catalog()
+        self.histories["tester"] = [self.event(50, "C", 900), self.event(30, "A", 300)]
+        output = self.run_mashup("resubmit")
+        self.assertIn(f"/gym/{GYM}/submission/30", output)
+        self.assertNotIn("/submission/52", output)
+        self.assertIn(f"/gym/{GYM}/submission/50", output)
+        self.browser.assert_not_called()
+        saved = self.path.read_bytes()
+        a, c = (record["originals"][letter] for letter in ("A", "C"))
+        self.contests.append(contest(888, "2", a["contestId"], ROUND + a["contestId"]))
+        other_division = problem(888, "E", name=a["name"])
+        self.save_catalog()
+        self.histories["tester"].insert(0, submission(100, other_division, at=START + 8400))
+        self.histories["tester"].insert(0, submission(101, c, "WRONG_ANSWER", at=START + 8500))
+        self.api.reset_mock()
+        output = self.run_mashup("resubmit", "--open")
+        self.assertNotIn("/submission/30", output)
+        original = f"https://codeforces.com/problemset/submit/{c['contestId']}/{c['index']}"
+        self.assertIn(original, output)
+        self.assertEqual([c.args[0] for c in self.api.call_args_list], ["user.status"])
+        self.assertEqual([c.args[0] for c in self.browser.call_args_list],
+                         [f"https://codeforces.com/gym/{GYM}/submission/50", original])
+        self.histories["tester"].insert(0, submission(102, c, at=START + 8600))
+        self.assertIn("already have a public AC", self.run_mashup("resubmit", "--open"))
+        self.assertEqual(self.browser.call_count, 2)
+        self.assertEqual(self.path.read_bytes(), saved)
+
+    def test_native_key_is_optional_local_signed_and_never_written_or_logged(self):
+        self.prepare_native()
+        with patch.dict(os.environ, GITGUD_CF_KEY="", GITGUD_CF_SECRET=""):
+            with self.assertRaisesRegex(SystemExit, "requires an API key"):
+                self.run_mashup("report")
+            self.api.assert_not_called()
+            training.save_json(self.root / "codeforces.json", {"key": "localkey", "secret": "localsecret"})
+            with patch.object(gitgud.secrets, "token_hex", return_value="abcdef"):
+                self.run_mashup("report")
+            signed = self.api.call_args_list[0].args[1]
+            self.assertEqual(signed["apiKey"], "localkey")
+            payload = f"abcdef/contest.list?apiKey=localkey&gym=true&time={self.now}#localsecret"
+            self.assertEqual(signed["apiSig"], "abcdef" + hashlib.sha512(payload.encode()).hexdigest())
+            for value in ("localkey", "localsecret", "apiSig"):
+                self.assertNotIn(value, self.path.read_text())
+            self.api.side_effect = requests.ConnectionError("url?apiKey=localkey&apiSig=abc")
+            with self.assertRaises(SystemExit) as caught:
+                self.run_mashup("report", "--refresh")
+            self.assertNotIn("localkey", str(caught.exception))
+            self.assertNotIn("apiSig", str(caught.exception))
+
+    # --- explicit historical comparison --------------------------------------
+
+    def history_for(self, p):
+        rows, changes = [], []
+        for name, rating, r in [("lo", 2300, result(200, 600, 1)), ("hi", 2499, result(100, 1200)),
+                                ("miss", 2400, result(0, rejected=3)), ("below", 2299, result(100, 50)),
+                                ("above", 2500, result(200, 80)), ("tester", 2301, result(300, 1)),
+                                ("virtual", 2305, result(100, 13)), ("team", 2310, result(100, 890))]:
+            entry = row(name, r["points"], [result(), r], mode="CONTESTANT" if name != "virtual" else "VIRTUAL")
+            if name == "team":
+                entry["party"]["teamId"] = 15
+            rows.append(entry)
+            changes.append({"handle": name.upper(), "oldRating": rating, "newRating": 2420})
+        return {"contest.standings": {"contest": {"id": p["contestId"], "phase": "FINISHED", "type": "CF"},
+                                      "problems": [{"index": "Z"}, p], "rows": rows},
+                "contest.ratingChanges": changes}
+
+    def test_no_historical_traffic_until_requested_then_both_methods_cached(self):
+        record = self.prepare_native()
+        self.save_catalog()
+        self.run_mashup("note", "A", "offline")
+        self.run_mashup("status")
+        self.run_mashup("report")
+        self.run_mashup("resubmit")
+        self.cli("stats")
+        self.cli("solved")
+        self.assertFalse((self.root / "contest_analysis").exists())
+        self.assertEqual([c.args[0] for c in self.api.call_args_list],
+                         ["contest.list", "contest.standings", "contest.status", "user.status", "user.status", "user.status"])
+        for p in record["manifest"]["problems"]:
+            self.rounds[p["contestId"]] = self.history_for(p)
+        self.api.reset_mock()
+        output = self.run_mashup("report", "--benchmark")
+        self.assertEqual(self.api.call_count, 2 * len(self.rounds))
+        self.assertIn("2/3 (66.7%)", output)
+        self.assertIn("0:15:00 (2)", output)
+        self.assertIn("0 × 1, 1 × 1, 3 × 1", output)
+        self.assertIn("-600s vs median", output)
+        self.assertNotIn(TAG, output)
+        self.assertEqual(len(list((self.root / "contest_analysis").glob("*.json"))), 2 * len(self.rounds))
+        self.api.reset_mock()
+        self.assertEqual(self.run_mashup("report", "--benchmark"), output)
+        self.assertIn("1/1 (100.0%)", self.run_mashup("report", "--benchmark", "--benchmark-range", "2500-2600"))
+        self.assertNotIn("Original rounds", self.run_mashup("report"))
+        self.api.assert_not_called()
+
+    def test_missing_historical_results_do_not_damage_or_disclose_the_report(self):
+        record = self.prepare_native()
+        original = self.run_mashup("report")
+        saved = self.path.read_bytes()
+        for p in list(record["manifest"]["problems"])[1:]:
+            self.rounds[p["contestId"]] = self.history_for(p)
+        output = self.run_mashup("report", "--benchmark")
+        self.assertIn("| A | unavailable", output)
+        self.assertIn("| B | 2/3", output)
+        self.assertEqual(self.run_mashup("report"), original)
+        self.assertEqual(self.path.read_bytes(), saved)
+
+    def test_diversity_and_preservation_are_preferences(self):
+        candidates = [{**problem(510, "A"), "contest": "Div. 1"}, {**problem(510, "B"), "contest": "Div. 1"},
+                      {**problem(511, "B"), "contest": "Div. 2"}]
+        def choose(n, touched, seed):
+            return mashup.select(candidates, [(1700, 1700)] * n, training.key, gitgud.round_categories,
+                                 set(), touched, seed)
+        self.assertEqual(len({p["contestId"] for p in choose(2, Counter(), 4)}), 2)
+        self.assertEqual(len(choose(3, Counter({510: 1}), 4)), 3)
+        self.assertEqual(choose(1, Counter({511: 1}), 9)[0]["contestId"], 511)
+        sampled = Counter(choose(1, Counter(), seed)[0]["contestId"] for seed in range(200))
+        self.assertGreater(sampled[510], 2 * sampled[511])
+        self.assertGreater(sampled[511], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

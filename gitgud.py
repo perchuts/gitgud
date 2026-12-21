@@ -1,24 +1,31 @@
 #!/usr/bin/env python3
 """gitgud: pick unsolved Codeforces problems and track your practice."""
 import argparse
+import hashlib
 import json
 import os
 import random
 import re
+import secrets
 import shlex
 import sys
 import time
+import webbrowser
 from collections import Counter
 from datetime import datetime, timezone
+from pathlib import Path
 
 import requests
 
+import gitgud_mashup as mashup
+import gitgud_mashup_report as mashup_report
 import gitgud_notes as notes
 import gitgud_training as training
 import gitgud_virtual as virtual
 
 API = "https://codeforces.com/api"
 USER_AGENT = "gitgud-script/1.0"
+AUTH_ENV = ("GITGUD_CF_KEY", "GITGUD_CF_SECRET")
 SUBMISSION_PAGE_SIZE = 1000
 API_REQUEST_INTERVAL_SECONDS = 2.0  # Codeforces allows one request every two seconds.
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "gitgud")
@@ -76,7 +83,8 @@ def get_json(method, params=None, verbose=False):
             time.sleep(delay)
     progress(f"requesting {method} ...", verbose)
     _last_api_request_at = time.monotonic()
-    r = requests.get(f"{API}/{method}", params=params, headers={"User-Agent": USER_AGENT}, timeout=20)
+    r = requests.get(f"{API}/{method}", params=params, headers={"User-Agent": USER_AGENT}, timeout=20,
+                     allow_redirects="apiSig" not in (params or {}))
     try:
         data = r.json()
     except ValueError:
@@ -85,6 +93,35 @@ def get_json(method, params=None, verbose=False):
     if data.get("status") != "OK":
         raise RuntimeError(data.get("comment") or f"Codeforces API error (HTTP {r.status_code})")
     return data["result"]
+
+
+def private_api(verbose):
+    """Only mashup discovery and results need a key. Keep public requests anonymous,
+    especially contest.standings for regular contests. Never log a signed URL."""
+    path = Path(CONFIG_FILE).with_name("codeforces.json")
+    key, secret = (os.getenv(name) for name in AUTH_ENV)
+    if not key and not secret:
+        credentials = load_json(path)
+        if isinstance(credentials, dict):
+            key, secret = credentials.get("key"), credentials.get("secret")
+    if not all(isinstance(part, str) and part.strip() for part in (key, secret)):
+        raise RuntimeError(f"Codeforces requires an API key for mashup standings. Set key and secret in {path} "
+                           "or GITGUD_CF_KEY and GITGUD_CF_SECRET (see README).")
+
+    def call(method, params):
+        signed = {**params, "apiKey": key, "time": now_ts()}
+        prefix = secrets.token_hex(3)
+        query = "&".join(f"{k}={v}" for k, v in sorted(signed.items()))
+        message = f"{prefix}/{method}?{query}#{secret}"
+        signed["apiSig"] = prefix + hashlib.sha512(message.encode()).hexdigest()
+        try:
+            return get_json(method, signed, verbose=verbose)
+        except (requests.RequestException, RuntimeError, ValueError):
+            # Exception strings can contain the entire URL, including the API key.
+            raise RuntimeError(f"Codeforces {method} failed. Check your key, clock, contest access "
+                               "and connection, then retry.") from None
+
+    return call
 
 
 def load_catalog(verbose, refresh=False):
@@ -193,8 +230,9 @@ def catalog_problem(p, contest, counts):
     return problem
 
 
-def build_candidates(problemset, contest_by_id, args):
+def build_candidates(problemset, contest_by_id, args, rating_bounds=None):
     """Problems matching the rating, year, and division filters."""
+    low, high = rating_bounds or (args.min_rating, args.max_rating)
     counts = solved_counts(problemset)
     candidates = []
     for p in problemset["problems"]:
@@ -202,7 +240,7 @@ def build_candidates(problemset, contest_by_id, args):
         if "rating" not in p or "startTimeSeconds" not in contest:
             continue
         problem = catalog_problem(p, contest, counts)
-        if (args.min_rating <= p["rating"] <= args.max_rating
+        if (low <= p["rating"] <= high
                 and args.from_year <= problem["year"] <= args.to_year
                 and round_categories(contest["name"]) & args.divs):
             candidates.append(problem)
@@ -377,6 +415,7 @@ COMMANDS = {
     "solved": "all your Codeforces solves by year, month and rating",
     "topics": "what --smart has learned about your weak topics",
     "vc": "virtual contest reports",
+    "mashup": "generate a blind native Codeforces mashup or review its results",
     "notes": "your practice notes and postmortems as Markdown or CSV, e.g. for an LLM",
 }
 # Commands that can start a new active problem (and so wrap up a solve they notice first).
@@ -421,6 +460,9 @@ def add_common_options(ap):
     picking.add_argument("--training-window", type=int, default=180, metavar="DAYS",
                          help="days of history --smart learns from (default: 180, 0 = all)")
     picking.add_argument("--seed", type=int, help="random seed for reproducible picks")
+    picking.add_argument("--preserve-unseen", action=argparse.BooleanOptionalAction, default=True,
+                         help="prefer previously touched rounds for practice and mashups (default: on)")
+    mashup.add_defaults(ap)
 
     display = ap.add_argument_group("display")
     display.add_argument("--show-details", action="store_true", help="show problem ratings and solve counts")
@@ -454,7 +496,9 @@ def command_parser(command):
                "options given on the command line override them.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    if command == "done":
+    if command == "mashup":
+        mashup.add_options(ap)
+    elif command == "done":
         ap.add_argument("report", nargs="*", metavar="TIME|FEEL",
                         help="time you actually worked (45m, 1h30m, 90 = minutes) and/or how it felt: "
                              + ", ".join(training.FEELINGS) + "; either order")
@@ -509,6 +553,8 @@ def parse_args(argv=None):
             ap.error(f"{flag} is gone; use `{RENAMED_FLAGS[flag]}` instead")
     args = ap.parse_args(combined)
     args.command = command
+    if command == "mashup":
+        mashup.check_options(ap, args)
     if args.count < 1:
         ap.error("--count must be at least 1")
     if args.training_window < 0 or getattr(args, "days", 0) < 0:
@@ -579,7 +625,7 @@ def load_user(cache, handle):
     return user
 
 
-def pick(args, tracker, unsolved, profile, suggestions):
+def pick(args, tracker, unsolved, profile, suggestions, touched):
     """Suggest problems; the first becomes the active one. Returns it (or None).
 
     The problem most recently given up or skipped is not suggested again right away
@@ -590,10 +636,24 @@ def pick(args, tracker, unsolved, profile, suggestions):
     if previous and previous["status"] in ("given_up", "replaced"):
         last = tracker.identify(previous["problem"])
         pool = [p for p in unsolved if tracker.identify(p) != last] or unsolved
-    if args.smart:
-        selected = tracker.choose(pool, args.count, profile, suggestions)
-    else:
-        selected = random.sample(pool, min(args.count, len(pool)))
+    preferred = [p for p in pool if p["contestId"] in touched] if args.preserve_unseen else []
+    selected = []
+    for tier in ([preferred, pool] if preferred else [pool]):
+        remaining = args.count - len(selected)
+        if not remaining:
+            break
+        used = {tracker.identify(p) for p in selected}
+        # Do not suggest both divisions' copies, including when falling back for --count.
+        distinct = {}
+        for p in tier:
+            identity = tracker.identify(p)
+            if identity not in used:
+                distinct.setdefault(identity, p)
+        choices = list(distinct.values())
+        if args.smart:
+            selected.extend(tracker.choose(choices, remaining, profile, suggestions))
+        else:
+            selected.extend(random.sample(choices, min(remaining, len(choices))))
     if not selected:
         print("No unsolved problems match your filters.")
         return None
@@ -615,6 +675,203 @@ def pick(args, tracker, unsolved, profile, suggestions):
     return active
 
 
+def sync_tracker(args, handle, cache, problemset, contest_by_id, records):
+    """Incrementally sync one handle, without closing sessions or picking a new problem."""
+    verbose = not args.no_progress
+    user = load_user(cache, handle)
+    tracker = training.Tracker(user["training"], problemset["problems"], contest_by_id,
+                               lambda p: problem_identity(p, contest_by_id), now_ts())
+    if args.refresh_solved_cache:
+        user["last_checked"] = 0
+        tracker.data["submissions"].clear()
+    if not user.get("last_checked"):
+        progress("reading your full submission history (only needed once)", verbose)
+    user["last_checked"] = sync_submissions(handle, user.get("last_checked", 0), tracker.observe, verbose)
+    tracker.now = now_ts()
+    mashup.apply_history(tracker, records, handle)
+    return user, tracker
+
+
+# --- Native Codeforces mashups ---------------------------------------------
+
+def generate_mashup(args, history):
+    problemset, contests = load_catalog(not args.no_progress, refresh=args.refresh_catalog)
+    contest_by_id = {c["id"]: c for c in contests}
+    cache = load_json(USER_CACHE)
+    notebooks = notes.load_store(NOTES_FILE)
+    seen, touched = set(), Counter()
+    for handle in args.participants:
+        records = history.for_handle(handle)
+        user, tracker = sync_tracker(args, handle, cache, problemset, contest_by_id, records)
+        exposed, used, _ = mashup.exposure(user, tracker, records, notebooks.get(handle))
+        seen.update(exposed)
+        if args.preserve_unseen:
+            touched.update(used)
+    training.save_json(USER_CACHE, cache)
+    bounds = min(lo for lo, _ in args.ranges), max(hi for _, hi in args.ranges)
+    pool = build_candidates(problemset, contest_by_id, args, bounds)
+    record = mashup.generate(args, pool, tracker.identify, round_categories, seen, touched, now_ts())
+    history.records.append(record)
+    history.save()  # a missing browser or interrupted tab must never cost the selection
+    return record
+
+
+def import_mashup(path, handle, history):
+    """An offline import can still check shared tasks and recover source details from disk."""
+    with open(path, encoding="utf-8") as source:
+        manifest = mashup.decode_manifest(source.read(mashup.MAX_MANIFEST_BYTES + 1))
+    cached = load_json(CATALOG_CACHE)
+    contests = {c["id"]: c for c in cached.get("contests", [])}
+    problemset = cached.get("problemset", {})
+    wanted = {training.key(p): p["letter"] for p in manifest["problems"]}
+    originals, identities = {}, set()
+    if problemset:
+        counts = solved_counts(problemset)
+        for p in problemset["problems"]:
+            if "contestId" not in p or training.key(p) not in wanted:
+                continue
+            letter = wanted[training.key(p)]
+            if letter in originals:
+                continue
+            identity = problem_identity(p, contests)
+            if identity in identities:
+                raise RuntimeError("this manifest contains two copies of a shared problem")
+            identities.add(identity)
+            originals[letter] = catalog_problem(p, contests.get(p["contestId"], {}), counts)
+    record = history.import_manifest(manifest, handle, now_ts())
+    record.setdefault("originals", originals)
+    history.save()
+    return record
+
+
+def browse(url):
+    """A freshly launched browser would otherwise inherit API credentials from the shell."""
+    credentials = {name: os.environ.pop(name) for name in AUTH_ENV if name in os.environ}
+    try:
+        return webbrowser.open(url, new=2)
+    except (OSError, webbrowser.Error):
+        return False
+    finally:
+        os.environ.update(credentials)
+
+
+def open_creator(record):
+    if record["contest_id"]:
+        raise RuntimeError("this mashup is already attached. Open it from Codeforces Gym.")
+    url = mashup.CREATOR + mashup.FRAGMENT + mashup.encode_manifest(record["manifest"])
+    if browse(url):
+        print("Confirm creation on Codeforces, then start a native participation. "
+              "Afterwards run `gitgud mashup report`.")
+    else:
+        print("Could not open the browser. Your selection is saved.")
+    print("To recover, run `gitgud mashup open` or `gitgud mashup export mashup.json`.")
+
+
+def sync_mashup_report(args, history, record):
+    handle = args.handle.lower()
+    report = record["reports"].get(handle)
+    if args.offline:
+        if report is None:
+            raise RuntimeError("no saved report yet. Run `gitgud mashup report` online first.")
+        return report
+    if report and report["finished"] and not report["pending"] and not args.refresh:
+        return report
+    api = private_api(not args.no_progress)
+    if record["contest_id"] is None:
+        history.attach(record, mashup_report.discover(record["manifest"], api))
+    report = mashup_report.fetch(record, handle, api, now_ts, SUBMISSION_PAGE_SIZE)
+    record["reports"][handle] = report
+    history.save()
+    return report
+
+
+def resubmit(args, history, record, report):
+    if not report["finished"] or report["pending"]:
+        raise RuntimeError("wait for the contest and judging to finish before resubmitting")
+    if not any(s["verdict"] == "OK" for s in report["submissions"]):
+        print("No accepted mashup submissions to resubmit.")
+        return
+    problemset, contests = load_catalog(not args.no_progress, refresh=args.refresh_catalog)
+    cache = load_json(USER_CACHE)
+    records = history.for_handle(args.handle)
+    _, tracker = sync_tracker(args, args.handle, cache, problemset, {c["id"]: c for c in contests}, records)
+    training.save_json(USER_CACHE, cache)
+    links = mashup_report.resubmission_links(record, report, tracker)
+    if not links:
+        print("All accepted mashup problems already have a public AC.")
+    for letter, source, submit in links:
+        print(f"{letter}  Accepted solution  {source}\n   Submit manually    {submit}")
+        if args.open:
+            browse(source)
+            browse(submit)
+
+
+def run_mashup(args, history):
+    """Local actions, including notes and recovery, don't even need a catalog refresh."""
+    action, handle = args.action, args.handle.lower()
+    if action == "generate":
+        record = generate_mashup(args, history)
+        print(mashup.status(record, handle))
+        if not args.no_open:
+            open_creator(record)
+        return
+    if action == "list":
+        records = history.for_handle(handle)
+        if not records:
+            print("No saved mashups.")
+        for record in reversed(records):
+            print(mashup.status(record, handle))
+        return
+    if action == "import":
+        record = import_mashup(args.values[0], handle, history)
+        print(mashup.status(record, handle))
+        return
+
+    record = history.find(handle, args.local_id)
+    manifest = record["manifest"]
+    if action == "open":
+        open_creator(record)
+    elif action == "export":
+        path = Path(args.values[0])
+        if path.exists():
+            raise RuntimeError(f"{path} already exists. Choose a new export filename.")
+        training.save_json(path, manifest)
+        print(f"Saved {path} for import on {mashup.CREATOR}. It contains the original problem codes.")
+    elif action == "manual":
+        print(mashup.CREATOR)
+        print(f"{manifest['name']} | {manifest['durationMinutes']} minutes")
+        for p in manifest["problems"]:
+            print(f"{p['letter']}  {p['contestId']}{p['index']}")
+    elif action == "note":
+        letter, text = args.values[0].upper(), notes.clean(args.values[1])
+        if letter not in {p["letter"] for p in manifest["problems"]} or not text:
+            raise RuntimeError("give a letter in this mashup and a nonempty note")
+        store, notebook = open_notebook(handle)
+        notebook.add_mashup(manifest["id"], letter, text, now_ts())
+        training.save_json(NOTES_FILE, store)
+        print(f"Note saved on {letter}.")
+    elif action == "attach":
+        history.attach(record, int(args.values[0]))
+        print(mashup.status(record, handle))
+    elif action == "status":
+        if args.refresh:
+            sync_mashup_report(args, history, record)
+        print(mashup.status(record, handle))
+    else:
+        report = sync_mashup_report(args, history, record)
+        if action == "resubmit":
+            resubmit(args, history, record, report)
+            return
+        notebook = open_notebook(handle)[1]
+        print(mashup_report.markdown(record, report, notebook.mashup_notes(manifest["id"]),
+                                     args.show_details, args.show_topics))
+        if args.benchmark:
+            if not report["finished"] or report["pending"]:
+                raise RuntimeError("benchmarking is available after the contest and judging finish")
+            data = virtual.ContestData(os.path.dirname(USER_CACHE), get_json, not args.no_progress)
+            print(mashup_report.benchmark(manifest, report, handle, args.benchmark_range, data))
+
+
 def run(args):
     """The single flow of every command: sync, close the active problem if it is finished (with
     --notes, a solve noticed by `next` / `start` gets its postmortem right away), then record / report / pick / start depending on
@@ -622,6 +879,10 @@ def run(args):
     (run_offline): they never contact Codeforces."""
     if args.command in OFFLINE_COMMANDS:
         run_offline(args)
+        return
+    history = mashup.History(Path(NOTES_FILE).with_name("mashups.json"))
+    if args.command == "mashup":
+        run_mashup(args, history)
         return
     if args.seed is not None:
         random.seed(args.seed)
@@ -631,19 +892,10 @@ def run(args):
     problemset, contests = load_catalog(verbose, refresh=args.refresh_catalog)
     contest_by_id = {c["id"]: c for c in contests}
 
-    def identify(p):
-        return problem_identity(p, contest_by_id)
-
     cache = load_json(USER_CACHE)
-    user = load_user(cache, args.handle)
-    tracker = training.Tracker(user["training"], problemset["problems"], contest_by_id, identify, now_ts())
-    if args.refresh_solved_cache:
-        user["last_checked"] = 0
-        tracker.data["submissions"].clear()
-    if not user.get("last_checked"):
-        progress("reading your full submission history (only needed once)", verbose)
-    user["last_checked"] = sync_submissions(args.handle, user.get("last_checked", 0), tracker.observe, verbose)
-    tracker.now = now_ts()
+    records = history.for_handle(args.handle)
+    user, tracker = sync_tracker(args, args.handle, cache, problemset, contest_by_id, records)
+    identify = tracker.identify
     solved = set(tracker.first_accepts())
 
     active = user.get("active")
@@ -690,7 +942,10 @@ def run(args):
     elif command == "done" and not closed and not postmortem:
         print("No active problem; run `gitgud` for one.")
 
-    unsolved = [p for p in build_candidates(problemset, contest_by_id, args) if identify(p) not in solved]
+    if command in ("next", "show"):
+        _, touched, reserved = mashup.exposure(user, tracker, records)
+        unsolved = [p for p in build_candidates(problemset, contest_by_id, args)
+                    if identify(p) not in solved and not mashup.has_problem(p, reserved, identify)]
     profile = (tracker.topic_profile(args.min_rating, args.max_rating, args.training_window)
                if (command == "next" and args.smart) or command == "topics" else {})
 
@@ -712,7 +967,7 @@ def run(args):
         elif closed and notes.interactive() and not confirm("\nPick a new problem? [Y/n] "):
             print("No new problem for now. Run `gitgud` for one, or `gitgud start PROBLEM` to choose one yourself.")
         else:
-            active = pick(args, tracker, unsolved, profile, user["suggestions"])
+            active = pick(args, tracker, unsolved, profile, user["suggestions"], touched)
     elif command == "start" and active:
         print(f"You already have a current problem, {active['contestId']}{active['index']}: solve it, or drop it "
               "with `gitgud give-up` / `gitgud skip`, then run `gitgud start` again.")
@@ -846,7 +1101,7 @@ def main(argv=None):
     args = parse_args(argv)
     try:
         run(args)
-    except (requests.RequestException, RuntimeError) as error:
+    except (requests.RequestException, RuntimeError, OSError, ValueError) as error:
         sys.exit(f"gitgud: {error}")
 
 

@@ -3,3 +3,7 @@ __pycache__/
 *~
 *.swp
 .venv/
+
+# Local Codeforces credentials and default mashup export
+codeforces.json
+mashup.json

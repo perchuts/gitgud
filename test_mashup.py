@@ -5,7 +5,6 @@ import hashlib
 import io
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -19,7 +18,6 @@ import requests
 
 import gitgud
 import gitgud_mashup as mashup
-import gitgud_render as render
 import gitgud_training as training
 
 ROUND = 1675209600  # 2023
@@ -617,11 +615,11 @@ gitgud.main()
         self.histories["tester"] = self.native[3:8]  # the same native IDs are also visible via user.status
         solved = self.cli("solved")
         self.assertIn("(all time): 4", solved)
-        self.assertRegex(solved, r"2025-12 +#+ 2\n")  # A and C in the contest
-        self.assertRegex(solved, r"2026-01 +#+ 2\n")  # B and D upsolved in the Gym
+        self.assertIn("| 2025-12 | 2 |", solved)  # A and C in the contest
+        self.assertIn("| 2026-01 | 2 |", solved)  # B and D upsolved in the Gym
         topics = self.cli("topics", "--min-rating", "1000", "--max-rating", "3500")
-        self.assertIn("3 observations", topics)
-        self.assertIn("sessions: 0", self.cli("stats"))
+        self.assertIn("| secret topic | 0.50 | 3 |", topics)
+        self.assertIn("No tracked sessions yet", self.cli("stats"))
         self.assertIn("No solo virtual sessions", self.cli("vc"))
         native_problem = self.user()["training"]["submissions"]["30"]["problem"]
         self.assertEqual(native_problem["contestId"], GYM)
@@ -659,8 +657,8 @@ gitgud.main()
         before = self.user()["training"]["sessions"]
         self.run_mashup("report")
         topics = self.cli("topics", "--min-rating", "1000", "--max-rating", "3500")
-        self.assertIn("3 observations", topics)
-        self.assertIn("sessions: 0", self.cli("stats"))
+        self.assertIn("| secret topic | 0.50 | 3 |", topics)
+        self.assertIn("No tracked sessions yet", self.cli("stats"))
         self.assertEqual(self.user()["training"]["sessions"], before)
 
     def test_later_final_user_status_verdict_survives_pending_native_snapshot(self):
@@ -779,7 +777,7 @@ gitgud.main()
         b, d = record["originals"]["B"], record["originals"]["D"]
         self.assertIn("(all time): 4", self.cli("solved"))
         # B's failed contest attempt stays a failure for --smart; D had no contest attempt.
-        self.assertIn("3 observations", self.cli("topics", "--min-rating", "1000", "--max-rating", "3500"))
+        self.assertIn("| secret topic | 0.50 | 3 |", self.cli("topics", "--min-rating", "1000", "--max-rating", "3500"))
         self.assertIn("already solved", self.cli("start", f"{b['contestId']}{b['index']}"))
         self.assertIn("Not logged", self.cli("log", f"{b['contestId']}{b['index']}"))
         output = self.run_mashup("resubmit")
@@ -798,10 +796,10 @@ gitgud.main()
         b = record["originals"]["B"]
         self.histories["tester"] = [submission(97, b, at=START + 8640)]
         self.assertIn("Logged", self.cli("log", f"{b['contestId']}{b['index']}"))
-        self.assertIn("logged solves", self.cli("stats"))
+        self.assertIn("Logged solves", self.cli("stats"))
         self.assertIn("| B | upsolved (original) |", self.run_mashup("report"))
-        self.assertNotIn("logged solves", self.cli("stats"))
-        self.assertIn("3 observations", self.cli("topics", "--min-rating", "1000", "--max-rating", "3500"))
+        self.assertNotIn("Logged solves", self.cli("stats"))
+        self.assertIn("| secret topic | 0.50 | 3 |", self.cli("topics", "--min-rating", "1000", "--max-rating", "3500"))
 
     # --- notes and terminal reports ---------------------------------------------
 
@@ -866,24 +864,6 @@ gitgud.main()
         self.assertIn("\x1b[32mAC\x1b[0m", colored)
         self.assertIn("\x1b[36mNote (60%)\x1b[0m", colored)
         self.assertIn("\x1b[35mupsolved (mashup)\x1b[0m", colored)
-
-    def test_terminal_tables_wrap_the_last_column_and_keep_alignment_with_colors(self):
-        doc = [render.title("Report"), render.para([render.Span("Gym", url="https://example.test"), " · done"]),
-               render.table([("When", ">"), ("Event", "<"), ("Note", "<")],
-                            [["0:01:00", render.Span("WA", "bad"), "word " * 30], ["10:00:00", "AC", "x|y"]])]
-        plain = render.terminal(doc, width=60, color=False)
-        lines = plain.splitlines()
-        self.assertEqual(lines[:2], ["Report", "Gym · done"])
-        self.assertTrue(all(len(line) <= 60 for line in lines))
-        column = lines[4].index("word")
-        self.assertTrue(all(line.index("word") == column for line in lines[5:-1]))
-        self.assertEqual(lines[-1], "  10:00:00  AC     x|y")
-        colored = render.terminal(doc, width=60, color=True)
-        self.assertIn("\x1b[31mWA\x1b[0m", colored)
-        self.assertEqual(re.sub("\x1b\\[[0-9]+m", "", colored), plain)
-        markdown = render.markdown(doc)
-        self.assertIn("[Gym](https://example.test) · done", markdown)
-        self.assertIn("| 10:00:00 | AC | x\\|y |", markdown)
 
     # --- explicit historical comparison --------------------------------------
 

@@ -6,6 +6,7 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
+from gitgud_render import Span, fields, para, table, title
 from gitgud_training import NON_PENALIZED, attempt_summary, date_label, duration_label, save_json
 
 
@@ -191,65 +192,78 @@ def analyze_virtual(tracker, contest_id, start, submissions, standings, changes,
     return report
 
 
-def print_virtual_report(report, baseline, show_topics=False, show_details=False):
-    print(f"Virtual contest {report['contestId']}: {report['name']}")
-    print(f"  started: {date_label(report['started_at'])}; {'finished' if report['finished'] else 'in progress'}")
+def clock(seconds):
+    """h:mm:ss from the start, as in `mashup report`."""
+    seconds = max(0, round(seconds))
+    return f"{seconds // 3600}:{seconds // 60 % 60:02}:{seconds % 60:02}"
+
+
+RESULT_STYLES = {"solved": "good", "attempted, unsolved": "bad", "unattempted": "dim"}
+
+
+def report_document(report, baseline, show_topics=False, show_details=False, terminal=False):
+    """A virtual contest report as a gitgud_render document. The performance appears only when
+    analyze_virtual found it trustworthy; ratings and topics only when asked (no spoilers)."""
     solved = sum(p["status"] == "solved" for p in report["problems"])
     if report.get("scoring_validated"):
-        score_label = f"{report['score']:g}; penalty: {report['penalty']}"
-        if report.get("partial_data"):
-            score_label += " (partial)"
+        score = f"score {report['score']:g} · penalty {report['penalty']}" + (" (partial)" if report.get("partial_data") else "")
     else:
-        score_label = "unavailable (scoring not validated)"
-    print(f"  solved: {solved}/{len(report['problems'])}; reconstructed score: {score_label}")
+        score = "score unavailable (scoring not validated)"
+    doc = [title(f"Virtual contest {report['contestId']} · {report['name']}"),
+           para(f"Started {date_label(report['started_at'])} · {'finished' if report['finished'] else 'in progress'}",
+                f"Solved {solved}/{len(report['problems'])} · reconstructed {score}")]
     perf = report.get("performance")
     if perf:
-        print(f"  performance estimate: {perf['bound']}{perf['rating']} "
-              f"(Elo expected-rank model; rank {report['rank']:g} in a field of {report['field_size']} rated opponents)")
-        current = baseline.get("current_rating")
-        if current is not None:
-            print(f"  current CF rating: {current}")
+        facts = [("Performance", f"{perf['bound']}{perf['rating']} (Elo expected-rank model; rank {report['rank']:g} "
+                                 f"in a field of {report['field_size']} rated opponents)")]
+        if baseline.get("current_rating") is not None:
+            facts.append(("Current rating", str(baseline["current_rating"])))
         recent = [p["rating"] for p in baseline.get("recent_performances", []) if p["bound"] == "~"]
         if recent:
             median = statistics.median(recent)
-            print(f"  recent official performance: ~{median:.0f} (median of {len(recent)} rated rounds, same model)")
+            facts.append(("Recent level", f"~{median:.0f} (median of {len(recent)} rated rounds, same model)"))
             if not report["prior_exposure"] and perf["bound"] == "~":
                 delta = perf["rating"] - median
                 label = "above" if delta > 100 else ("below" if delta < -100 else "near")
-                print(f"  this VC was {label} your recent level ({delta:+.0f} points)")
+                facts.append(("This VC", f"{label} your recent level ({delta:+.0f} points)"))
         history = [c for c in baseline.get("rating_history", []) if c["ratingUpdateTimeSeconds"] <= report["started_at"]]
         if history:
-            print(f"  CF rating at virtual start: {history[-1]['newRating']}")
+            facts.append(("Rating at start", str(history[-1]["newRating"])))
     else:
-        print("  performance estimate: unavailable")
+        facts = [("Performance", "unavailable")]
+    doc.append(fields(facts))
+
+    rows = []
     for result in report["problems"]:
         p = result["problem"]
-        line = f"  {p['index']}: {result['status']}; submissions={result['attempts']}"
-        if result["solved_elapsed_seconds"] is not None:
-            line += f"; accepted at +{duration_label(result['solved_elapsed_seconds'])}"
-        elif result["first_submission_at"] is not None:
-            line += f"; first attempt at +{duration_label(result['first_submission_at'] - report['started_at'])}"
-        if show_details:
-            line += f"; rating={p.get('rating', 'unknown')}"
-        if show_topics:
-            line += "; topics=" + (", ".join(p.get("tags", [])) or "unknown")
-        print(line)
+        first = result["first_submission_at"]
+        rows.append([p["index"], Span(result["status"], RESULT_STYLES.get(result["status"])),
+                     clock(first - report["started_at"]) if first is not None else "—",
+                     clock(result["solved_elapsed_seconds"]) if result["solved_elapsed_seconds"] is not None else "—",
+                     str(result["attempts"]),
+                     *([str(p.get("rating", "unknown"))] if show_details else []),
+                     *([", ".join(p.get("tags", [])) or "unknown"] if show_topics else [])])
+    doc.append(table([("Problem", "<"), ("Result", "<"), ("First sub." if terminal else "First submission", ">"),
+                      ("AC", ">"), ("Subs" if terminal else "Submissions", ">"),
+                      *([("Rating", ">")] if show_details else []), *([("Topics", "<")] if show_topics else [])], rows))
+
     attempted = [r for r in report["problems"] if r["status"] == "attempted, unsolved"]
+    remarks = []
     if attempted:
         hardest = max(attempted, key=lambda r: r["attempts"])
-        print(f"  Review {hardest['problem']['index']}: {hardest['attempts']} submissions without an AC during the VC.")
+        remarks.append(f"Review {hardest['problem']['index']}: {hardest['attempts']} submissions without an AC during the VC.")
     else:
         solved_attempts = [r for r in report["problems"] if r.get("submission_span_seconds")]
         if solved_attempts:
             longest = max(solved_attempts, key=lambda r: r["submission_span_seconds"])
-            print(f"  Longest submission-to-AC gap: {longest['problem']['index']} "
-                  f"({duration_label(longest['submission_span_seconds'])}; thinking before the first submission is unknown).")
-    for note in report["notes"]:
-        print(f"  Note: {note}")
-    for error in baseline.get("errors", []):
-        print(f"  Baseline incomplete: {error}")
+            remarks.append(f"Longest submission-to-AC gap: {longest['problem']['index']} "
+                           f"({duration_label(longest['submission_span_seconds'])}; thinking before the first "
+                           "submission is unknown).")
+    remarks += [Span(note, "warn") for note in report["notes"]]
+    remarks += [Span(f"Baseline incomplete: {error}", "warn") for error in baseline.get("errors", [])]
     if not show_topics:
-        print("  Add --show-topics to reveal topic analysis.")
+        remarks.append([Span("Add ", "dim"), Span("--show-topics", "code"), Span(" to reveal topic analysis.", "dim")])
+    return doc + ([para(*remarks)] if remarks else [])
 
 
 def sync_virtuals(tracker, handle, get_json, cache_directory, contest_id=None, limit=5, verbose=False):
@@ -289,12 +303,16 @@ def sync_virtuals(tracker, handle, get_json, cache_directory, contest_id=None, l
     return reports
 
 
-def print_virtual_history(data):
+def history_document(data):
+    """`gitgud vc --list`: the saved reports, newest first."""
     reports = sorted(data.get("virtual_reports", {}).values(), key=lambda r: r["started_at"], reverse=True)
-    print(f"Tracked virtual contests: {len(reports)}")
+    doc = [title(f"Tracked virtual contests: {len(reports)}")]
+    if not reports:
+        return doc + [para(["Run ", Span("gitgud vc", "code"), " or ", Span("gitgud vc CONTEST_ID", "code"),
+                            " after a virtual contest."])]
+    rows = []
     for report in reports:
         perf = report.get("performance")
-        label = f"{perf['bound']}{perf['rating']}" if perf else "unavailable"
-        print(f"  {report['contestId']} | {date_label(report['started_at'])} | performance {label}")
-    if not reports:
-        print("  Run `gitgud vc` or `gitgud vc CONTEST_ID` after a virtual contest.")
+        rows.append([str(report["contestId"]), date_label(report["started_at"]),
+                     f"{perf['bound']}{perf['rating']}" if perf else Span("unavailable", "dim"), report["name"]])
+    return doc + [table([("Contest", ">"), ("Started", "<"), ("Performance", ">"), ("Round", "<")], rows)]

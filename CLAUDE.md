@@ -32,21 +32,24 @@ User docs: README.md. Only dependency: `requests`.
 ```
 gitgud.py            CLI + orchestration: API calls (get_json), catalog cache, incremental
                      submission sync, candidate filtering, division parsing, problem identity,
-                     picking, `solved` output. run() is the single flow every command goes through
+                     picking, the problem block and `solved` documents, show_report (picks the
+                     report format). run() is the single flow every command goes through
                      (`config`, `note` and `notes` leave it early in run_offline, before any sync).
 gitgud_training.py   Tracker: the stored submission log, practice sessions (active problem
-                     lifecycle, `done` reports, closing messages, session_submissions), `stats`, --smart topic
+                     lifecycle, `done` reports, closing messages, session_submissions), `stats` and
+                     `topics` documents, --smart topic
                      profile + weighted choice, save_json (atomic writes), shared helpers (attempt_summary, attempt_loss,
                      labels, problem_url). --smart tuning constants are at the top of the file.
 gitgud_notes.py      Practice notes: Notebook (notes per session, reminder, storing postmortem
-                     answers), the postmortem / note prompts, the `notes` report (Markdown, CSV)
+                     answers), the postmortem / note prompts, the `notes` report (document, CSV)
                      with calibration and timing statistics. Its defaults are at the top of the file.
 gitgud_virtual.py    Virtual contest reports: score reconstruction (CF / ICPC), scoring
-                     validation, Elo expected-rank inversion for performance, report printing.
-gitgud_mashup.py     Mashup defaults, selection and exposure, wire format, history, native ID mapping.
+                     validation, Elo expected-rank inversion for performance, report documents.
+gitgud_mashup.py     Mashup defaults, selection and exposure, wire format, history, native ID mapping,
+                     status line and `list` table.
 gitgud_mashup_report.py   Signed native results, upsolves, report documents, public AC links and opt-in
                      historical comparison (incl. the gap after the round's previous problem).
-gitgud_render.py     Report documents (title / heading / para / table / items with styled, linked spans)
+gitgud_render.py     Documents (heading / para / fields / items / table with styled, linked spans)
                      rendered as Markdown or as aligned, width-aware, sparingly colored terminal text.
 userscripts/gitgud-mashup.user.js   Tampermonkey companion for the native new mashup editor.
 test_mashup.py       End-to-end CLI tests with temporary files and mocked public/private APIs.
@@ -54,9 +57,10 @@ userscripts/test-mashup.cjs   Optional offline Chrome fixture tests (see README)
 test_gitgud.py       CLI-level behaviour (picking, filters, identity, config, caches, notes commands).
 test_training.py     Tracker sessions, --smart profile, virtual reports.
 test_notes.py        Notes, postmortems and the notes report, on sessions played through Tracker.
+test_render.py       The renderer: wrapping, alignment, colors, Markdown, when to wrap and color.
 ```
-Dependency direction: gitgud.py -> gitgud_notes.py -> gitgud_training.py <- gitgud_virtual.py, and
-gitgud_mashup_report.py -> gitgud_render.py (which imports nothing of gitgud). The API function is
+Dependency direction: gitgud.py -> gitgud_notes.py -> gitgud_training.py <- gitgud_virtual.py; every
+module that builds output imports gitgud_render.py, which imports nothing of gitgud. The API function is
 passed into gitgud_virtual (not imported) so tests can mock it.
 
 ## Data (JSON caches in ~/.cache/gitgud/)
@@ -105,9 +109,12 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   so contest groups and `mashup_attempts` ignore them, and a logged solve of a problem attempted in
   a mashup participation stays hidden (`practice_sessions`). A final report makes no request
   unless `--refresh`; a run that does fetch also syncs public history while a letter is open.
-- `mashup report` prints the terminal layout when stdout is a terminal, Markdown otherwise
-  (`--format` overrides). Build reports as gitgud_render documents rather than printing text, so
-  both formats stay in step; colors only on a terminal without NO_COLOR.
+- Output is built as gitgud_render documents, not printed line by line. Reports
+  (`REPORT_COMMANDS` + `mashup report`, through `show_report`) print the terminal layout when
+  stdout is a terminal, Markdown otherwise (`--format` overrides); other output (the problem
+  block, `mashup list`) is always the terminal layout. Builders take `terminal` only to shorten
+  headers or leave out links: the terminal shows no URLs (except the problem link) and no Markdown
+  syntax. Colors only on a terminal without NO_COLOR; piped text wraps only to an explicit COLUMNS.
 - No solution submission, login, sharing or automatic creation from the browser script. Its only
   save click needs a trusted confirmation after verifying the native draft. Test with fixtures
   and distinguish a local check from a test on an authenticated Codeforces account.

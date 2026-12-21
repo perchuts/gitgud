@@ -231,7 +231,8 @@ answer, `-` clears it and `2?` removes the grade from note 2.
 ### The report
 
 ```bash
-gitgud notes --days 30 > review.md          # Markdown, ready to read or paste into an LLM
+gitgud notes                                # read it in the terminal
+gitgud notes --days 30 > review.md          # Markdown, ready to keep or paste into an LLM
 gitgud notes --format csv > notes.csv       # one row per attempt, the timeline as JSON
 gitgud notes --show-details --show-topics   # include ratings and tags
 ```
@@ -245,9 +246,35 @@ The report starts with a summary of all your attempts with notes:
   `--show-details`).
 
 Then it lists every attempt, oldest first, with a timeline of your notes and submissions.
+Like every [report](#looking-back), it is laid out for the terminal when you run it there and
+printed as Markdown when redirected or piped.
 
 <details>
-<summary>Example report (excerpt)</summary>
+<summary>Example attempt in the terminal</summary>
+
+```text
+1858D — Trees and Segments
+  Suggested  2026-12-13 08:20 UTC
+  Result     AC, 1 wrong submission
+  Time       58m open (including breaks), 55m reported, about 3m away
+  Felt       hard
+
+  Minute  Event       Graded     Thought
+      18  Note (40%)  incorrect  maybe a greedy works
+      26  Note                   a small brute force breaks the greedy
+      34  Note (75%)  correct    prefix and suffix DP, then combine (core idea)
+      47  WA                     first submission
+      58  AC                     accepted
+
+  Core idea               first recorded at 34m, 13m before the first submission
+  First submission to AC  11m
+  Lesson                  check the greedy on small cases before trusting it
+```
+
+</details>
+
+<details>
+<summary>Example Markdown report (excerpt)</summary>
 
 ```markdown
 ### Confidence calibration
@@ -291,9 +318,8 @@ Medians, in minutes from the suggestion. Only solves whose time open is within 5
 | 47 | — | WA | First submission |
 | 58 | — | AC | Accepted |
 
-- Core idea first recorded at 34m.
-- Idea to first submission: 13m.
-- First submission to AC: 11m.
+- Core idea: first recorded at 34m, 13m before the first submission
+- First submission to AC: 11m
 - Lesson: check the greedy on small cases before trusting it
 ```
 
@@ -548,6 +574,11 @@ gitgud mashup attach 123456                # example native Gym ID
 
 ## Looking back
 
+Reports (`stats`, `solved`, `topics`, `vc`, `notes` and `mashup report`) are laid out for the
+terminal when you run them there: aligned columns, text wrapped to the window, no URLs or
+Markdown syntax, and a few colors (set `NO_COLOR` to turn them off). Redirected or piped, they
+print Markdown, to keep or paste. Choose either with `--format terminal` or `--format markdown`.
+
 ### Stats
 
 | Command | What it covers |
@@ -645,14 +676,13 @@ These only work with the commands listed, so they can't go in the config file:
 |---|---|---|
 | `--show`, `--path` | `config` | Print the file contents or its path without opening an editor |
 | `--days N` | `stats`, `solved`, `notes` | Only the last N days (default: all) |
-| `--format markdown\|csv` | `notes` | Report format (default: Markdown) |
+| `--format terminal\|markdown` | `stats`, `solved`, `topics`, `vc`, `notes`, `mashup report` | Report layout (default: terminal when printing to one, else Markdown); `notes` also takes `csv` |
 | `--max-break MIN` | `notes` | Leave solves whose time open exceeds the reported time by more than MIN minutes out of the timing statistics (default: 5) |
 | `--limit N` | `vc` | Recent virtual contests to analyze (default: 5) |
 | `--list` | `vc`, `mashup` | List saved reports or mashups |
 | `--handles H1,H2`, `--no-open` | `mashup` | Include other handles when generating, or skip the browser launch |
 | `--id LOCAL_ID` | `mashup` actions | Select an older local mashup |
 | `--refresh` | `mashup status`, `report`, `resubmit` | Refresh the native results, including upsolves in the Gym |
-| `--format terminal\|markdown` | `mashup report` | Report layout (default: terminal when printing to one, else Markdown) |
 | `--offline`, `--benchmark` | `mashup report` | Read the saved snapshot or request historical comparisons |
 | `--open` | `mashup resubmit` | Open the accepted sources and original submission forms |
 

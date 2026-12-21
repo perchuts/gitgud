@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from gitgud_render import Span, fields, heading, para, table, title
 
 DAY = 86400
 PENDING = {None, "TESTING", "SUBMITTED"}
@@ -58,6 +59,14 @@ SMART_MAX_BOOST = 4
 # Problems suggested within the cooldown get their pick weight multiplied by RESUGGEST_WEIGHT.
 RESUGGEST_COOLDOWN_DAYS = 14
 RESUGGEST_WEIGHT = .2
+
+# --- reports -------------------------------------------------------------------
+RECENT_SESSIONS = 10   # `gitgud stats` lists this many sessions, newest first
+TOPICS_SHOWN = 10      # `gitgud topics` lists this many topics, weakest first
+# Session statuses as reports name them ("replaced" is what `gitgud skip` does), and their colors.
+STATUS_LABELS = {"active": "active", "solved": "solved", "given_up": "given up", "replaced": "skipped",
+                 "already_solved": "already solved", "logged": "logged"}
+STATUS_STYLES = {"active": "warn", "solved": "good", "given_up": "bad", "replaced": "dim", "already_solved": "dim"}
 
 
 def save_json(path, data):
@@ -371,53 +380,60 @@ class Tracker:
         attempted = self.mashup_attempts()
         return [s for s in sessions if s["status"] != "logged" or self.identify(s["problem"]) not in attempted]
 
-    def print_stats(self, window_days=0, show_details=False):
+    def stats_document(self, window_days=0, show_details=False, terminal=False):
+        """`gitgud stats` as a gitgud_render document. Ratings only with show_details (no spoilers)."""
         sessions = self.practice_sessions()
         if window_days:
             sessions = [s for s in sessions if s.get("ended_at", self.now) >= self.now - window_days * DAY]
+        scope = f"last {window_days} days" if window_days else "all time"
+        doc = [title(f"Training stats ({scope})")]
+        if not sessions:
+            return doc + [para("No tracked sessions yet; request a problem to start one.")]
         counts = Counter(s["status"] for s in sessions)
         completed = [s for s in sessions if s["status"] == "solved"]
         times = [s["elapsed_seconds"] for s in completed]
         reported = [s["spent_seconds"] for s in completed if "spent_seconds" in s]
         closed = sum(counts[s] for s in ("solved", "given_up", "replaced"))
-        print("Training stats:")
-        print(f"  sessions: {len(sessions)}; solved: {counts['solved']}; given up: {counts['given_up']}; "
-              f"replaced: {counts['replaced']}; active: {counts['active']}")
+        facts = [("Sessions", f"{len(sessions)} (" + ", ".join(f"{counts[status]} {STATUS_LABELS[status]}" for status in
+                                                             ("solved", "given_up", "replaced", "active")) + ")")]
         if counts["logged"]:
-            print(f"  logged solves from outside gitgud (`gitgud log`, not in the numbers below): "
-                  f"{counts['logged']}")
+            facts.append(("Logged solves", [f"{counts['logged']} from outside gitgud (", Span("gitgud log", "code"),
+                                            "), not in the rate or times"]))
         if counts["already_solved"]:
-            print(f"  excluded from timing: {counts['already_solved']} already-solved/undated completions")
+            facts.append(("Not timed", f"{counts['already_solved']} already solved or undated"))
         if closed:
-            print(f"  completion rate: {100 * counts['solved'] / closed:.0f}% of closed sessions")
-        for label, values in ((f"time to AC you reported ({len(reported)} of {len(times)} solves)", reported),
-                              ("time open until AC", times)):
-            if values:
-                print(f"  {label}: median {duration_label(statistics.median(values))}; "
-                      f"average {duration_label(statistics.mean(values))}; fastest {duration_label(min(values))}")
+            facts.append(("Completion rate", f"{100 * counts['solved'] / closed:.0f}% of closed sessions"))
         felt = Counter(s["felt"] for s in completed if "felt" in s)
         if felt:
-            print(f"  how solves felt ({sum(felt.values())} of {len(completed)} reported): "
-                  + ", ".join(f"{feeling} {felt[feeling]}" for feeling in FEELINGS))
-        print("  Time open runs from suggestion to first AC, including breaks; "
-              "report your actual working time with `gitgud done TIME`.")
-        print("  Recent sessions:")
-        for s in sorted(sessions, key=lambda s: s["started_at"], reverse=True)[:10]:
+            facts.append(("Felt", " · ".join(f"{feeling} {felt[feeling]}" for feeling in FEELINGS)
+                          + f" ({sum(felt.values())} of {plural_solves(len(completed))} reported)"))
+        doc.append(fields(facts))
+        rows = [[label, *(duration_label(f(values)) for f in (statistics.median, statistics.mean, min)), solves]
+                for label, values, solves in (("You reported", reported, f"{len(reported)} of {len(times)}"),
+                                              ("Time open", times, str(len(times)))) if values]
+        if rows:
+            doc.append(table([("Time to AC", "<"), ("Median", ">"), ("Average", ">"), ("Fastest", ">"),
+                              ("Solves", ">")], rows))
+        doc.append(para(["Time open runs from the suggestion to the first AC, including breaks; report the time "
+                         "you actually worked with ", Span("gitgud done TIME", "code"), "."],
+                        style="dim" if terminal else None))
+
+        recent = []
+        for s in sorted(sessions, key=lambda s: s["started_at"], reverse=True)[:RECENT_SESSIONS]:
             p = s["problem"]
-            details = f" | rating {p.get('rating', 'unknown')}" if show_details else ""
-            elapsed = s.get("elapsed_seconds")
-            if s["status"] == "active":
-                elapsed = self.now - s["started_at"]
-            timing = f"{duration_label(elapsed)} open" if elapsed is not None else "not timed"
-            if "spent_seconds" in s:
-                timing = f"{duration_label(s['spent_seconds'])} reported ({timing})"
-            felt = f" | felt {s['felt']}" if "felt" in s else ""
-            profile = f" | profile {s['profile']}" if s.get("profile") else ""
-            chosen = " | your choice" if s.get("chosen") else ""
-            print(f"    {p['contestId']}{p['index']}: {s['status']} | {timing}"
-                  f" | submissions={s.get('attempts', 0)}{felt}{profile}{chosen}{details}")
-        if not sessions:
-            print("    no tracked sessions yet; request a problem to start one")
+            elapsed = self.now - s["started_at"] if s["status"] == "active" else s.get("elapsed_seconds")
+            picked = ", ".join((["your choice"] if s.get("chosen") else [])
+                               + ([f"profile {s['profile']}"] if s.get("profile") else []))
+            recent.append([f"{p['contestId']}{p['index']}",
+                           Span(STATUS_LABELS[s["status"]], STATUS_STYLES.get(s["status"])),
+                           duration_label(elapsed) if elapsed is not None else "not timed",
+                           duration_label(s["spent_seconds"]) if "spent_seconds" in s else "—",
+                           str(s.get("attempts", 0)), s.get("felt", "—"),
+                           *([str(p.get("rating", "unknown"))] if show_details else []), picked])
+        columns = [("Problem", "<"), ("Status", "<"), ("Open", ">"), ("Reported", ">"),
+                   ("Subs" if terminal else "Submissions", ">"), ("Felt", "<"),
+                   *([("Rating", ">")] if show_details else []), ("Picked", "<")]
+        return doc + [heading("Recent sessions"), table(columns, recent)]
 
     def contest_groups(self):
         """Solo submissions made during a live or virtual participation, grouped by
@@ -546,12 +562,22 @@ class Tracker:
         return selected
 
 
-def print_topics(profile):
-    print("Topic practice priorities (attempted problems only; relative to similar-rated attempts):")
-    for tag, info in sorted(profile.items(), key=lambda item: (-item[1]["priority"], item[0]))[:10]:
-        print(f"  {tag}: priority {info['priority']:.2f}; {info['evidence']} observations")
+def plural_solves(count):
+    return f"{count} solve" + ("" if count == 1 else "s")
+
+
+def topics_document(profile, terminal=False):
+    """What --smart has learned (`gitgud topics`), weakest topics first."""
+    doc = [title("Topic practice priorities")]
     if not profile:
-        print("  Not enough tagged attempts in this rating range/window; sampling stays random.")
+        return doc + [para("Not enough tagged attempts in this rating range and window; sampling stays random.")]
+    ranked = sorted(profile.items(), key=lambda item: (-item[1]["priority"], item[0]))[:TOPICS_SHOWN]
+    return doc + [
+        para(f"Attempted problems only, compared with attempts of similar rating. Above {NEUTRAL_PRIORITY:.2f}, "
+             "a topic went worse than usual and --smart picks it more often.", style="dim" if terminal else None),
+        table([("Topic", "<"), ("Priority", ">"), ("Observations", ">")],
+              [[tag, Span(f"{info['priority']:.2f}", "warn" if info["priority"] > NEUTRAL_PRIORITY else None),
+                str(info["evidence"])] for tag, info in ranked])]
 
 
 def session_label(session):

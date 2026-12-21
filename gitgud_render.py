@@ -1,10 +1,12 @@
-"""Render small report documents as Markdown or as compact terminal text.
+"""Render gitgud's reports as Markdown or as compact terminal text.
 
-Report code builds a document once, as a list of blocks (title, heading, para, table, items),
-and this module lays it out. Markdown keeps links and bold text: it is what a redirected or
-piped report prints. The terminal layout drops URLs and Markdown syntax, aligns table columns,
-wraps the last column of a table (notes, comparisons) to the terminal width, and colors a few
-styles, only when writing to a terminal with NO_COLOR unset.
+Every command that prints more than a sentence builds a document once, as a list of blocks
+(heading, para, fields, items, table), and this module lays it out. Markdown keeps links and bold
+text: `gitgud notes` and `gitgud mashup report` print it when redirected or piped, for saving or
+pasting. The terminal layout drops URLs (in links) and Markdown syntax, aligns columns and
+key/value fields, wraps long text to the terminal width and colors a few styles, only when
+writing to a terminal with NO_COLOR unset. Output that isn't a terminal is only wrapped to an
+explicit COLUMNS, so piped text otherwise keeps one logical line per line.
 """
 
 import os
@@ -13,25 +15,30 @@ import sys
 import textwrap
 from collections import namedtuple
 
-# Styles a span can carry. Markdown only renders "bold"; the terminal maps each to an ANSI code.
+# Styles a span can carry. Markdown renders "bold" and "code" (a command or flag, in backticks);
+# the terminal maps the others to an ANSI code and shows code as plain text.
 COLORS = {"bold": "1", "dim": "2", "good": "32", "bad": "31", "warn": "33", "note": "36", "upsolve": "35"}
-MAX_WIDTH = 120       # wider terminals still get lines short enough to read
-FALLBACK_WIDTH = 100  # when the width can't be read
+MAX_WIDTH = 120        # wider terminals still get lines short enough to read
+FALLBACK_WIDTH = 100   # a terminal whose width can't be read
 MIN_WIDTH = 40
-INDENT, GAP = 2, 2    # table indent and space between columns
-MIN_WRAP = 16         # the wrapped last column of a table never gets narrower than this
+UNWRAPPED = 10 ** 6    # the width used when the output isn't a terminal
+INDENT, GAP = 2, 2     # indent of tables, fields and items; space between columns
+MIN_WRAP = 16          # the wrapped last column of a table never gets narrower than this
+HANGING = 2            # extra indent of the wrapped lines of a list item
+NO_BREAK = "\xa0"      # stands in for the spaces of a code span while wrapping
+HEADING_STYLES = {1: "bold", 2: "bold", 3: "bold"}  # deeper headings are dim labels
 
 # A piece of text with an optional style (see COLORS) and link. Markdown shows the link;
 # the terminal shows only the text.
 Span = namedtuple("Span", "text style url", defaults=(None, None))
 
 
+def heading(line, level=2):
+    return ("heading", line, level)
+
+
 def title(line):
-    return ("title", line)
-
-
-def heading(line):
-    return ("heading", line)
+    return heading(line, 1)
 
 
 def para(*lines, style=None):
@@ -39,13 +46,19 @@ def para(*lines, style=None):
     return ("para", lines, style)
 
 
+def fields(pairs):
+    """(key, value) pairs: "- Key: value" in Markdown, aligned columns in the terminal."""
+    return ("fields", pairs)
+
+
+def items(lines, style=None):
+    return ("items", lines, style)
+
+
 def table(columns, rows):
-    """`columns` are (header, "<" or ">") pairs; each cell is a str or a single Span."""
+    """`columns` are (header, "<" or ">") pairs; each cell is a str or a single Span. With every
+    header empty the terminal shows no header row (e.g. a bar chart)."""
     return ("table", columns, rows)
-
-
-def items(lines):
-    return ("items", lines)
 
 
 def spans(line, style=None):
@@ -64,6 +77,8 @@ def markdown(doc):
         out = []
         for s in spans(line):
             text = s.text.replace("|", "\\|") if cell else s.text  # a "|" would end the cell
+            if s.style == "code" and text:
+                text = f"`{text}`"
             if s.url:
                 text = f"[{text}]({s.url})"
             if s.style == "bold" and text:
@@ -73,12 +88,13 @@ def markdown(doc):
 
     blocks = []
     for kind, *rest in doc:
-        if kind == "title":
-            blocks.append("# " + inline(rest[0]))
-        elif kind == "heading":
-            blocks.append("## " + inline(rest[0]))
+        if kind == "heading":
+            line, level = rest
+            blocks.append("#" * level + " " + inline(line))
         elif kind == "para":
             blocks.extend(inline(line) for line in rest[0])
+        elif kind == "fields":
+            blocks.append("\n".join(f"- {key}: {inline(value)}" for key, value in rest[0]))
         elif kind == "items":
             blocks.append("\n".join("- " + inline(line) for line in rest[0]))
         else:
@@ -89,7 +105,12 @@ def markdown(doc):
     return "\n\n".join(blocks)
 
 
-def terminal_width():
+def terminal_width(stream=None):
+    """The width to lay out for: COLUMNS or the terminal's; None (don't wrap) when writing
+    elsewhere without COLUMNS."""
+    stream = stream or sys.stdout
+    if not stream.isatty() and not os.environ.get("COLUMNS"):
+        return None
     return max(MIN_WIDTH, min(MAX_WIDTH, shutil.get_terminal_size((FALLBACK_WIDTH, 24)).columns))
 
 
@@ -100,33 +121,54 @@ def use_color(stream=None):
 
 
 def terminal(doc, width=None, color=None):
-    width = width or terminal_width()
+    width = width or terminal_width() or UNWRAPPED
     color = use_color() if color is None else color
 
     def paint(text, style):
         code = COLORS.get(style) if color else None
         return f"\x1b[{code}m{text}\x1b[0m" if code and text else text
 
-    def lines_of(line, style=None, indent=""):
-        """Word-wrap a line that has one style; a line mixing styles is short and stays whole."""
+    def wrap(text, room, long_words=False):
+        return textwrap.wrap(text, max(room, 1), break_on_hyphens=False, break_long_words=long_words) or [""]
+
+    def lines_of(line, style=None, first="", rest=None):
+        """Word-wrap a line behind the `first` prefix (and `rest` on later lines), keeping the
+        style of every character. Long words (URLs) never break."""
+        rest = first if rest is None else rest
         parts = spans(line, style)
-        if len({s.style for s in parts}) > 1:
-            return [indent + "".join(paint(s.text, s.style) for s in parts)]
-        text = "".join(s.text for s in parts)
-        wrapped = textwrap.wrap(text, width - len(indent), break_on_hyphens=False) or [""]
-        return [indent + paint(chunk, parts[0].style) for chunk in wrapped]
+        # A command stays on one line: its spaces don't break while wrapping.
+        text = "".join(s.text.replace(" ", NO_BREAK) if s.style == "code" else s.text for s in parts)
+        styles = [s.style for s in parts for _ in s.text]
+        wrapper = textwrap.TextWrapper(max(width, len(rest) + 1), initial_indent=first, subsequent_indent=rest,
+                                       break_on_hyphens=False, break_long_words=False)
+        out, position = [], 0
+        for i, chunk in enumerate(wrapper.wrap(text) or [first]):
+            prefix = rest if i else first
+            content = chunk[len(prefix):]
+            start = text.find(content, position) if content else position
+            position = start + len(content)
+            runs, k = [], start  # paint each run of characters that share a style
+            while k < position:
+                end = k
+                while end < position and styles[end] == styles[k]:
+                    end += 1
+                runs.append(paint(text[k:end].replace(NO_BREAK, " "), styles[k]))
+                k = end
+            out.append(prefix + "".join(runs))
+        return out
 
     def grid(columns, rows):
         texts = [[plain(c) for c in row] for row in rows]
-        widths = [max([len(header)] + [len(t[i]) for t in texts]) for i, (header, _) in enumerate(columns)]
+        headers = [header for header, _ in columns]
+        widths = [max([len(header)] + [len(t[i]) for t in texts]) for i, header in enumerate(headers)]
         last = len(columns) - 1
         room = width - INDENT - sum(widths[:last]) - GAP * last
         widths[last] = max(min(widths[last], room), min(widths[last], MIN_WRAP))
         out = []
 
         def emit(cells, styles):
-            wrapped = [textwrap.wrap(text, widths[i], break_on_hyphens=False) or [""] if i == last else [text]
-                       for i, text in enumerate(cells)]
+            # The last column breaks even long words, so that the columns stay aligned.
+            wrapped = [wrap(text, widths[i], long_words=True) if i == last else [text] for i, text in enumerate(cells)]
             for k in range(max(map(len, wrapped))):
                 parts = []
                 for i, (_, align) in enumerate(columns):
@@ -136,32 +178,57 @@ def terminal(doc, width=None, color=None):
                     parts.append(pad + shown if align == ">" else shown + pad)
                 out.append((" " * INDENT + (" " * GAP).join(parts)).rstrip())
 
-        emit([header for header, _ in columns], ["dim"] * len(columns))
+        if any(headers):
+            emit(headers, ["dim"] * len(columns))
         for row, cells in zip(rows, texts):
             emit(cells, [spans(c)[0].style if len(spans(c)) == 1 else None for c in row])
         return out
 
+    def keyed(pairs):
+        if not pairs:
+            return []
+        key_width = max(len(key) for key, _ in pairs)
+        out = []
+        for key, value in pairs:
+            label = " " * INDENT + paint(key, "dim") + " " * (key_width - len(key) + GAP)
+            lines = lines_of(value, first=" " * (INDENT + key_width + GAP))
+            out += [label + lines[0].lstrip(" ")] + lines[1:]
+        return out
+
     blocks = []
     for kind, *rest in doc:
-        if kind == "title":
-            blocks.append(("title", lines_of(rest[0], "bold")))
-        elif kind == "heading":
-            blocks.append((kind, lines_of(rest[0], "bold")))
+        if kind == "heading":
+            line, level = rest
+            blocks.append((kind, lines_of(line, HEADING_STYLES.get(level, "dim"))))
         elif kind == "para":
             lines, style = rest
             blocks.append((kind, [chunk for line in lines for chunk in lines_of(line, style)]))
+        elif kind == "fields":
+            blocks.append((kind, keyed(rest[0])))
         elif kind == "items":
-            blocks.append((kind, [chunk for line in rest[0] for chunk in lines_of(line, indent=" " * INDENT)]))
+            lines, style = rest
+            pad = " " * INDENT
+            blocks.append((kind, [chunk for line in lines
+                                  for chunk in lines_of(line, style, pad, pad + " " * HANGING)]))
         else:
             blocks.append((kind, grid(*rest)))
     out = []
     for i, (kind, lines) in enumerate(blocks):
-        # A title or heading sits right on top of what it introduces; other blocks are separated.
-        if i and blocks[i - 1][0] not in ("title", "heading"):
+        # A heading sits right on top of what it introduces; other blocks are separated.
+        if i and (kind == "heading" or blocks[i - 1][0] != "heading"):
             out.append("")
         out.extend(lines)
     return "\n".join(out)
 
 
-def render(doc, fmt):
+def render(doc, fmt="terminal"):
     return markdown(doc) if fmt == "markdown" else terminal(doc)
+
+
+def show(doc, fmt="terminal"):
+    print(render(doc, fmt))
+
+
+def auto_format():
+    """The layout a report gets when none is asked for: terminal text, or Markdown when piped."""
+    return "terminal" if sys.stdout.isatty() else "markdown"

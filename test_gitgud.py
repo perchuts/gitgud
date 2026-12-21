@@ -33,6 +33,11 @@ def submission(p, timestamp=ROUND_START + 100, verdict="OK", identifier=None):
             "creationTimeSeconds": timestamp, "verdict": verdict}
 
 
+class Terminal(io.StringIO):
+    def isatty(self):
+        return True
+
+
 class GitgudTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -95,10 +100,11 @@ class GitgudTests(unittest.TestCase):
         return {**p, "year": 2022, "contest": self.contests[0]["name"], "solvedCount": 98765,
                 "picked_at": ROUND_START}
 
-    def run_cli(self, *args):
-        """Run gitgud; a leading word in `args` is the command (it must come first)."""
+    def run_cli(self, *args, terminal=False):
+        """Run gitgud; a leading word in `args` is the command (it must come first). `terminal`
+        makes standard output claim to be an interactive terminal."""
         command = [args[0]] if args and not args[0].startswith("-") else []
-        output = io.StringIO()
+        output = Terminal() if terminal else io.StringIO()
         with patch("sys.argv", ["gitgud.py", *command, "--handle", "tester", "--no-progress",
                                 *args[len(command):]]):
             with redirect_stdout(output), redirect_stderr(io.StringIO()):
@@ -108,9 +114,10 @@ class GitgudTests(unittest.TestCase):
     def test_default_selects_one_without_difficulty_details(self):
         output = self.run_cli()
         self.assertEqual(output.count("https://codeforces.com/contest/"), 1)
+        self.assertRegex(output, r"\n  Round +Codeforces Round [^\n]+ · 2022\n  Link +https://codeforces\.com/contest/")
         self.assertIn("Unsolved problems matching your filters: 3", output)
         self.assertNotIn("2300", output)
-        self.assertNotIn("solved=", output)
+        self.assertNotIn("solved by", output)
         user = self.user()
         self.assertEqual(len(user["suggestions"]), 1)
         self.assertEqual(user["active"]["rating"], 2300)
@@ -119,8 +126,7 @@ class GitgudTests(unittest.TestCase):
     def test_explicit_count_and_details_remain_available(self):
         output = self.run_cli("--count", "2", "--show-details")
         self.assertEqual(output.count("https://codeforces.com/contest/"), 2)
-        self.assertEqual(output.count("2300 | 2022"), 2)
-        self.assertEqual(output.count("solved=98765"), 2)
+        self.assertEqual(output.count("Rating  2300 · solved by 98765"), 2)
         self.assertEqual(len(self.user()["suggestions"]), 2)
 
     def test_active_problem_is_kept_until_solved_and_details_are_opt_in(self):
@@ -131,7 +137,7 @@ class GitgudTests(unittest.TestCase):
                 self.assertIn("https://codeforces.com/contest/1693/problem/C", output)
                 self.assertNotIn("2300", output)
                 output = self.run_cli(*args, "--show-details")
-                self.assertIn("2300 | 2022 | 1693C | solved=98765", output)
+                self.assertIn("Rating  2300 · solved by 98765", output)
                 self.assertEqual(self.user()["active"]["index"], "C")
 
     def test_div2_solve_excludes_div1_and_clears_active(self):
@@ -352,7 +358,7 @@ class GitgudTests(unittest.TestCase):
         self.assertEqual((user["active"]["profile"], user["suggestions"][0]["profile"], session["profile"]),
                          ("speed", "speed", "speed"))
         self.assertNotIn("profile", session["problem"])
-        self.assertIn("| profile speed", self.run_cli("stats"))
+        self.assertIn("| profile speed |", self.run_cli("stats"))
         self.run_cli("note", "maybe greedy")
         with patch("sys.argv", ["gitgud.py", "notes", "--handle", "tester", "--format", "csv"]):
             output = io.StringIO()
@@ -444,7 +450,7 @@ class GitgudTests(unittest.TestCase):
         self.assertIsNone(user["active"])
         self.assertIn(f"Solved {active['contestId']}{active['index']} after 10m 0s open (including breaks)", output)
         self.assertIn("gitgud done", output)
-        self.assertIn("median 10m 0s", output)
+        self.assertIn("| Time open | 10m 0s | 10m 0s | 10m 0s | 1 |", output)
         self.assertNotIn("2300", output)
         self.assertEqual(len(user["suggestions"]), 1)
         self.assertEqual(len(user["training"]["sessions"]), 1)
@@ -514,8 +520,8 @@ class GitgudTests(unittest.TestCase):
             output = self.run_cli("stats")
         session = self.user()["training"]["sessions"][0]
         self.assertEqual((session["spent_seconds"], session["felt"]), (2400, "ok"))
-        self.assertIn("felt ok", output)
-        self.assertIn("how solves felt (1 of 1 reported): easy 0, ok 1, hard 0", output)
+        self.assertIn(f"| {name} | solved | 2h 0m | 40m 0s | 1 | ok |", output)
+        self.assertIn("- Felt: easy 0 · ok 1 · hard 0 (1 of 1 solve reported)", output)
 
     def test_done_without_anything_to_report_on(self):
         self.assertIn("No active problem", self.run_cli("done"))
@@ -570,6 +576,26 @@ class GitgudTests(unittest.TestCase):
                 self.assertEqual(gitgud.parse_args([command, *required.get(command, [])]).command, command)
         self.assertEqual(gitgud.parse_args([]).command, "next")
 
+    def test_reports_are_terminal_text_on_a_terminal_and_markdown_when_piped(self):
+        self.start_active()
+        self.run_cli("note", "maybe greedy", "60")
+        markup = ("# ", "| ", "**", "`", "https://")
+        with patch.dict(os.environ, {"COLUMNS": "80", "NO_COLOR": "1"}):
+            for command in ("stats", "solved", "topics", "notes", "vc"):
+                args = (command, "--list") if command == "vc" else (command,)
+                with self.subTest(command=command):
+                    shown = self.run_cli(*args, terminal=True)
+                    self.assertFalse([m for m in markup if m in shown], shown)
+                    self.assertTrue(all(len(line) <= 80 for line in shown.splitlines()))
+                    self.assertTrue(self.run_cli(*args).startswith("# "), "piped: Markdown")
+                    self.assertTrue(self.run_cli(*args, "--format", "markdown", terminal=True).startswith("# "))
+                    self.assertEqual(self.run_cli(*args, "--format", "terminal"), shown)
+            self.assertRegex(self.run_cli("stats", terminal=True), r"\n  1693C +active ")
+        self.assertIn("| 1693C | active |", self.run_cli("stats"))
+        for args in (("show", "--format", "markdown"), ("notes", "--format", "html"), ("stats", "--format", "csv")):
+            with self.subTest(args=args), self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                gitgud.parse_args([*args, "--handle", "tester"])
+
     def test_topics_command_prints_the_smart_profile_without_picking(self):
         output = self.run_cli("topics")
         self.assertIn("Topic practice priorities", output)
@@ -587,7 +613,7 @@ class GitgudTests(unittest.TestCase):
         self.assertNotIn("graphs", output)
         self.assertNotIn("2300", output)
         output = self.run_cli("show", "--show-topics")
-        self.assertIn("Topics: graphs", output)
+        self.assertIn("Topics  graphs", output)
 
     def test_api_errors_exit_with_a_readable_message(self):
         self.api.side_effect = RuntimeError("handle: User with handle tester not found")
@@ -815,8 +841,7 @@ class GitgudTests(unittest.TestCase):
         output = self.run_at(40, "done", "25m", "ok")
         self.assertIn("Solved 1700B after 30m 0s open", output)
         self.assertIn("Recorded 25m 0s of work and felt ok on 1700B", output)
-        self.assertIn("1700B: solved | 25m 0s reported (30m 0s open) | submissions=1 | felt ok | your choice",
-                      self.run_at(41, "stats"))
+        self.assertIn("| 1700B | solved | 30m 0s | 25m 0s | 1 | ok | your choice |", self.run_at(41, "stats"))
 
         self.assertIn("You already solved 1700B", self.run_at(42, "start", "1700b"))
         self.assertIn("isn't in the Codeforces problemset catalog", self.run_at(42, "start", "1700F"))

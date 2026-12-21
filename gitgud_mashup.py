@@ -14,6 +14,7 @@ from collections import Counter
 from pathlib import Path
 from string import ascii_uppercase
 
+from gitgud_render import table
 from gitgud_training import PENDING, date_label, key, save_json
 
 CREATOR = "https://codeforces.com/mashup/new"
@@ -363,19 +364,29 @@ class History:
         self.save()
 
 
+def state(record, handle, synced=True):
+    """Where a mashup stands: attached or not, finished, judging, last synced."""
+    report = record["reports"].get(handle.lower())
+    parts = [f"Gym {record['contest_id']}" if record["contest_id"] else "awaiting attachment"]
+    if report:
+        parts.append(("finished" if report["finished"] else "in progress") + (" (pending)" if report["pending"] else ""))
+        if synced:
+            parts.append("synced " + date_label(report["synced_at"]))
+    return " · ".join(parts)
+
+
 def status(record, handle):
     m = record["manifest"]
-    report = record["reports"].get(handle.lower())
-    state = "awaiting attachment"
-    if record["contest_id"]:
-        state = f"Gym {record['contest_id']}"
-    if report:
-        state += " | " + ("finished" if report["finished"] else "in progress")
-        if report["pending"]:
-            state += " (pending)"
-        state += " | synced " + date_label(report["synced_at"])
-    return (f"{m['id']} | {date_label(record['created_at'])} | {record['preset']} | "
-            f"{len(m['problems'])} problems, {m['durationMinutes']} min | {state}")
+    return (f"{m['id']} · {date_label(record['created_at'])} · {record['preset']} · "
+            f"{len(m['problems'])} problems, {m['durationMinutes']} min · {state(record, handle)}")
+
+
+def list_document(records, handle):
+    """`gitgud mashup list`: newest first, one row each (the ID is what --id takes)."""
+    return [table([("ID", "<"), ("Created", "<"), ("Preset", "<"), ("Problems", ">"), ("Length", ">"), ("State", "<")],
+                  [[r["manifest"]["id"], date_label(r["created_at"]).split()[0], r["preset"],
+                    str(len(r["manifest"]["problems"])), f"{r['manifest']['durationMinutes']} min",
+                    state(r, handle, synced=False)] for r in reversed(records)])]
 
 
 def apply_history(tracker, records, handle):

@@ -7,6 +7,7 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 
 import gitgud_notes as notes
+import gitgud_render as render
 from test_training import START, make_problem, make_submission, make_tracker
 
 
@@ -30,12 +31,17 @@ def play(tracker, notebook, problem, picked=START, notes_at=(), submissions_at=(
     return session
 
 
-def markdown(notebook, tracker, window_days=0, max_break=notes.DEFAULT_MAX_BREAK_MINUTES, **flags):
-    output = io.StringIO()
-    with redirect_stdout(output):
-        notes.print_markdown(notes.attempts(notebook, tracker, window_days), tracker.now, window_days,
-                             max_break, **flags)
-    return output.getvalue()
+def report(notebook, tracker, window_days=0, max_break=notes.DEFAULT_MAX_BREAK_MINUTES, terminal=False, **flags):
+    return notes.document(notes.attempts(notebook, tracker, window_days), tracker.now, window_days, max_break,
+                          terminal=terminal, **flags)
+
+
+def markdown(notebook, tracker, **options):
+    return render.markdown(report(notebook, tracker, **options)) + "\n"
+
+
+def terminal(notebook, tracker, width=80, color=False, **options):
+    return render.terminal(report(notebook, tracker, terminal=True, **options), width, color)
 
 
 def csv_rows(notebook, tracker, max_break=notes.DEFAULT_MAX_BREAK_MINUTES, **flags):
@@ -174,14 +180,35 @@ class ReportTests(unittest.TestCase):
         for line in ("- Result: AC, 1 wrong submission",
                      "- Time: 52m open (including breaks), 50m reported, about 2m away",
                      "- Felt: hard",
-                     "- Core idea first recorded at 22m.",
-                     "- Idea to first submission: 21m.",  # 43 - 22, as in the timeline (not 20m 30s)
-                     "- First submission to AC: 9m.",
+                     "- Core idea: first recorded at 22m, 21m before the first submission",  # 43 - 22, as in
+                     "- First submission to AC: 9m",                                          # the timeline
                      "- Lesson: Characterize the DP before looking for a greedy.",
                      "- First submission accepted: 0 of 1 attempt with a submission (0%)",
                      "| all | 1 | 22m (n=1) | 43m (n=1) | 52m (n=1) | 21m (n=1) |"):
             self.assertIn(line, text)
         self.assertNotIn("wall clock", text)
+
+    def test_the_terminal_layout_aligns_the_timeline_without_markup_or_links(self):
+        tracker, notebook = make_tracker(), notes.Notebook({})
+        example(tracker, notebook)
+        text = terminal(notebook, tracker, width=72)
+        self.assertTrue(all(len(line) <= 72 for line in text.splitlines()), text)
+        for markup in ("https://", "|", "**", "`", "# "):
+            self.assertNotIn(markup, text)
+        for row in ("\n  Minute  Event       Graded     Thought\n",
+                    "\n       8  Note (60%)  incorrect  Maybe greedy by increasing deadline\n",
+                    "\n      15  Note                   Found counterexample for n=4\n",
+                    "\n      43  WA                     first submission\n",
+                    "\n  Core idea               first recorded at 22m, 21m before the first\n"
+                    "                          submission\n",
+                    "\n  Result     AC, 1 wrong submission\n",
+                    "\n  Rating  Solves  Core idea  First sub.       AC  Idea to sub.\n"):
+            self.assertIn(row, text)
+        self.assertNotIn("2400", text)
+        colored = terminal(notebook, tracker, width=72, color=True)
+        self.assertIn("\x1b[36mNote (60%)\x1b[0m", colored)
+        self.assertIn("\x1b[31mincorrect\x1b[0m", colored)
+        self.assertIn("\x1b[32mAC, 1 wrong submission\x1b[0m", colored)
 
     def test_ratings_and_tags_only_with_details_and_topics(self):
         tracker, notebook = make_tracker(), notes.Notebook({})
@@ -238,7 +265,7 @@ class ReportTests(unittest.TestCase):
         [attempt] = notes.attempts(notebook, tracker)
         self.assertEqual((attempt["idea_to_submission_minutes"], attempt["submission_to_idea_minutes"]), (None, 10))
         text = markdown(notebook, tracker)
-        self.assertIn("- Core idea first recorded at 30m, 10m after the first submission.", text)
+        self.assertIn("- Core idea: first recorded at 30m, 10m after the first submission", text)
         self.assertNotIn("Idea to first submission:", text)
         self.assertIn("- Core idea first written down after the first submission: 1 of 1 attempt", text)
         self.assertIn("| all | 1 | 30m (n=1) | 20m (n=1) | 40m (n=1) | — (n=0) |", text)

@@ -2,8 +2,9 @@
 
 `gitgud note "TEXT" [CONFIDENCE]` adds a note to the active problem without contacting
 Codeforces. With --notes, `gitgud done` / `gitgud give-up` end with a short postmortem (in
-interactive terminals only) and plain `gitgud` reminds you to take notes. `gitgud notes` prints
-everything as Markdown, to read or to paste into an LLM conversation, or as CSV.
+interactive terminals only) and plain `gitgud` reminds you to take notes. `gitgud notes` shows
+everything as a report: laid out for reading in the terminal, as Markdown to keep or to paste
+into an LLM conversation, or as CSV.
 
 Notes are the user's own words and can't be rebuilt from Codeforces, so they live in their own
 file (NOTES_FILE in gitgud.py), apart from the disposable caches, keyed by handle and session id:
@@ -22,6 +23,7 @@ import sys
 from collections import Counter
 from datetime import datetime, timezone
 
+from gitgud_render import Span, fields, heading, items, para, table, title
 from gitgud_training import DAY, date_label, duration_label, problem_url, session_label
 
 # With --notes, plain `gitgud` reminds you to take notes once the active problem has been open
@@ -43,8 +45,9 @@ GRADE_MARKS = {"+": True, "-": False, "?": None}
 # Session statuses as the report names them ("unknown": the caches no longer have the session).
 STATUS_LABELS = {"solved": "solved", "given_up": "given up", "replaced": "skipped", "active": "in progress",
                  "already_solved": "already solved", "unknown": "without session data"}
-TIMING_COLUMNS = (("Core idea", "idea_minute"), ("First submission", "first_submission_minute"),
-                  ("AC", "ac_minute"), ("Idea to first submission", "idea_to_submission_minutes"))
+# Timing statistics: (Markdown header, attempt field, terminal header).
+TIMING_COLUMNS = (("Core idea", "idea_minute", "Core idea"), ("First submission", "first_submission_minute", "First sub."),
+                  ("AC", "ac_minute", "AC"), ("Idea to first submission", "idea_to_submission_minutes", "Idea to sub."))
 SKIP = object()  # what ask_valid returns when a question is skipped with Enter
 
 
@@ -381,7 +384,7 @@ def calibration(found):
     return rows
 
 
-def timing_rows(timed, by_rating):
+def timing_rows(timed, by_rating, terminal=False):
     """(label, solves, cells) rows of medians over the solves in `timed`: one row per rating if
     `by_rating`, then "all". Every cell gives its sample size."""
     groups = []
@@ -389,68 +392,70 @@ def timing_rows(timed, by_rating):
         ratings = sorted({a["problem"].get("rating") for a in timed}, key=lambda r: (r is None, r or 0))
         groups = [(str(r) if r is not None else "unrated", [a for a in timed if a["problem"].get("rating") == r])
                   for r in ratings]
-    rows = []
-    for label, group in groups + [("all", timed)]:
-        cells = []
-        for _, field in TIMING_COLUMNS:
-            values = [a[field] for a in group if a[field] is not None]
-            cells.append(f"{minutes_label(statistics.median(values))} (n={len(values)})" if values else "— (n=0)")
-        rows.append((label, len(group), cells))
-    return rows
+    return [(label, len(group), [median_cell([a[field] for a in group if a[field] is not None], terminal)
+                                 for _, field, _ in TIMING_COLUMNS])
+            for label, group in groups + [("all", timed)]]
 
 
 def percent(share):
     return f"{100 * share:.0f}%"
 
 
-def cell(text):
-    """Text for a Markdown table cell: a "|" would end the cell."""
-    return str(text).replace("|", "\\|")
-
-
 def problem_name(problem):
     return f"{problem.get('contestId', '?')}{problem.get('index', '?')}"
 
 
-def summary_lines(found, max_break_minutes, show_details):
+def median_cell(values, terminal):
+    """A median with its sample size; the terminal drops the parentheses to keep columns narrow."""
+    if not values:
+        return "— n=0" if terminal else "— (n=0)"
+    median = minutes_label(statistics.median(values))
+    return f"{median} n={len(values)}" if terminal else f"{median} (n={len(values)})"
+
+
+def summary_blocks(found, max_break_minutes, show_details, terminal):
     counts = Counter(a["status"] for a in found)
-    lines = ["## Summary", "",
-             f"- Attempts: {len(found)} ("
-             + ", ".join(f"{counts[status]} {label}" for status, label in STATUS_LABELS.items() if counts[status])
-             + ")"]
     submitted = [a for a in found if a["first_accepted"] is not None]
     accepted = sum(a["first_accepted"] for a in submitted)
-    lines.append(f"- First submission accepted: {accepted} of {plural(len(submitted), 'attempt')} with a submission"
-                 + (f" ({percent(accepted / len(submitted))})" if submitted else ""))
     with_idea = [a for a in found if a["idea_minute"] is not None and a["first_submission_minute"] is not None]
     late = sum(a["submission_to_idea_minutes"] is not None for a in with_idea)
-    lines.append(f"- Core idea first written down after the first submission: {late} of "
-                 f"{plural(len(with_idea), 'attempt')} with a marked core idea")
+    late_key = "Idea after submitting" if terminal else "Core idea first written down after the first submission"
+    doc = [heading("Summary"), fields([
+        ("Attempts", f"{len(found)} ("
+         + ", ".join(f"{counts[status]} {label}" for status, label in STATUS_LABELS.items() if counts[status]) + ")"),
+        ("First submission accepted", f"{accepted} of {plural(len(submitted), 'attempt')} with a submission"
+         + (f" ({percent(accepted / len(submitted))})" if submitted else "")),
+        (late_key, f"{late} of {plural(len(with_idea), 'attempt')} with a marked core idea"),
+    ])]
 
     rows = calibration(found)
     with_confidence = sum(note.get("confidence") is not None for a in found for note in a["notes"])
-    lines += ["", "### Confidence calibration", "",
-              f"{plural(sum(count for _, count, _, _ in rows), 'graded conjecture')}, of "
-              f"{plural(with_confidence, 'note')} with a confidence (ungraded notes are left out).", "",
-              "| Confidence | Graded | Average confidence | Correct |", "|---|---|---|---|"]
-    for label, count, average, correct in rows:
-        lines.append(f"| {label} | {count} | {f'{average:.0f}%' if count else '—'} | "
-                     f"{percent(correct) if count else '—'} |")
+    doc += [heading("Confidence calibration", 3),
+            para(f"{plural(sum(count for _, count, _, _ in rows), 'graded conjecture')}, of "
+                 f"{plural(with_confidence, 'note')} with a confidence (ungraded notes are left out).",
+                 style="dim" if terminal else None),
+            table([("Confidence", "<"), ("Graded", ">"), ("Avg. confidence" if terminal else "Average confidence", ">"),
+                   ("Correct", ">")],
+                  [[label, str(count), f"{average:.0f}%" if count else "—", percent(correct) if count else "—"]
+                   for label, count, average, correct in rows])]
 
     solved = [a for a in found if a["status"] == "solved"]
     timed = [a for a in solved if in_timing(a, max_break_minutes)]
     unreported = sum(a["spent_minutes"] is None for a in solved)
-    lines += ["", "### Timing", "",
-              f"Medians, in minutes from the suggestion. Only solves whose time open is within {max_break_minutes}m "
-              "of the working time reported with `gitgud done TIME` count, since longer breaks can't be placed "
-              "on the timeline.", "",
-              f"- Solves counted: {len(timed)} of {len(solved)} (excluded: {unreported} without a reported time, "
-              f"{len(solved) - len(timed) - unreported} with longer breaks)", "",
-              "| Rating | Solves | " + " | ".join(name for name, _ in TIMING_COLUMNS) + " |",
-              "|---" * (len(TIMING_COLUMNS) + 2) + "|"]
-    for label, count, cells in timing_rows(timed, show_details):
-        lines.append(f"| {label} | {count} | " + " | ".join(cells) + " |")
-    return lines
+    names = [short for _, _, short in TIMING_COLUMNS] if terminal else [name for name, _, _ in TIMING_COLUMNS]
+    doc += [heading("Timing", 3),
+            para([f"Medians, in minutes from the suggestion. Only solves whose time open is within {max_break_minutes}m "
+                  "of the working time reported with ", Span("gitgud done TIME", "code"),
+                  " count, since longer breaks can't be placed on the timeline."], style="dim" if terminal else None),
+            fields([("Solves counted", f"{len(timed)} of {len(solved)} (excluded: {unreported} without a reported time, "
+                                       f"{len(solved) - len(timed) - unreported} with longer breaks)")]),
+            table([("Rating", "<"), ("Solves", ">")] + [(name, ">") for name in names],
+                  [[label, str(count), *cells] for label, count, cells in timing_rows(timed, show_details, terminal)])]
+    return doc
+
+
+# How an attempt ended: the result's style in the terminal.
+RESULT_STYLES = {"solved": "good", "given_up": "bad", "replaced": "dim", "active": "warn", "already_solved": "dim"}
 
 
 def result_label(a):
@@ -479,81 +484,99 @@ def time_label(a):
     return f"{label}, {m(a['spent_minutes'])} reported, about {m(a['away_minutes'])} away"
 
 
-def attempt_lines(a, show_details, show_topics):
+def verdict_style(verdict):
+    return "good" if verdict == "AC" else ("warn" if verdict == "CE" else "bad")
+
+
+def timeline_table(a, terminal):
+    """Markdown keeps one column per kind of fact. The terminal follows `mashup report`: an Event
+    column ("Note (60%)" or the verdict), how the note was graded, and the words."""
+    markdown_rows, terminal_rows, first = [], [], True
+    for row in a["timeline"]:
+        confidence = verdict = "—"
+        graded = ""
+        if row["type"] == "note":
+            confidence = f"{row['confidence']}%" if row["confidence"] is not None else "—"
+            verdict = {True: "Correct", False: "Incorrect", None: "—"}[row["correct"]]
+            thought = words = row["text"] + (" (core idea)" if row["core"] else "")
+            event = Span("Note" if row["confidence"] is None else f"Note ({confidence})", "note")
+            if row["correct"] is not None:
+                graded = Span(verdict.lower(), "good" if row["correct"] else "bad")
+        elif row["type"] == "submission":
+            verdict = row["verdict"]
+            thought = "First submission" if first else "Resubmission"
+            if verdict == "AC":
+                thought = "First submission, accepted" if first else "Accepted"
+            first = False
+            event, words = Span(verdict, verdict_style(verdict)), Span(thought.lower(), "dim")
+        else:  # how the attempt ended: "gave up" or "skipped"
+            thought, words = row["type"].capitalize(), ""
+            event = Span(thought, "bad" if row["type"] == "gave up" else "dim")
+        markdown_rows.append([str(row["minute"]), confidence, verdict, thought])
+        terminal_rows.append([str(row["minute"]), event, graded, words])
+    if terminal:
+        return table([("Minute", ">"), ("Event", "<"), ("Graded", "<"), ("Thought", "<")], terminal_rows)
+    return table([("Minute", "<"), ("Confidence", "<"), ("Verdict", "<"), ("Thought", "<")], markdown_rows)
+
+
+def attempt_blocks(a, show_details, show_topics, terminal):
     p = a["problem"]
     rating = f" ({p.get('rating', 'unrated')})" if show_details else ""
-    lines = [f"### {problem_name(p)} — {p.get('name', '')}{rating}", ""]
-    if "contestId" in p and "index" in p:
-        lines.append(f"- Link: {problem_url(p)}")
-    lines.append(f"- Suggested: {date_label(a['started_at'])}"
-                 + (f" (profile {a['profile']})" if a["profile"] else ""))
+    facts = []
+    if "contestId" in p and "index" in p and not terminal:  # no long URLs on a terminal
+        facts.append(("Link", problem_url(p)))
+    facts.append(("Suggested", date_label(a["started_at"]) + (f" (profile {a['profile']})" if a["profile"] else "")))
     if show_topics:
-        lines.append("- Tags: " + (", ".join(p.get("tags", [])) or "none"))
-    lines += [f"- Result: {result_label(a)}", f"- Time: {time_label(a)}"]
+        facts.append(("Tags", ", ".join(p.get("tags", [])) or "none"))
+    facts += [("Result", Span(result_label(a), RESULT_STYLES.get(a["status"]))), ("Time", time_label(a))]
     if a["felt"]:
-        lines.append(f"- Felt: {a['felt']}")
+        facts.append(("Felt", a["felt"]))
+    doc = [heading(f"{problem_name(p)} — {p.get('name', '')}{rating}", 3), fields(facts)]
     if a["timeline"]:
-        lines += ["", "#### Timeline", "", "| Minute | Confidence | Verdict | Thought |", "|---|---|---|---|"]
-        first = True
-        for row in a["timeline"]:
-            confidence = verdict = "—"
-            if row["type"] == "note":
-                confidence = f"{row['confidence']}%" if row["confidence"] is not None else "—"
-                verdict = {True: "Correct", False: "Incorrect", None: "—"}[row["correct"]]
-                thought = row["text"] + (" (core idea)" if row["core"] else "")
-            elif row["type"] == "submission":
-                verdict = row["verdict"]
-                thought = "First submission" if first else "Resubmission"
-                if verdict == "AC":
-                    thought = "First submission, accepted" if first else "Accepted"
-                first = False
-            else:
-                thought = row["type"].capitalize()
-            lines.append(f"| {row['minute']} | {confidence} | {verdict} | {cell(thought)} |")
+        doc += ([] if terminal else [heading("Timeline", 4)]) + [timeline_table(a, terminal)]
     m = minutes_label
     after = []
     if a["status"] == "solved" and a["notes"]:
         if a["idea_minute"] is None:
-            after.append("- Core idea: not marked.")
+            idea = "not marked"
         elif a["submission_to_idea_minutes"] is not None:
-            after.append(f"- Core idea first recorded at {m(a['idea_minute'])}, "
-                         f"{m(a['submission_to_idea_minutes'])} after the first submission.")
+            idea = f"first recorded at {m(a['idea_minute'])}, {m(a['submission_to_idea_minutes'])} after the first submission"
         else:
-            after.append(f"- Core idea first recorded at {m(a['idea_minute'])}.")
-            after.append(f"- Idea to first submission: {m(a['idea_to_submission_minutes'])}.")
+            idea = (f"first recorded at {m(a['idea_minute'])}, "
+                    f"{m(a['idea_to_submission_minutes'])} before the first submission")
+        after.append(("Core idea", idea))
     if a["submission_to_ac_minutes"] is not None:
-        after.append(f"- First submission to AC: {m(a['submission_to_ac_minutes'])}.")
+        after.append(("First submission to AC", m(a["submission_to_ac_minutes"])))
     if a["lesson"]:
-        after.append(f"- Lesson: {a['lesson']}")
+        after.append(("Lesson", a["lesson"]))
     if a["blocker"]:
-        after.append(f"- What blocked progress: {a['blocker']}")
-    return lines + ([""] + after if after else [])
+        after.append(("What blocked progress", a["blocker"]))
+    return doc + ([fields(after)] if after else [])
 
 
-def print_markdown(found, now, window_days, max_break_minutes, show_details=False, show_topics=False):
-    """The `gitgud notes` report: a summary, then every attempt oldest first. Ratings and tags
-    only appear with show_details / show_topics (no spoilers)."""
+def document(found, now, window_days, max_break_minutes, show_details=False, show_topics=False, terminal=False):
+    """The `gitgud notes` report as a gitgud_render document: a summary, then every attempt oldest
+    first. Ratings and tags only appear with show_details / show_topics (no spoilers). `terminal`
+    shortens headers and leaves out links for the terminal layout; Markdown is for pasting."""
     scope = f"from the last {window_days} days" if window_days else "all time"
-    lines = ["# gitgud practice notes", ""]
+    doc = [title("gitgud practice notes")]
     if not found:
-        lines.append(f"No attempts with notes ({scope}). While you work on a problem, "
-                     "write down a thought with `gitgud note \"your idea\" 60`.")
-        print("\n".join(lines))
-        return
-    lines += [f"Exported {date_label(now)}: {plural(len(found), 'attempt')} with notes or a postmortem ({scope}).",
-              "",
-              "- Minutes count from when gitgud suggested the problem and include breaks.",
-              "- \"Reported\" time is the solver's own estimate of how long they worked.",
-              "- Confidence (0-100%) was written down with each idea. Verdicts were graded after the attempt; "
-              "an ungraded idea (—) isn't necessarily wrong."]
-    hidden = [f"`--{flag}` adds {what}" for flag, what, shown in
+        return doc + [para(["No attempts with notes ({}). While you work on a problem, write down a thought with "
+                            .format(scope), Span('gitgud note "your idea" 60', "code"), "."])]
+    explained = ["Minutes count from when gitgud suggested the problem and include breaks.",
+                 "\"Reported\" time is the solver's own estimate of how long they worked.",
+                 "Confidence (0-100%) was written down with each idea. Verdicts were graded after the attempt; "
+                 "an ungraded idea (—) isn't necessarily wrong."]
+    hidden = [[Span(f"--{flag}", "code"), f" adds {what}"] for flag, what, shown in
               (("show-details", "ratings", show_details), ("show-topics", "tags", show_topics)) if not shown]
     if hidden:
-        lines.append("- No spoilers: " + "; ".join(hidden) + ".")
-    lines += [""] + summary_lines(found, max_break_minutes, show_details) + ["", "## Attempts"]
+        explained.append(["No spoilers: ", *hidden[0], *(part for h in hidden[1:] for part in ["; ", *h]), "."])
+    doc += [para(f"Exported {date_label(now)}: {plural(len(found), 'attempt')} with notes or a postmortem ({scope})."),
+            items(explained, style="dim")]
+    doc += summary_blocks(found, max_break_minutes, show_details, terminal) + [heading("Attempts")]
     for a in found:
-        lines += [""] + attempt_lines(a, show_details, show_topics)
-    print("\n".join(lines))
+        doc += attempt_blocks(a, show_details, show_topics, terminal)
+    return doc
 
 
 def print_csv(found, max_break_minutes, show_details=False, show_topics=False):

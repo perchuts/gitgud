@@ -30,6 +30,7 @@ API = "https://codeforces.com/api"
 USER_AGENT = "gitgud-script/1.0"
 AUTH_ENV = ("GITGUD_CF_KEY", "GITGUD_CF_SECRET")
 SUBMISSION_PAGE_SIZE = 1000
+BAR_WIDTH = 24  # the longest bar in `gitgud solved`, in characters
 API_REQUEST_INTERVAL_SECONDS = 2.0  # Codeforces allows one request every two seconds.
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "gitgud")
 USER_CACHE = os.path.join(CACHE_DIR, "solved_cache.json")
@@ -252,20 +253,21 @@ def build_candidates(problemset, contest_by_id, args, rating_bounds=None):
 
 # --- Output -----------------------------------------------------------------
 
-def problem_header(p, show_details=False):
-    fields = [str(p.get("year", "n/a")), f"{p['contestId']}{p['index']}"]
+def problem_document(p, show_details=False, show_topics=False):
+    """A problem as `next`, `show` and `start` print it: code and title, then aligned facts. The
+    link stays whole so terminals can open it; rating and topics only when asked (no spoilers)."""
+    round_name = " · ".join(str(part) for part in (p.get("contest"), p.get("year")) if part)
+    facts = [("Round", round_name)] if round_name else []
+    facts.append(("Link", training.problem_url(p)))
     if show_details:
-        fields = [str(p.get("rating", "n/a")), *fields, f"solved={p.get('solvedCount', 'n/a')}"]
-    return " | ".join(fields)
+        facts.append(("Rating", f"{p.get('rating', 'unknown')} · solved by {p.get('solvedCount', 'unknown')}"))
+    if show_topics:
+        facts.append(("Topics", ", ".join(p.get("tags", [])) or "unknown"))
+    return [render.heading(f"{p['contestId']}{p['index']} · {p['name']}", 3), render.fields(facts)]
 
 
 def print_problem(p, args):
-    print(problem_header(p, args.show_details))
-    print(p["name"])
-    print(p.get("contest", ""))
-    print(training.problem_url(p))
-    if args.show_topics:
-        print("Topics: " + (", ".join(p.get("tags", [])) or "unknown"))
+    print(render.terminal(problem_document(p, args.show_details, args.show_topics)))
 
 
 def print_active(active, args):
@@ -277,35 +279,41 @@ def print_active(active, args):
     print_problem(active, args)
 
 
-def print_counts(title, counts, order):
-    print(f"  {title}:")
+def counts_table(header, counts, order, terminal):
+    """Counts as a table; the terminal adds a bar scaled to the largest count instead of headers."""
+    if not terminal:
+        return render.table([(header, "<"), ("Solved", ">")], [[str(label), str(counts[label])] for label in order])
     peak = max(counts.values())
-    for label in order:
-        bar = "#" * max(1, round(24 * counts[label] / peak))
-        print(f"    {label:>8}  {bar} {counts[label]}")
+    return render.table([("", ">"), ("", ">"), ("", "<")],
+                        [[str(label), str(counts[label]), "█" * max(1, round(BAR_WIDTH * counts[label] / peak))]
+                         for label in order])
 
 
-def print_solved_stats(tracker, window_days):
+def solved_document(tracker, window_days, terminal=False):
+    """`gitgud solved`: every first solo AC, by year, recent month and rating (rating isn't a
+    spoiler here: these problems are solved)."""
     cutoff = tracker.now - window_days * training.DAY if window_days else None
     solves = [s for s in tracker.first_accepts().values()
               if cutoff is None or s["creationTimeSeconds"] >= cutoff]
     label = f"last {window_days} days" if window_days else "all time"
-    print(f"Solved problems ({label}): {len(solves)}")
+    doc = [render.title(f"Solved problems ({label}): {len(solves)}")]
     if not solves:
-        return
+        return doc
     by_year, by_month, by_rating = Counter(), Counter(), Counter()
     for s in solves:
         when = datetime.fromtimestamp(s["creationTimeSeconds"], timezone.utc)
         by_year[when.year] += 1
         by_month[when.strftime("%Y-%m")] += 1
         by_rating[tracker.enrich(s["problem"]).get("rating")] += 1
-    print_counts("by year", by_year, sorted(by_year))
-    print_counts("last 12 active months", by_month, sorted(by_month)[-12:])
     unrated = by_rating.pop(None, 0)
-    if by_rating:
-        print_counts("by rating", by_rating, sorted(by_rating))
+    for name, header, counts, order in (("By year", "Year", by_year, sorted(by_year)),
+                                        ("Last 12 active months", "Month", by_month, sorted(by_month)[-12:]),
+                                        ("By rating", "Rating", by_rating, sorted(by_rating))):
+        if counts:
+            doc += [render.heading(name), counts_table(header, counts, order, terminal)]
     if unrated:
-        print(f"  unrated (gym, new, or special problems): {unrated}")
+        doc.append(render.para(f"Unrated (gym, new or special problems): {unrated}"))
+    return doc
 
 
 # --- CLI --------------------------------------------------------------------
@@ -448,11 +456,15 @@ COMMANDS = {
     "topics": "what --smart has learned about your weak topics",
     "vc": "virtual contest reports",
     "mashup": "generate a blind native Codeforces mashup or review its results",
-    "notes": "your practice notes and postmortems as Markdown or CSV, e.g. for an LLM",
+    "notes": "your practice notes and postmortems, to read or to save as Markdown or CSV (e.g. for an LLM)",
     "config": "open your defaults and profiles in your editor",
 }
 # Commands that can start a new active problem (and so wrap up a solve they notice first).
 PICKING_COMMANDS = ("next", "start")
+# Reports are gitgud_render documents: a terminal layout when printing to one, Markdown when piped
+# (`--format` overrides; `mashup report` has its own). Other output is always the terminal layout.
+REPORT_COMMANDS = ("stats", "solved", "topics", "vc", "notes")
+REPORT_FORMATS = ("terminal", "markdown")
 # Commands that only use the local files and never contact Codeforces (see run_offline).
 OFFLINE_COMMANDS = ("note", "notes", "config")
 # Flags from before the subcommands, mapped to what replaced them (for a helpful error).
@@ -558,15 +570,18 @@ def command_parser(command):
         ap.add_argument("note", nargs="*", metavar="TEXT",
                         help="your thought, in quotes, then optionally how sure you are that it's right (0-100); "
                              "without TEXT, gitgud asks for both")
-    elif command in ("stats", "solved", "notes"):
+    if command in ("stats", "solved", "notes"):
         ap.add_argument("--days", type=int, default=0, help="only the last DAYS days (default: 0 = all)")
-        if command == "notes":
-            ap.add_argument("--format", choices=("markdown", "csv"), default="markdown",
-                            help="markdown (default) or csv (one row per attempt)")
-            ap.add_argument("--max-break", type=int, default=notes.DEFAULT_MAX_BREAK_MINUTES, metavar="MIN",
-                            help="leave solves whose time open exceeds your reported working time by more than MIN "
-                                 f"minutes out of the timing statistics (default: {notes.DEFAULT_MAX_BREAK_MINUTES})")
-    elif command == "vc":
+    if command in REPORT_COMMANDS:
+        ap.add_argument("--format", choices=REPORT_FORMATS + (("csv",) if command == "notes" else ()),
+                        help="terminal: aligned and colored for reading; markdown: for saving or pasting"
+                             + ("; csv: one row per attempt" if command == "notes" else "")
+                             + " (default: terminal when printing to one, else markdown)")
+    if command == "notes":
+        ap.add_argument("--max-break", type=int, default=notes.DEFAULT_MAX_BREAK_MINUTES, metavar="MIN",
+                        help="leave solves whose time open exceeds your reported working time by more than MIN "
+                             f"minutes out of the timing statistics (default: {notes.DEFAULT_MAX_BREAK_MINUTES})")
+    if command == "vc":
         ap.add_argument("contest_id", nargs="?", type=int, metavar="CONTEST_ID",
                         help="analyze your latest virtual contest in this contest (default: your recent ones)")
         ap.add_argument("--limit", type=int, default=5, help="recent virtual contests to analyze (default: 5)")
@@ -714,7 +729,7 @@ def pick(args, tracker, unsolved, profile, suggestions, touched):
         print_problem(p, args)
         print()
     if args.smart and args.show_topics:
-        training.print_topics(profile)
+        print(render.terminal(training.topics_document(profile, terminal=True)) + "\n")
     print(f"Unsolved problems matching your filters: {len(unsolved)}")
     return active
 
@@ -883,10 +898,7 @@ def run_mashup(args, history):
         return
     if action == "list":
         records = history.for_handle(handle)
-        if not records:
-            print("No saved mashups.")
-        for record in reversed(records):
-            print(mashup.status(record, handle))
+        print(render.terminal(mashup.list_document(records, handle)) if records else "No saved mashups.")
         return
     if action == "import":
         record = import_mashup(args.values[0], handle, history)
@@ -931,18 +943,17 @@ def run_mashup(args, history):
         # A run that already contacted Codeforces also looks for public upsolves of open letters.
         tracker = mashup_practice(args, history, lambda tracker: fetched and report["finished"]
                                   and mashup_report.open_letters(record, report, tracker))
-        fmt = args.format or ("terminal" if sys.stdout.isatty() else "markdown")
         later = mashup_report.upsolves(record, report, tracker)
         notebook = open_notebook(handle)[1]
-        print(render.render(mashup_report.document(record, report, notebook.mashup_notes(manifest["id"]), later,
-                                                   args.show_details, args.show_topics, fmt == "terminal"), fmt))
+        show_report(args, lambda terminal: mashup_report.document(
+            record, report, notebook.mashup_notes(manifest["id"]), later, args.show_details, args.show_topics, terminal))
         if args.benchmark:
             if not report["finished"] or report["pending"]:
                 raise RuntimeError("benchmarking is available after the contest and judging finish")
             data = virtual.ContestData(os.path.dirname(USER_CACHE), get_json, not args.no_progress)
             print()
-            print(render.render(mashup_report.benchmark(manifest, report, handle, args.benchmark_range, data,
-                                                        fmt == "terminal"), fmt))
+            show_report(args, lambda terminal: mashup_report.benchmark(manifest, report, handle,
+                                                                       args.benchmark_range, data, terminal))
 
 
 def run(args):
@@ -1051,25 +1062,34 @@ def run(args):
     elif command == "log":
         print(tracker.log_solve(*args.problem, args.spent, args.felt))
     elif command == "solved":
-        print_solved_stats(tracker, args.days)
+        show_report(args, lambda terminal: solved_document(tracker, args.days, terminal))
     elif command == "stats":
-        tracker.print_stats(args.days, args.show_details)
+        show_report(args, lambda terminal: tracker.stats_document(args.days, args.show_details, terminal))
     elif command == "topics":
-        training.print_topics(profile)
+        show_report(args, lambda terminal: training.topics_document(profile, terminal))
     elif command == "vc" and args.list:
-        virtual.print_virtual_history(tracker.data)
+        show_report(args, lambda terminal: virtual.history_document(tracker.data))
     elif command == "vc":
         progress("analyzing virtual contests; the first sync can take tens of seconds", verbose)
         reports = virtual.sync_virtuals(tracker, args.handle, get_json, os.path.dirname(USER_CACHE),
                                          contest_id=args.contest_id, limit=args.limit, verbose=verbose)
-        for report in reports:
-            virtual.print_virtual_report(report, tracker.data.get("baseline", {}),
-                                          args.show_topics, args.show_details)
+        for i, report in enumerate(reports):
+            if i:
+                print()
+            show_report(args, lambda terminal: virtual.report_document(
+                report, tracker.data.get("baseline", {}), args.show_topics, args.show_details, terminal))
 
     user["active"] = active
     training.save_json(USER_CACHE, cache)
     if postmortem:
         run_postmortem(args.handle, postmortem)
+
+
+def show_report(args, build):
+    """Print the document `build(terminal)` makes, as terminal text or Markdown (see REPORT_COMMANDS).
+    The terminal flag lets a report shorten headers and leave out links."""
+    fmt = getattr(args, "format", None) or render.auto_format()
+    print(render.render(build(fmt == "terminal"), fmt))
 
 
 def confirm(question):
@@ -1148,7 +1168,8 @@ def run_offline(args):
     if args.format == "csv":
         notes.print_csv(found, args.max_break, args.show_details, args.show_topics)
     else:
-        notes.print_markdown(found, tracker.now, args.days, args.max_break, args.show_details, args.show_topics)
+        show_report(args, lambda terminal: notes.document(found, tracker.now, args.days, args.max_break,
+                                                          args.show_details, args.show_topics, terminal))
 
 
 def add_note(args, active, store, notebook):

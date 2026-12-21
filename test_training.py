@@ -1,12 +1,11 @@
-import io
 import random
 import tempfile
 import unittest
-from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import gitgud
+import gitgud_render as render
 import gitgud_training as training
 import gitgud_virtual as virtual
 
@@ -129,14 +128,12 @@ class PracticeTests(unittest.TestCase):
         tracker = make_tracker()
         tracker.observe([make_submission(1, 120)])
         tracker.update_active({**make_problem(), "picked_at": START})
-        output = io.StringIO()
-        with redirect_stdout(output):
-            tracker.print_stats()
-        text = output.getvalue()
-        self.assertIn("median 2m 0s", text)
+        text = render.markdown(tracker.stats_document())
+        self.assertIn("| Time open | 2m 0s | 2m 0s | 2m 0s | 1 |", text)
         self.assertIn("including breaks", text)
         self.assertNotIn("2300", text)
-        self.assertIn("completion rate: 100%", text)
+        self.assertIn("- Completion rate: 100%", text)
+        self.assertIn("| 2300 |", render.markdown(tracker.stats_document(show_details=True)))
 
     def test_spent_goes_to_the_last_finished_problem_and_is_capped_by_wall_clock(self):
         tracker = make_tracker()
@@ -161,14 +158,11 @@ class PracticeTests(unittest.TestCase):
             tracker.update_active({**make_problem(index), "picked_at": START})
             if index == "A":
                 tracker.record_report(1800)
-        output = io.StringIO()
-        with redirect_stdout(output):
-            tracker.print_stats()
-        text = output.getvalue()
-        self.assertIn("time to AC you reported (1 of 2 solves): median 30m 0s", text)
-        self.assertIn("time open until AC: median 1h 30m", text)
-        self.assertIn("100A: solved | 30m 0s reported (1h 0m open)", text)
-        self.assertIn("100B: solved | 2h 0m open", text)
+        text = render.markdown(tracker.stats_document())
+        self.assertIn("| You reported | 30m 0s | 30m 0s | 30m 0s | 1 of 2 |", text)
+        self.assertIn("| Time open | 1h 30m | 1h 30m | 1h 0m | 2 |", text)
+        self.assertIn("| 100A | solved | 1h 0m | 30m 0s |", text)
+        self.assertIn("| 100B | solved | 2h 0m | — |", text)
         self.assertNotIn("wall clock", text)
 
     def test_smart_profile_favors_failures_at_similar_difficulty(self):
@@ -300,14 +294,11 @@ class PracticeTests(unittest.TestCase):
                 tracker.log_solve(100, p["index"], 3600, felt)
         profile = tracker.topic_profile(2200, 2400)
         self.assertGreater(profile["graphs"]["priority"], profile["math"]["priority"])
-        output = io.StringIO()
-        with redirect_stdout(output):
-            tracker.print_stats()
-        text = output.getvalue()
-        self.assertIn("solved: 0;", text)
-        self.assertIn("logged solves from outside gitgud (`gitgud log`, not in the numbers below): 4", text)
-        self.assertIn("100graphs0: logged | 1h 0m reported (not timed)", text)
-        self.assertNotIn("completion rate", text)
+        text = render.markdown(tracker.stats_document())
+        self.assertIn("(0 solved,", text)
+        self.assertIn("- Logged solves: 4 from outside gitgud (`gitgud log`), not in the rate or times", text)
+        self.assertIn("| 100graphs0 | logged | not timed | 1h 0m |", text)
+        self.assertNotIn("Completion rate", text)
 
 
 class VirtualTests(unittest.TestCase):
@@ -373,11 +364,12 @@ class VirtualTests(unittest.TestCase):
         report = virtual.analyze_virtual(tracker, 100, START, [make_submission(2, 600)], standings, changes, "tester")
         self.assertEqual(report["prior_exposure"], ["A"])
         for show_topics in (False, True):
-            output = io.StringIO()
-            with redirect_stdout(output):
-                virtual.print_virtual_report(report, {}, show_topics=show_topics)
-            self.assertEqual("topics=graphs" in output.getvalue(), show_topics)
-            self.assertNotIn("rating=2300", output.getvalue())
+            for terminal in (False, True):
+                doc = virtual.report_document(report, {}, show_topics=show_topics, terminal=terminal)
+                text = render.terminal(doc, 100, False) if terminal else render.markdown(doc)
+                self.assertEqual("graphs" in text, show_topics)
+                self.assertNotIn("2300", text)
+                self.assertIn("Prior submissions exist for A", text)
 
     def test_multiple_virtual_starts_and_team_sessions_are_distinguished(self):
         tracker = make_tracker()

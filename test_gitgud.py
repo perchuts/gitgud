@@ -3,6 +3,7 @@ import copy
 import csv
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -232,6 +233,56 @@ class GitgudTests(unittest.TestCase):
         Path(gitgud.CONFIG_FILE).unlink()
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             gitgud.parse_args([])  # --handle is required without a config
+
+    def test_config_opens_new_file_without_a_handle_or_sync(self):
+        path = self.cache_path.parent / "my settings" / "gitgud" / "config"
+        with patch.object(gitgud, "CONFIG_FILE", str(path)), \
+                patch.dict(os.environ, VISUAL='"my editor" --wait', EDITOR="ignored"), \
+                patch("gitgud.subprocess.run") as launch:
+            launch.return_value.returncode = 0
+            gitgud.main(["config"])
+            launch.assert_called_once_with(["my editor", "--wait", str(path)])
+        self.assertEqual(path.read_text(), "")
+        self.assertFalse(self.cache_path.exists())
+        self.api.assert_not_called()
+
+    def test_config_can_show_and_edit_a_broken_profile_verbatim(self):
+        text = '# settings\n[test]\n--divs "unfinished'
+        path = Path(gitgud.CONFIG_FILE)
+        path.write_text(text)
+        with patch.dict(os.environ, VISUAL="", EDITOR="code --wait"), \
+                patch("gitgud.subprocess.run") as launch:
+            launch.return_value.returncode = 0
+            with redirect_stdout(io.StringIO()) as output:
+                gitgud.main(["config", "--show"])
+            self.assertEqual(output.getvalue(), text)
+            launch.assert_not_called()
+            gitgud.main(["config"])
+            launch.assert_called_once_with(["code", "--wait", str(path)])
+        self.assertEqual(path.read_text(), text)
+        self.api.assert_not_called()
+
+    def test_config_read_only_options_do_not_create_a_file(self):
+        with redirect_stdout(io.StringIO()) as output:
+            gitgud.main(["config", "--path"])
+        self.assertEqual(output.getvalue(), f"{gitgud.CONFIG_FILE}\n")
+        with self.assertRaisesRegex(SystemExit, "gitgud config"):
+            gitgud.main(["config", "--show"])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            gitgud.main(["config", "--path", "--show"])
+        self.assertFalse(Path(gitgud.CONFIG_FILE).exists())
+        self.api.assert_not_called()
+
+    def test_config_editor_fallback_and_errors(self):
+        with patch.dict(os.environ, VISUAL="", EDITOR=""), patch("gitgud.shutil.which", return_value=None), \
+                patch("gitgud.subprocess.run") as launch:
+            launch.return_value.returncode = 2
+            with self.assertRaisesRegex(SystemExit, "exited with status 2"):
+                gitgud.main(["config"])
+            launch.assert_called_once_with(["vi", gitgud.CONFIG_FILE])
+            launch.side_effect = FileNotFoundError()
+            with self.assertRaisesRegex(SystemExit, "VISUAL or EDITOR"):
+                gitgud.main(["config"])
 
     def test_round_categories(self):
         cases = {

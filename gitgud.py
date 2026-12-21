@@ -8,6 +8,8 @@ import random
 import re
 import secrets
 import shlex
+import shutil
+import subprocess
 import sys
 import time
 import webbrowser
@@ -350,6 +352,35 @@ def parse_problem_ref(raw):
 PROFILE_HEADER = re.compile(r"\s*\[([\w.-]+)\]\s*(?:#.*)?")
 
 
+def run_config(args):
+    """Access the raw file so even a broken profile can be viewed or repaired."""
+    path = Path(CONFIG_FILE)
+    if args.path:
+        print(path)
+        return
+    if args.show:
+        try:
+            print(path.read_text(encoding="utf-8"), end="")
+        except FileNotFoundError:
+            raise RuntimeError("No config yet. Run `gitgud config` to create one.") from None
+        return
+
+    command = os.getenv("VISUAL") or os.getenv("EDITOR")
+    editor = shlex.split(command) if command else [shutil.which("editor") or "vi"]
+    if not editor or not editor[0]:
+        raise RuntimeError("Set VISUAL or EDITOR to an editor command.")
+    if not path.exists():
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.touch(mode=0o600, exist_ok=False)
+    try:
+        result = subprocess.run([*editor, str(path)])
+    except OSError as error:
+        raise RuntimeError(f"Could not open {path} with {editor[0]!r}. "
+                           f"Check VISUAL or EDITOR. {error}") from error
+    if result.returncode:
+        raise RuntimeError(f"{editor[0]} exited with status {result.returncode} while editing {path}")
+
+
 def read_config():
     """(options before any profile, {profile name: its options}) from the config file.
 
@@ -417,11 +448,12 @@ COMMANDS = {
     "vc": "virtual contest reports",
     "mashup": "generate a blind native Codeforces mashup or review its results",
     "notes": "your practice notes and postmortems as Markdown or CSV, e.g. for an LLM",
+    "config": "open your defaults and profiles in your editor",
 }
 # Commands that can start a new active problem (and so wrap up a solve they notice first).
 PICKING_COMMANDS = ("next", "start")
 # Commands that only use the local files and never contact Codeforces (see run_offline).
-OFFLINE_COMMANDS = ("note", "notes")
+OFFLINE_COMMANDS = ("note", "notes", "config")
 # Flags from before the subcommands, mapped to what replaced them (for a helpful error).
 RENAMED_FLAGS = {
     "--give-up": "gitgud give-up [TIME]",
@@ -440,7 +472,7 @@ RENAMED_FLAGS = {
 
 
 def add_common_options(ap):
-    """Options every command accepts, so the config file can hold any of them."""
+    """Options shared by all commands that read defaults from the config file."""
     ap.add_argument("--handle", required=True, help="your Codeforces handle")
     ap.add_argument("--profile", metavar="NAME",
                     help=f"also use the options under [NAME] in {CONFIG_FILE}")
@@ -496,6 +528,13 @@ def command_parser(command):
                "options given on the command line override them.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    if command == "config":
+        ap.epilog = (f"Edits {CONFIG_FILE} using $VISUAL, then $EDITOR, then the system editor or vi. "
+                     "Creates the file if needed. No handle required.")
+        view = ap.add_mutually_exclusive_group()
+        view.add_argument("--show", action="store_true", help="print the config file without editing it")
+        view.add_argument("--path", action="store_true", help="print the config file path")
+        return ap
     if command == "mashup":
         mashup.add_options(ap)
     elif command == "done":
@@ -546,13 +585,15 @@ def parse_args(argv=None):
                 f"unknown command {argv[0]!r}; choose from {', '.join(COMMANDS)}")
         command, argv = argv[0], argv[1:]
     ap = command_parser(command)
+    ap.set_defaults(command=command)
+    if command == "config":
+        return ap.parse_args(argv)  # The file may not exist or may contain invalid options.
     combined = config_args(ap, argv) + argv
     for token in combined:
         flag = token.split("=", 1)[0]
         if flag in RENAMED_FLAGS:
             ap.error(f"{flag} is gone; use `{RENAMED_FLAGS[flag]}` instead")
     args = ap.parse_args(combined)
-    args.command = command
     if command == "mashup":
         mashup.check_options(ap, args)
     if args.count < 1:
@@ -875,8 +916,7 @@ def run_mashup(args, history):
 def run(args):
     """The single flow of every command: sync, close the active problem if it is finished (with
     --notes, a solve noticed by `next` / `start` gets its postmortem right away), then record / report / pick / start depending on
-    `args.command`. `note` and `notes` stop early
-    (run_offline): they never contact Codeforces."""
+    `args.command`. Offline commands stop before any sync."""
     if args.command in OFFLINE_COMMANDS:
         run_offline(args)
         return
@@ -1060,8 +1100,10 @@ def run_postmortem(handle, session):
 
 
 def run_offline(args):
-    """`note` and `notes`: they read the caches as the last run saved them and never contact
-    Codeforces, so a note is instant (and works offline) and an export prints only the report."""
+    """Config needs only its own file. Notes use the caches as the last run saved them."""
+    if args.command == "config":
+        run_config(args)
+        return
     user = load_json(USER_CACHE).get(args.handle.lower(), {})
     store, notebook = open_notebook(args.handle)
     if args.command == "note":

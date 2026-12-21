@@ -9,13 +9,16 @@ User docs: README.md. Only dependency: `requests`.
 
 ## Run / test
 - Run: `python3 gitgud.py [COMMAND] --handle H [options]` (commands in `COMMANDS`: next (default),
-  start, done, give-up, skip, log, note, show, stats, solved, topics, vc, mashup, notes; the command must come first). Defaults come
+  start, done, give-up, skip, log, note, show, stats, solved, topics, vc, mashup, notes, config).
+  The command must come first. Defaults come
   from `~/.config/gitgud/config` (options written as on the command line; CLI options override them).
   `[name]` lines start profiles: their options are appended after the top part only with
   `--profile name` (from the CLI, else from the top part; `read_config` / `config_args`).
   Only `next` ever picks a problem and only `start PROBLEM` sets one the user chose
-  (`PICKING_COMMANDS`); every other command records or reports. `note` and `notes`
-  (`OFFLINE_COMMANDS`) never contact Codeforces: they read the caches as the last run saved them.
+  (`PICKING_COMMANDS`). Offline commands (`OFFLINE_COMMANDS`) never contact Codeforces.
+  `note` and `notes` read the caches as the last run saved them. `config` opens the file in
+  an editor or prints it (`--show`) or its path (`--path`). It bypasses config parsing and
+  handle validation so it works for initial setup and repairs.
 - Tests: `python3 -m unittest` — mocked API, temp caches, no network. Keep it that way.
 - Don't touch the user's real caches in `~/.cache/gitgud/` or notes in `~/.local/share/gitgud/`
   while experimenting; tests patch those paths (`USER_CACHE`, `CATALOG_CACHE`, `CONFIG_FILE`,
@@ -30,7 +33,7 @@ User docs: README.md. Only dependency: `requests`.
 gitgud.py            CLI + orchestration: API calls (get_json), catalog cache, incremental
                      submission sync, candidate filtering, division parsing, problem identity,
                      picking, `solved` output. run() is the single flow every command goes through
-                     (`note` / `notes` leave it early, in run_offline, before any sync).
+                     (`config`, `note` and `notes` leave it early in run_offline, before any sync).
 gitgud_training.py   Tracker: the stored submission log, practice sessions (active problem
                      lifecycle, `done` reports, closing messages, session_submissions), `stats`, --smart topic
                      profile + weighted choice, save_json (atomic writes), shared helpers (attempt_summary, attempt_loss,
@@ -157,7 +160,7 @@ The user wants this codebase easy for the next agent to navigate. With every cha
 - Add a test for every behaviour change or bug fix; tests must stay offline.
 
 ## Adding an option or command
-1. An option the config file may hold goes in `add_common_options` (every command accepts it);
+1. An option the config file may hold goes in `add_common_options` (every command except `config` accepts it);
    one that only makes sense for one command goes in `command_parser` under that command.
    A new command is an entry in `COMMANDS` plus its arguments in `command_parser`.
 2. Validate it in `parse_args` (see the existing `ap.error` checks). A removed flag goes in

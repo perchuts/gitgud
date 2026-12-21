@@ -1,90 +1,45 @@
 # gitgud
 
-A command-line practice companion for [Codeforces](https://codeforces.com). You tell it what
-you want to practice, and it gives you one unsolved problem at a time, keeping it until you get
-Accepted. Along the way it records how each attempt went, so you can look back on your practice
-and see what to work on.
+gitgud is a command-line practice companion for [Codeforces](https://codeforces.com).
+Run `gitgud` to get one unsolved problem. Solve it on Codeforces, then run `gitgud done`
+to review your attempt. Ratings, tags and solver counts stay hidden by default.
 
-Here is one problem from start to finish:
+## Quick guide
 
-```console
-$ gitgud
-2023 | 1858D
-Trees and Segments
-Codeforces Round 893 (Div. 2)
-https://codeforces.com/contest/1858/problem/D
+| I want to… | Start here |
+|---|---|
+| [Set up gitgud](#getting-started) or change [profiles](#profiles) | `gitgud config` |
+| [Practice one problem](#practicing) or [focus on weak topics](#smart-picks) | `gitgud` or `gitgud --smart` |
+| [Record an idea](#practice-notes) and review it later | `gitgud note "try sorting"` then `gitgud notes` |
+| [Practice a blind contest](#native-codeforces-mashups) | [Install the userscript](#one-time-browser-setup), then run `gitgud mashup` |
+| [Review a mashup](#optional-api-setup-for-results) | Set up your API key, then run `gitgud mashup report` |
+| [Check progress](#stats) or [review a virtual contest](#virtual-contest-reports) | `gitgud stats` or `gitgud vc` |
 
-Unsolved problems matching your filters: 206
-
-$ gitgud note "maybe a greedy works" 40
-Note 1 on 1858D at 18m (40% confident).
-
-$ gitgud note "a small brute force breaks the greedy"
-Note 2 on 1858D at 26m.
-
-$ gitgud note "prefix and suffix DP, then combine" 75
-Note 3 on 1858D at 34m (75% confident).
-
-# ...one wrong answer, then Accepted on Codeforces...
-
-$ gitgud done 55m hard
-Solved 1858D after 58m 0s open (including breaks). Nice!
-Recorded 55m 0s of work and felt hard on 1858D (Trees and Segments, solved).
-
-Postmortem for 1858D (Trees and Segments, solved). Press Enter to skip a question.
-  1. [18m, 40%] maybe a greedy works
-  2. [26m] a small brute force breaks the greedy
-  3. [34m, 75%] prefix and suffix DP, then combine
-Which note first contained the core idea of your solution? (number, Enter to skip) 3
-Which conjectures were correct or incorrect? (e.g. 1- 3+, Enter to skip) 1- 3+
-What could you have noticed or asked yourself earlier? (Enter to skip) check the greedy on small cases before trusting it
-Postmortem saved; `gitgud notes` shows it.
-
-$ gitgud
-2024 | 1951D
-Buying Jewels
-Codeforces Global Round 25
-https://codeforces.com/contest/1951/problem/D
-
-Unsolved problems matching your filters: 205
-```
-
-The notes and the postmortem are optional. Without them, practice is just `gitgud`, solve,
-`gitgud done`. Nothing above gives the problem away: ratings, tags and solve counts stay hidden
-unless you ask for them.
-
-## What it does
-
-- **Picks problems for you**: unsolved problems in your rating range, years and divisions. A
-  problem shared by Div. 1 and Div. 2 counts once, so solving 1694E also rules out 1693C.
-- **Keeps you on one problem**: it stays yours until Codeforces shows an Accepted, or until you
-  give up or skip it.
-- **Records every attempt**: wrong submissions, how long the problem was open, the time you
-  actually worked and how it felt. See [Stats](#stats).
-- **Learns your weak topics**: with `--smart`, picks lean toward topics where your attempts went
-  worse than usual. See [Smart picks](#smart-picks).
-- **Keeps practice notes**: write down ideas as you go, then get a report on how early you found
-  the idea and how well your confidence matched reality. See [Practice notes](#practice-notes).
-- **Grades virtual contests**: rebuilds your score and estimates your performance rating. See
-  [Virtual contest reports](#virtual-contest-reports).
-- **Builds blind [Codeforces mashups](#native-codeforces-mashups)** for solo or shared practice.
-  You confirm creation in the browser. Codeforces runs the contest and gitgud saves a report.
+[Commands](#commands) · [Options](#options) · [Mashup troubleshooting](#recovery-and-troubleshooting) · [Your data](#your-data)
 
 ## Getting started
 
-You need Python 3.10+.
+Install with Python 3.10+.
 
 ```bash
 git clone https://github.com/perchuts/gitgud.git
 cd gitgud
-pip3 install -r requirements.txt
-ln -s "$PWD/gitgud.py" ~/.local/bin/gitgud   # optional: run it as `gitgud` from anywhere
+python3 -m pip install -r requirements.txt
+mkdir -p ~/.local/bin
+ln -s "$PWD/gitgud.py" ~/.local/bin/gitgud
 ```
 
-Python follows the symlink, so the other modules are still found next to the script.
+Make sure `~/.local/bin` is on your `PATH`, or use `python3 gitgud.py` from the checkout.
 
-Then save the options you always use in `~/.config/gitgud/config`, written exactly as on the
-command line:
+```bash
+gitgud config           # edit defaults and profiles
+gitgud config --show    # print the file
+gitgud config --path    # print its location
+```
+
+**Only `--handle` is required for individual practice.** Save your defaults as command-line
+options, one or more per line. For example, to practice Div. 2 with notes enabled,
+save the following in `gitgud config`.
 
 ```bash
 # ~/.config/gitgud/config
@@ -94,9 +49,12 @@ command line:
 --notes
 ```
 
-Now `gitgud` is enough. Options on the command line override the file, e.g.
-`gitgud --max-rating 2400`. Any option from the first table in [Options](#options) can go in
-the file.
+Run `gitgud` for your first problem. The first sync reads your submission history and can
+take a few seconds per thousand submissions. Later runs fetch only new submissions.
+
+`gitgud config` works offline even if the file is missing or invalid. It opens
+`~/.config/gitgud/config` (or `$XDG_CONFIG_HOME/gitgud/config`) using `$VISUAL`, then
+`$EDITOR`, then the system `editor` command or `vi`. See [Options](#options) for all defaults.
 
 ### Profiles
 
@@ -119,15 +77,11 @@ it with `--profile name`:
 --divs 1
 ```
 
-Then `gitgud` uses `speed`, and `gitgud --profile challenge` (or `gitgud show --profile
-challenge`, etc.) switches to `challenge`. Options on the command line still override both. You keep one current
-problem whatever the profile: if it doesn't match the profile you run with, gitgud says so,
-and `gitgud skip` swaps it for one that does. `--smart` learns from the rating range you ask
-for, so profiles with separate rating ranges don't affect each other's picks. Each problem remembers the profile that picked it: `gitgud stats` and `gitgud notes` show it,
-but count all your sessions together, whatever the profile: see [Stats](#stats).
+Here, `gitgud` uses `speed`. Run `gitgud --profile challenge` to switch for one run.
+Command-line options override the selected profile, which overrides the general defaults.
 
-The first run reads your whole submission history, which takes a few seconds per thousand
-submissions. Later runs only fetch new submissions, so they're fast.
+Profiles share one current problem. If a pick falls outside your new filters, gitgud
+warns you and keeps it. Use `gitgud skip` and run again to pick a replacement.
 
 ## Practicing
 
@@ -141,8 +95,7 @@ gitgud                  # the next problem
 ```
 
 Only plain `gitgud` picks an individual problem, and only `gitgud start PROBLEM` sets one you chose
-(see [Choosing a problem yourself](#choosing-a-problem-yourself)). Every other command records
-something, prints a report or works on a separate mashup. Your individual session stays independent.
+(see [Choosing a problem yourself](#choosing-a-problem-yourself)). Your individual session stays independent.
 
 Stuck or not interested?
 
@@ -153,34 +106,13 @@ Either way, the next `gitgud` won't suggest that problem again right away.
 
 ### Reporting a solve
 
-You can't just declare a problem solved. Every run checks your Codeforces submissions, and the
-problem counts as solved at your first Accepted. The run that notices it says so, e.g.
-`Solved 1858D after 58m 0s open (including breaks)`.
+gitgud checks your submissions and records the first solo Accepted (AC).
+**Time open** includes breaks. Use `gitgud done` to record how long you actually worked
+and how hard it felt. Both are optional and can come in either order.
 
-If you run `gitgud done` after your Accepted, the next plain `gitgud` just gives you a new
-problem. If plain `gitgud` is the run that notices the solve instead, in a terminal it finishes
-the solve before anything new starts:
-
-```console
-$ gitgud --notes
-Solved 1858D after 58m 0s open (including breaks). Nice!
-Tell gitgud how it went, e.g. `gitgud done 40m hard` (time worked; easy / ok / hard).
-
-Postmortem for 1858D (Trees and Segments, solved). Press Enter to skip a question.
-...
-Postmortem saved; `gitgud notes` shows it.
-
-Pick a new problem? [Y/n] n
-No new problem for now. Run `gitgud` for one, or `gitgud start PROBLEM` to choose one yourself.
-```
-
-The postmortem only comes with `--notes`, and `gitgud start` does the same minus the last
-question. Enter takes a new problem; `n` leaves you without one, e.g. to go on with the same
-contest using `gitgud start`. Outside a terminal (in a script), nothing is asked: the run reports
-the solve and picks the next problem.
-
-gitgud can't tell thinking time from a break, and it doesn't know how hard the problem felt.
-Tell it with `gitgud done`. Both parts are optional and can come in either order:
+If plain `gitgud` detects the solve, it asks whether to pick another problem.
+Press Enter to continue or `n` to stop. Outside a terminal it picks automatically.
+With `--notes` you can also [review your notes](#postmortems) before moving on.
 
 ```bash
 gitgud done 1h30m hard   # time you actually worked, and how it felt
@@ -198,24 +130,16 @@ gitgud give-up 2h        # give up, recording 2h of work
 
 ### Choosing a problem yourself
 
-Want to go on with the contest your last problem came from? Make the next one your current
-problem yourself:
-
 ```bash
 gitgud start 1858E
 gitgud start https://codeforces.com/contest/1858/problem/E
 ```
 
-From then on it works exactly like a problem gitgud picked: the clock starts now, and
-`gitgud note`, `gitgud done`, `give-up`, `skip` and the postmortem all apply to it. It may be
-outside your filters (that's usually the point), and `gitgud stats` marks it `your choice`.
+`start` begins a timed session for a problem of your choice, even outside your filters.
+The usual notes and reporting commands apply. Stats mark it `your choice`.
 
-- `PROBLEM` is written as for `gitgud log` below.
-- You can only have one current problem: if you have one, `start` refuses until you solve it or
-  drop it with `gitgud give-up` / `gitgud skip`.
-- Problems you already solved, and problems you tried in a contest or virtual contest (an upsolve
-  can't turn that attempt into a success), can't be started.
-- Already solved it without gitgud? Use `gitgud log` instead.
+Finish or drop any current problem first. You can't start a problem you've solved or
+attempted in a live or virtual contest. For a past practice solve, see `gitgud log` below.
 
 ### Problems you solved on your own
 
@@ -237,21 +161,14 @@ gitgud log https://codeforces.com/contest/1858/problem/D easy
 
 ### Choosing problems
 
-| Option | Default | Meaning |
-|---|---|---|
-| `--min-rating`, `--max-rating` | 2200, 2500 | Problem rating range |
-| `--from-year`, `--to-year` | 2022, none | Contest year range |
-| `--divs` | `1,2,educational,combined` | Rounds to pick from, e.g. `1` or `1,combined` or `3,4` |
-| `--count N` | 1 | Suggest N problems; the first becomes your current one |
-| `--smart` | off | Favor weak topics (see below) |
-| `--preserve-unseen` | on | Favor rounds you've already touched, falling back to untouched rounds |
+```bash
+gitgud --min-rating 1800 --max-rating 2100 --from-year 2023
+gitgud --divs 1,combined --count 3   # the first pick becomes your current problem
+```
 
-`--divs` lists the kinds of round to pick from: `1` to `4` are the plain rounds of that
-division, `educational` the Educational rounds and `combined` the rounds open to both Div. 1
-and Div. 2 (Div. 1 + Div. 2, Global Rounds, Good Bye, Hello, think-cell). So `--divs 1` gives
-only plain Div. 1 rounds, which keeps combined and Educational rounds unspoiled for virtual
-contests; `--divs 1,combined` adds the combined ones. Before, `--divs 1` included combined
-rounds and `--divs 2` included combined and Educational ones; add those words to keep that.
+Use `--divs 1` through `4` for plain divisions. Add `educational` for Educational rounds or
+`combined` for rounds open to both divisions, including Global Rounds and Div. 1 + 2.
+See [Options](#options) for defaults.
 
 To see more about a problem, add `--show-details` (rating and number of solvers) or
 `--show-topics` (tags).
@@ -264,18 +181,8 @@ the preference off, including in a profile.
 
 ### Smart picks
 
-Add `--smart` to the command line or your config file. It keeps all your filters but biases the
-random pick toward topics where your attempts went worse than your other attempts at similar
-ratings. `gitgud topics` shows what it has learned:
-
-```console
-$ gitgud topics
-Topic practice priorities (attempted problems only; relative to similar-rated attempts):
-  implementation: priority 0.61; 4 observations
-  brute force: priority 0.56; 3 observations
-  dp: priority 0.56; 3 observations
-  ...
-```
+`--smart` keeps your filters and favors topics where you struggled relative to other
+attempts at similar ratings. Run `gitgud topics` to see the priorities.
 
 It learns from your gitgud sessions, the problems you logged, and your solo contests and
 virtual contests over the last 180 days (`--training-window DAYS`, `0` = all), with recent
@@ -309,20 +216,17 @@ gitgud note                                            # asks for both
 
 ### Postmortems
 
-With `--notes` in your config file, gitgud also:
+Enable `--notes` for a reminder after 15 minutes without a note (`--note-reminder MIN`,
+`0` to disable) and a short review in the terminal. The review appears when you run
+`gitgud done` or `gitgud give-up`, or when `gitgud` or `gitgud start` detects a solve.
 
-- reminds you to write a note once your problem has been open 15 minutes without one
-  (`--note-reminder MIN`, `0` = never);
-- ends `gitgud done` and `gitgud give-up` with a short postmortem, like the one at the top of
-  this page (also asked when plain `gitgud` or `gitgud start` is the run that notices a solve, see [Reporting a solve](#reporting-a-solve)). It lists your notes, then asks three questions. Press Enter to skip any of them:
-  1. Which note first contained the core idea of your solution? (Not after a give-up.)
-  2. Which conjectures (notes with a confidence) were correct or incorrect? `1- 3+` marks
-     note 1 incorrect and note 3 correct. An idea you dropped or never checked can stay ungraded.
-  3. What could you have noticed or asked yourself earlier? After a give-up: what was blocking
-     your progress?
+1. After a solve, identify the first note with the core idea.
+2. Grade conjectures with confidence scores. For example, `1- 3+` marks note 1 wrong
+   and note 3 correct. Leave unchecked ideas ungraded.
+3. Record a lesson or what blocked you.
 
-Run `gitgud done` again to change your answers: Enter keeps an answer, `-` clears it, and `2?`
-ungrades note 2. The questions only appear in a terminal. Without `--notes`, nothing else changes.
+Press Enter to skip. Run `gitgud done` again to revise your answers. Enter keeps an
+answer, `-` clears it and `2?` removes the grade from note 2.
 
 ### The report
 
@@ -405,13 +309,13 @@ command. Notes don't affect `--smart`.
 
 ## Native Codeforces mashups
 
-After [getting started](#getting-started) and the one-time setup below, the usual loop is
+gitgud picks unseen problems and opens the native Codeforces editor. The default
+`trio` contest has three problems and lasts 105 minutes. Codeforces handles the
+timer, judging and standings. Your individual practice session stays separate.
 
-```bash
-gitgud mashup
-# Confirm creation, start a virtual participation on Codeforces and compete there.
-gitgud mashup report
-```
+After [browser setup](#one-time-browser-setup), run `gitgud mashup`. Confirm creation
+in the browser and start a timed participation. Afterward, run `gitgud mashup report`
+with [API access](#optional-api-setup-for-results).
 
 ### One-time browser setup
 
@@ -425,18 +329,14 @@ gitgud mashup report
    [Create Mashup Contest](https://codeforces.com/mashup/new) page under **Gym → Mashups**.
    The **Import gitgud mashup** button on a blank form confirms the userscript is active.
 
-The CLI saves your selection before opening a tab. The script reads a versioned Base64url
-fragment and removes it from the address bar. It fills the name and duration in minutes, adds
-problems one by one and checks each original link and assigned letter under a spoiler cover.
-Click **Create mashup on Codeforces** once the count and duration look right. The native
-[creation form](https://codeforces.com/blog/entry/10099?locale=en) accepts problems before
-creation. The script never edits an existing Gym, shares a contest, handles passwords or submits code.
+gitgud saves the selection before opening the browser. Behind a spoiler cover, the
+userscript fills the name and duration and verifies each problem and letter.
+Check the count and duration, then click **Create mashup on Codeforces**.
 
-In Gym, disable manager mode if necessary and use Codeforces' virtual participation or a
-scheduled live contest. **Only the native start counts.** Generation and setup take no contest
-time. The script tries to cover the problem table on the first matching Gym landing page.
-Registration, the contest clock, judging and standings all stay on Codeforces. Avoid opening
-the problem list before starting. Browser redirects or other extensions can defeat the cover.
+In Gym, turn off manager mode if needed and start a virtual participation or join
+a scheduled contest. **Only the Codeforces start counts.** Avoid the problem list until
+then, since redirects or extensions can interrupt the cover. The script never edits
+existing contests, shares them, handles passwords or submits solutions.
 
 ### Optional API setup for results
 
@@ -582,35 +482,15 @@ gitgud mashup attach 123456                # example native Gym ID
 
 ### Stats
 
-```console
-$ gitgud stats
-Training stats:
-  sessions: 12; solved: 8; given up: 2; replaced: 1; active: 1
-  completion rate: 73% of closed sessions
-  time to AC you reported (8 of 8 solves): median 47m 30s; average 49m 22s; fastest 25m 0s
-  time open until AC: median 51m 30s; average 1h 7m; fastest 25m 0s
-  how solves felt (8 of 8 reported): easy 1, ok 3, hard 4
-  Time open runs from suggestion to first AC, including breaks; report your actual working time with `gitgud done TIME`.
-  Recent sessions:
-    1951D: active | 1m 0s open | submissions=0
-    1858D: solved | 55m 0s reported (58m 0s open) | submissions=2 | felt hard
-    2267E: solved | 50m 0s reported (55m 0s open) | submissions=1 | felt hard
-    1783D: given_up | 1h 30m reported (1h 30m open) | submissions=1
-    ...
-```
+| Command | What it covers |
+|---|---|
+| `gitgud stats` | Practice sessions, completion rate, difficulty feedback and solve times |
+| `gitgud solved` | All Codeforces solves by year, month and rating, counting shared problems once |
 
-- `gitgud stats` covers the problems gitgud gave you. It shows two times: the time you reported
-  with `gitgud done`, and the time open, from suggestion to first Accepted **including breaks**,
-  which is always measured.
-- `gitgud solved` counts every problem you've solved on Codeforces, by year, month and rating.
-  Problems shared between divisions are counted once.
-- Both take `--days N` to look at the last N days only.
-- With [profiles](#profiles), `gitgud stats` adds up every session, so the totals and median
-  times mix the profiles: one 1800 and one 2500 problem make a median that fits neither. Each
-  recent session shows the profile that picked it (`| profile speed`), and
-  `gitgud notes --format csv` has a `profile` column to filter by (it lists the attempts you
-  took notes on); the profile is also saved with each session in `solved_cache.json`.
-  `--smart` already only learns from your current rating range.
+Both accept `--days N`. Stats separate reported work from time open **including breaks**.
+
+Totals combine [profiles](#profiles). Each recent session shows its profile.
+To filter attempts with notes by profile, export `gitgud notes --format csv`.
 
 ### Virtual contest reports
 
@@ -648,6 +528,7 @@ The command always comes first: `gitgud done 40m --no-progress`, not
 | Command | Effect |
 |---|---|
 | `gitgud` | Shows your current problem, or picks a new one if you have none. |
+| `gitgud config` | Opens your [defaults and profiles](#getting-started) in your editor. |
 | `gitgud done [TIME] [FEEL]` | Reports on the problem you solved, see [Reporting a solve](#reporting-a-solve). |
 | `gitgud give-up [TIME]` | Closes the current problem as a give-up, optionally with the time you worked on it. |
 | `gitgud skip` | Drops the current problem without counting it as a give-up. |
@@ -664,7 +545,7 @@ The command always comes first: `gitgud done 40m --no-progress`, not
 
 ### Options
 
-Every command accepts these, so any of them can go in your config file:
+Every command except `gitgud config` accepts these options. You can save any of them in your config file.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -694,6 +575,7 @@ These only work with the commands listed, so they can't go in the config file:
 
 | Option | Commands | Meaning |
 |---|---|---|
+| `--show`, `--path` | `config` | Print the file contents or its path without opening an editor |
 | `--days N` | `stats`, `solved`, `notes` | Only the last N days (default: all) |
 | `--format markdown\|csv` | `notes` | Report format (default: Markdown) |
 | `--max-break MIN` | `notes` | Leave solves whose time open exceeds the reported time by more than MIN minutes out of the timing statistics (default: 5) |

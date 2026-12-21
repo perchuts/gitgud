@@ -138,6 +138,9 @@ def later_submissions(record, submissions, handle, end):
 
 
 def analyze(record, standings, submissions, handle, now):
+    """The saved report of one participation. "finished" means that the result can't change: the
+    time is over, or every problem is solved and judged before that (nothing is left to do, so
+    the report is final and resubmit / benchmark / details don't wait for the clock)."""
     contest = standings["contest"]
     duration = contest["durationSeconds"]
     personal = [s for s in submissions if participant(s.get("author", {})) == handle]
@@ -170,6 +173,7 @@ def analyze(record, standings, submissions, handle, now):
         pending |= summary["pending"] or result.get("type") == "PRELIMINARY" or incomplete
         problems[letter] = {**summary, "solved": solved, "incomplete": incomplete, "rejected": rejected,
                             "unsuccessful": unsuccessful, "points": result.get("points")}
+    all_solved = not pending and all(p["solved"] for p in problems.values())
     participants = []
     for other in standings["rows"]:
         other_handle = participant(other["party"])
@@ -177,7 +181,7 @@ def analyze(record, standings, submissions, handle, now):
             continue
         participants.append({"handle": other_handle, "mode": other["party"]["participantType"],
                              "score": other["points"], "rank": other.get("rank"), "penalty": other.get("penalty")})
-    return {"started_at": start, "duration_seconds": duration, "finished": now >= start + duration,
+    return {"started_at": start, "duration_seconds": duration, "finished": all_solved or now >= start + duration,
             "synced_at": now, "mode": mode, "handle": handle, "score": row["points"],
             "penalty": row.get("penalty"), "problems": problems, "pending": pending,
             "submissions": events, "participants": participants,
@@ -348,6 +352,8 @@ def document(record, report, entries, later, show_details=False, show_topics=Fal
     solves = sorted((p["solved_at"], letter) for letter, p in problems.items()
                     if p["solved"] and p["solved_at"] is not None)
     state = "finished" if report["finished"] else "in progress"
+    if report["finished"] and not report["pending"] and count == len(problems) == len(solves):
+        state += f", all solved with {elapsed(end - solves[-1][0])} left"
     if report["pending"]:
         state += ", provisional (judging or standings pending, run the report again)"
     gym = record["contest_id"]

@@ -467,7 +467,9 @@ left unsolved and untouched letters. These timestamps can't tell how long you sp
 Practice and manager submissions stay out of the result; work after the end goes to
 [Upsolves](#upsolves). A live or pending report refreshes next time. A final one is saved and
 reused without contacting Codeforces until you pass `--refresh`. Review any private notes before
-sharing the Markdown. After the clock ends, `report --show-details` adds original problem codes
+sharing the Markdown. The contest counts as finished when the clock ends, or as soon as you have
+solved every problem and judging is done: run `gitgud mashup report` right away, without waiting
+for the remaining time. Once it is finished, `report --show-details` adds original problem codes
 (links in Markdown), ratings and solver counts when known. Use `--show-topics` to include tags.
 The default report only uses mashup letters.
 

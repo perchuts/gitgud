@@ -872,7 +872,7 @@ def mashup_practice(args, history, sync):
 
 def resubmit(args, history, record, report):
     if not report["finished"] or report["pending"]:
-        raise RuntimeError("wait for the contest and judging to finish before resubmitting")
+        raise RuntimeError("wait for the contest to finish (or solve every problem) and for judging before resubmitting")
     # Today's public ACs decide what is missing, so the public history is always synced here.
     tracker = mashup_practice(args, history, lambda _: True)
     links = mashup_report.resubmission_links(record, tracker)
@@ -949,7 +949,7 @@ def run_mashup(args, history):
             record, report, notebook.mashup_notes(manifest["id"]), later, args.show_details, args.show_topics, terminal))
         if args.benchmark:
             if not report["finished"] or report["pending"]:
-                raise RuntimeError("benchmarking is available after the contest and judging finish")
+                raise RuntimeError("benchmarking is available once the contest finishes (or every problem is solved) and judging ends")
             data = virtual.ContestData(os.path.dirname(USER_CACHE), get_json, not args.no_progress)
             print()
             show_report(args, lambda terminal: mashup_report.benchmark(manifest, report, handle,

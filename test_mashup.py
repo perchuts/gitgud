@@ -572,6 +572,33 @@ gitgud.main()
         self.run_mashup("report", "--refresh")
         self.assertEqual(self.api.call_count, 2)
 
+    def test_solving_everything_finishes_the_mashup_before_the_clock(self):
+        self.prepare_native()
+        self.now = START + 2700  # an hour left
+        self.native = [s for s in self.native if s["id"] <= 60]
+        self.native[:0] = [self.event(66, "D", 2600, "TESTING"), self.event(65, "B", 1800)]
+        own = self.standings["rows"][0]
+        own["points"], own["problemResults"][1] = 3, result(1, 1800, 1)
+        self.run_mashup("report")
+        self.assertFalse(self.saved_report()["finished"], "D is still being judged")
+        with self.assertRaisesRegex(SystemExit, "solve every problem"):
+            self.run_mashup("resubmit")
+
+        self.native[0]["verdict"] = "OK"
+        own["points"], own["problemResults"][3] = 4, result(1, 2600)
+        output = self.run_mashup("report")
+        self.assertTrue(self.saved_report()["finished"])
+        self.assertIn("finished, all solved with 1:01:40 left", output)
+        self.assertIn("Solved 4/4", output)
+        self.assertNotIn("Upsolves", output)
+        self.assert_blind(output)
+        self.assertIn("finished", self.run_mashup("status"))
+        self.assertIn("solvers 998877", self.run_mashup("report", "--show-details"))
+        self.assertIn("Accepted solution", self.run_mashup("resubmit"))
+        self.api.reset_mock()
+        self.assertEqual(self.run_mashup("report"), output)
+        self.api.assert_not_called()
+
     def test_official_start_fallback_native_duration_and_paginated_submissions(self):
         self.prepare_native()
         self.standings["contest"].update(startTimeSeconds=START, durationSeconds=500)

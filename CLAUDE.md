@@ -102,6 +102,8 @@ passed into gitgud_virtual (not imported) so tests can mock it.
 - Mashups never close individual sessions. The public cache retains raw submissions. After sync
   `apply_history` builds `tracker.submissions` in original problem coordinates, merging private
   submissions by ID. Native attempts feed --smart, never the public VC performance estimator.
+  A mashup report is `finished` when its time is over or, earlier, when every problem is solved with
+  nothing pending (`analyze`); use that flag, not the clock, to unlock final-only features.
   Only `mashup report --benchmark` reads original standings and rating changes for mashups.
 - Upsolves (`upsolves()`): after the participation ends, on a letter it left unsolved, in the Gym
   or on the original (either division). They never change the saved result, score or contest

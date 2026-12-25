@@ -359,10 +359,13 @@ gitgud saves the selection before opening the browser. Behind a spoiler cover, t
 userscript fills the name and duration and verifies each problem and letter.
 Check the count and duration, then click **Create mashup on Codeforces**.
 
-In Gym, turn off manager mode if needed and start a virtual participation or join
-a scheduled contest. **Only the Codeforces start counts.** Avoid the problem list until
-then, since redirects or extensions can interrupt the cover. The script never edits
-existing contests, shares them, handles passwords or submits solutions.
+The userscript then turns off manager mode in the new contest and opens its virtual
+participation page, still under the cover. Choose the start there, or join a scheduled
+contest. **Only the Codeforces start counts.** If Codeforces doesn't leave manager mode, you
+stay on the Gym page with the problems covered: turn it off and start from there. Avoid the
+problem list until then, since redirects or extensions can interrupt the cover. The script
+never registers you, edits existing contests, shares them, handles passwords or submits
+solutions.
 
 ### Optional API setup for results
 
@@ -435,8 +438,9 @@ changes that history. Use `gitgud mashup open` to recover exactly the same selec
 For a shared mashup, `--handles` adds people to your configured handle. gitgud checks everyone's
 available submission history and local exposure records. It can't see private practice on
 someone else's computer. Create the contest **once** and [add it to your Codeforces group](https://codeforces.com/blog/entry/120346?locale=en)
-or use native invitations. Each participant can import the same manifest for their own report
-and attach the contest they entered. Their API key needs access to that contest.
+or use native invitations. If that needs manager mode, turn it back on from the contest's Gym page.
+Each participant can import the same manifest for their own report and attach the contest they
+entered. Their API key needs access to that contest.
 
 ### Notes, reports and public ACs
 
@@ -736,13 +740,15 @@ NODE_PATH="$test_dir/node_modules" CHROME=/usr/bin/google-chrome node --test use
 
 The fixture models the [desktop editor](https://codeforces.com/blog/entry/120346?locale=en)
 and its [native controls](https://github.com/7oSkaaa/Codeforces-Sheet-Generator/blob/e4b6edb2e7f70d7f3ebf924a685ae454c885f8e8/Sheet_Generator.py).
-It can't verify current authenticated markup, row links, the creation redirect or private API
-access. To check those with an eligible account, use a disposable practice selection.
+It can't verify current authenticated markup, row links, the creation redirect, the manager mode
+control or private API access. To check those with an eligible account, use a disposable practice
+selection.
 Run `gitgud mashup`, confirm that the cover shows three verified problems and 105 minutes,
 reload before confirming and check that no duplicate rows appear. For an independent check,
 use `gitgud mashup manual` and compare the links and letters in the editor (this reveals them).
-Confirm creation only when ready. Check the Gym ID, native duration and order, start a virtual
-participation, and compare `gitgud mashup report` with the final standings and submission times.
+Confirm creation only when ready. Check that the virtual participation page opens by itself with
+manager mode off, then the Gym ID, native duration and order. Start the participation and compare
+`gitgud mashup report` with the final standings and submission times.
 
 ## License
 

@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         gitgud · Codeforces mashups
 // @namespace    https://github.com/perchuts/gitgud
-// @version      1.0.0
-// @description  Fill a new native mashup under a spoiler cover. You confirm creation.
+// @version      1.1.0
+// @description  Fill a new native mashup under a spoiler cover. You confirm creation, then it opens the virtual start page.
 // @match        https://codeforces.com/mashup/new*
 // @include      /^https:\/\/codeforces\.com\/gym\/\d+\/?(?:[?#].*)?$/
+// @include      /^https:\/\/codeforces\.com\/gymRegistration\/\d+(?:[\/?#].*)?$/
 // @run-at       document-start
 // @noframes
 // @grant        none
@@ -20,10 +21,14 @@
     const MAX_BYTES = 16384;
     const MAX_AGE = 60 * 60 * 1000; // Same tab only. Reopen or import after a long interruption.
     const WAIT_MS = 20000;
+    const START_AGE = 2 * 60 * 1000; // Never redirect a Gym page opened long after creation.
+    const START_VISITS = 2; // Codeforces can answer the first visit by only leaving manager mode.
     const FRAME = "._MashupContestEditFrame_frame";
     const creating = location.pathname === CREATOR;
     const gym = /^\/gym\/(\d+)\/?$/.exec(location.pathname);
-    if (location.origin !== "https://codeforces.com" || (!creating && !gym) || window.top !== window) return;
+    const registration = /^\/gymRegistration\/\d+(?:\/|$)/.test(location.pathname);
+    if (location.origin !== "https://codeforces.com" || (!creating && !gym && !registration) ||
+        window.top !== window) return;
 
     function fields(value, keys) {
         return value && typeof value === "object" && !Array.isArray(value) &&
@@ -60,14 +65,17 @@
         return validate(JSON.parse(text));
     }
 
-    function remember(m, stage) {
-        sessionStorage.setItem(STORAGE, JSON.stringify({m, stage, at: Date.now()}));
+    // Stages: editing -> submitted (creation confirmed) -> starting (on the way to the start page,
+    // with the Gym ID, whether manager mode was already clicked and the visits so far).
+    function remember(m, stage, progress = {}) {
+        sessionStorage.setItem(STORAGE, JSON.stringify({m, stage, at: Date.now(), ...progress}));
     }
 
     function restore() {
         try {
             const state = JSON.parse(sessionStorage.getItem(STORAGE));
-            if (state && Date.now() - state.at < MAX_AGE && ["editing", "submitted"].includes(state.stage)) {
+            const age = state?.stage === "starting" ? START_AGE : MAX_AGE;
+            if (state && Date.now() - state.at < age && ["editing", "submitted", "starting"].includes(state.stage)) {
                 validate(state.m);
                 return state;
             }
@@ -338,26 +346,72 @@
         frame.prepend(label, file);
     }
 
+    // Match the visible label only: the native markup of this control isn't documented.
+    function managerSwitch() {
+        return Array.from(document.querySelectorAll("a, button, input")).find(element =>
+            /^\W*disable manager mode\W*$/i.test(element.value || element.textContent));
+    }
+
+    // The way out when the start page can't be reached: the native Gym page without its problems.
+    function coverProblems() {
+        forget();
+        curtain.textContent = "table.problems { visibility:hidden !important; }";
+        cover.style.cssText = "position:fixed;bottom:0;left:0;right:0;z-index:2147483647;background:#edf5ff;" +
+            "color:#183757;display:grid;place-items:center;text-align:center;font:14px system-ui";
+        panel.style.padding = "0.3rem";
+        show("Gym " + gym[1] + " · Problems covered on this page. Turn off manager mode if needed and start a" +
+            " native participation. If needed, run gitgud mashup attach " + gym[1] + ".");
+    }
+
+    // The creator lands in manager mode, which shows the problems and blocks a participation.
+    // Leave it with the native control, then open the page where the user picks the start.
+    // Either step can come back here through a reload or a redirect, so the progress is saved
+    // before each one: the control is clicked once and the visits are bounded.
+    async function openStart(m, {clicked = false, visits = 0}) {
+        try {
+            const control = managerSwitch();
+            if (control && !clicked) {
+                show("Turning off manager mode…");
+                clicked = true;
+                remember(m, "starting", {gym: gym[1], clicked, visits});
+                control.click();
+                // A reload resumes from the saved progress. This only matters without one.
+                await until(() => !managerSwitch(), "").catch(() => {});
+            }
+            if (cancelled) return;
+            if (visits >= START_VISITS) return coverProblems();
+            show("Opening the virtual participation page…");
+            remember(m, "starting", {gym: gym[1], clicked, visits: visits + 1});
+            // Keep the Gym page, which can list the problems, out of the Back button.
+            location.replace("/gymRegistration/" + gym[1] + "/virtual/true");
+        } catch {
+            if (!cancelled) coverProblems();
+        }
+    }
+
     // The direct creator accepts all problems before the confirmation. Never write to a Gym
-    // editor. Mask only the first matching destination, leaving registration and the timer native.
+    // editor. After creation only leave manager mode and open the registration page. The start
+    // time, the registration itself and the timer stay native.
     const previous = restore();
+    if (registration) {
+        // Arrived (a redirect wouldn't run this). Registering must lead to an untouched contest.
+        if (previous?.stage === "starting") forget();
+        return;
+    }
     if (gym) {
-        if (previous?.stage !== "submitted") return;
+        const starting = previous?.stage === "starting" && previous.gym === gym[1];
+        if (!starting && previous?.stage !== "submitted") return;
         whenRoot(() => {
             hide();
+            show("Opening the new contest…");
             ready(() => {
                 if (cancelled) return;
-                if (!document.body.textContent.includes(previous.m.name) && !document.title.includes(previous.m.name)) {
+                if (!starting && !document.body.textContent.includes(previous.m.name) &&
+                    !document.title.includes(previous.m.name)) {
                     removeCover();
                     return;
                 }
-                forget();
-                curtain.textContent = "table.problems { visibility:hidden !important; }";
-                cover.style.cssText = "position:fixed;bottom:0;left:0;right:0;z-index:2147483647;background:#edf5ff;" +
-                    "color:#183757;display:grid;place-items:center;text-align:center;font:14px system-ui";
-                panel.style.padding = "0.3rem";
-                show("Gym " + gym[1] + " · Problems covered on this page. Start a native participation." +
-                    " If needed, run gitgud mashup attach " + gym[1] + ".");
+                openStart(previous.m, starting ? previous : {});
             });
         });
         return;

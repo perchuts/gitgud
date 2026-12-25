@@ -66,7 +66,9 @@ document.querySelector("._MashupContestEditFrame_saveMashup").onsubmit = e => {
 
 let browser;
 before(async () => {
-    browser = await chromium.launch({executablePath: process.env.CHROME || "/usr/bin/google-chrome"});
+    // No name resolves, so a request that escapes the interception fails instead of leaving.
+    browser = await chromium.launch({executablePath: process.env.CHROME || "/usr/bin/google-chrome",
+        args: ["--host-resolver-rules=MAP * ~NOTFOUND"]});
 });
 after(() => browser?.close());
 
@@ -81,6 +83,7 @@ async function editor(t, address = url(), options = {}) {
         const target = new URL(route.request().url());
         if (target.origin !== "https://codeforces.com") return route.abort();
         const body = options.once || (target.pathname === "/mashup/new" ? form + (options.extra || "") :
+            target.pathname.startsWith("/gymRegistration/") ? registration :
             '<body><h1>' + manifest.name + '</h1><table class="problems"><tr><td>Hidden</td></tr></table>');
         delete options.once;
         return route.fulfill({contentType: "text/html", body});
@@ -112,10 +115,113 @@ test("fragment, asynchronous ordering, blind cover, trusted confirmation and Gym
     assert.deepEqual(await calls(page), [["121F1", "417C"], 0]);
     await confirm(page).click();
     assert.deepEqual(await calls(page), [["121F1", "417C"], 1]);
-    await page.goto("https://codeforces.com/gym/111111");
+    await page.goto(gym);
+    await page.waitForURL(start);
+    await page.getByRole("button", {name: "Register"}).waitFor();
+    assert.equal(await cover(page).count(), 0);
+});
+
+// How the native pages may leave manager mode. `serve` answers the Gym and registration pages
+// from `state`, which counts the clicks on the control and the visits to the registration page.
+const gym = "https://codeforces.com/gym/111111";
+const start = "https://codeforces.com/gymRegistration/111111/virtual/true";
+const problems = '<table class="problems"><tr><td>Hidden</td></tr></table>';
+const registration = '<body><form><button>Register</button></form>';
+const managed = control => "<body><h1>" + manifest.name + "</h1>" + control + problems;
+
+async function created(t, serve) {
+    const state = {manager: true, clicks: 0, visits: 0};
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    page.setDefaultTimeout(4000);
+    // page.route doesn't see the request that follows a redirect. Chrome's own interception does.
+    const chrome = await page.context().newCDPSession(page);
+    chrome.on("Fetch.requestPaused", ({requestId, request}) => {
+        const {origin, pathname} = new URL(request.url);
+        if (pathname === "/toggle") ++state.clicks;
+        if (pathname.startsWith("/gymRegistration/")) ++state.visits;
+        const reply = origin !== "https://codeforces.com" || pathname === "/favicon.ico" ? "" :
+            pathname === "/mashup/new" ? form : serve(pathname, state);
+        // The page may already be closing.
+        chrome.send("Fetch.fulfillRequest", {requestId, responseCode: reply.to ? 302 : 200,
+            responseHeaders: [reply.to ? {name: "Location", value: reply.to} :
+                {name: "Content-Type", value: "text/html; charset=utf-8"}],
+            body: Buffer.from(reply.to ? "" : reply).toString("base64")}).catch(() => {});
+    });
+    await chrome.send("Fetch.enable");
+    await page.addInitScript({path: path.join(__dirname, "gitgud-mashup.user.js")});
+    await page.goto(creator);
+    await page.evaluate(m => sessionStorage.setItem("gitgud.mashup.v1",
+        JSON.stringify({m, stage: "submitted", at: Date.now()})), manifest);
+    await page.goto(gym).catch(error => {
+        if (!/interrupted|ERR_ABORTED/.test(error.message)) throw error;  // The script moved on first.
+    });
+    return {page, state};
+}
+
+const pending = page => page.evaluate(() => sessionStorage.getItem("gitgud.mashup.v1"));
+
+for (const [kind, control] of [
+    ["form", '<form action="/toggle"><input type="submit" value="Disable manager mode"></form>'],
+    ["link", '<a href="/toggle">Disable manager mode</a>'],
+    ["in-page", `<button onclick="fetch('/toggle').then(() => this.textContent = 'Enable manager mode')">` +
+        'Disable manager mode</button>']
+]) {
+    test("a new contest leaves manager mode (" + kind + ") and opens the start page", async t => {
+        const {page, state} = await created(t, (path, state) => {
+            if (path === "/toggle") {
+                state.manager = false;
+                return {to: gym};
+            }
+            if (path.startsWith("/gymRegistration/")) return state.manager ? {to: gym} : registration;
+            return managed(state.manager ? control : "");
+        });
+        await page.waitForURL(start);
+        await page.getByRole("button", {name: "Register"}).waitFor();
+        assert.deepEqual(state, {manager: false, clicks: 1, visits: 1});
+        assert.equal(await cover(page).count(), 0);
+        assert.equal(await pending(page), null);
+        // Registering leads back to the Gym page, which must stay native from now on.
+        await page.goto(gym);
+        assert.equal(await cover(page).count(), 0);
+        assert.equal(await page.locator("table.problems").isVisible(), true);
+        assert.equal(page.url(), gym);
+    });
+}
+
+test("an unrecognized manager control still reaches the start page when Codeforces leaves the mode", async t => {
+    const {page, state} = await created(t, (path, state) => {
+        if (!path.startsWith("/gymRegistration/")) return managed("<b>Режим менеджера</b>");
+        if (!state.manager) return registration;
+        state.manager = false;
+        return {to: gym};
+    });
+    await page.getByRole("button", {name: "Register"}).waitFor();
+    assert.deepEqual(state, {manager: false, clicks: 0, visits: 2});
+});
+
+test("a manager mode that stays on ends on the covered Gym page without a loop", async t => {
+    const {page, state} = await created(t, path => path === "/gym/111111" ?
+        managed('<a href="/toggle">Disable manager mode</a>') : {to: gym});
+    await page.getByText("Problems covered on this page").waitFor();
+    assert.deepEqual(state, {manager: true, clicks: 1, visits: 2});
+    assert.equal(page.url(), gym);
     assert.equal(await page.locator("table.problems").isVisible(), false);
+    assert.equal(await page.getByText("Disable manager mode", {exact: true}).isVisible(), true);
+    assert.equal(await pending(page), null);
     await page.getByText("Stop and reveal page").click();
     assert.equal(await page.locator("table.problems").isVisible(), true);
+});
+
+test("an old or different pending start never redirects a Gym page", async t => {
+    const page = await editor(t, creator);
+    for (const [id, age] of [["111111", 3 * 60 * 1000], ["222222", 0]]) {
+        await page.evaluate(([m, id, age]) => sessionStorage.setItem("gitgud.mashup.v1",
+            JSON.stringify({m, stage: "starting", gym: id, visits: 1, at: Date.now() - age})), [manifest, id, age]);
+        await page.goto(gym);
+        assert.equal(await cover(page).count(), 0);
+        assert.equal(page.url(), gym);
+    }
 });
 
 test("manual JSON import and reload recover without a new selection", async t => {

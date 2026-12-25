@@ -120,7 +120,11 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   headers or leave out links: the terminal shows no URLs (except the problem link) and no Markdown
   syntax. Colors only on a terminal without NO_COLOR; piped text wraps only to an explicit COLUMNS.
 - No solution submission, login, sharing or automatic creation from the browser script. Its only
-  save click needs a trusted confirmation after verifying the native draft. Test with fixtures
+  save click needs a trusted confirmation after verifying the native draft. On the contest just
+  created (`openStart`) it also clicks "Disable manager mode" once and opens
+  `/gymRegistration/ID/virtual/true`; it never registers or picks the start. That trip is bounded
+  (`START_VISITS`, `START_AGE`), falls back to the covered Gym page, and is forgotten on arrival so
+  the running contest is never redirected. Test with fixtures
   and distinguish a local check from a test on an authenticated Codeforces account.
 - Divisions: `--divs` takes 1-4, educational, combined; each contest has one category
   (`round_categories`): Educational -> educational, open to both 1 and 2 (Div.1+2, Global,

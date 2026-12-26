@@ -70,9 +70,10 @@ gitgud_render.py     Documents (heading / para / fields / items / table / verbat
                      rendered as Markdown or as aligned, width-aware, sparingly colored terminal text.
 skills/gitgud/       Canonical portable Agent Skill (`SKILL.md` + `references/*.md`) for external AI agents.
 userscripts/gitgud-mashup.user.js      Tampermonkey companion for the native new mashup editor.
-userscripts/gitgud-statement.user.js   Tampermonkey companion for local problem statement capture.
+userscripts/gitgud-statement.user.js   Tampermonkey companion for local problem statement capture. It adds nothing to the
+                                       page until a key is pressed: Alt+G copies, Alt+Shift+G downloads.
 userscripts/test-mashup.cjs            Optional offline Chrome fixture tests (see README).
-userscripts/test-statement.cjs         Offline Node tests of the statement extractor.
+userscripts/test-statement.cjs         Offline Node tests of the statement extractor and its keys.
 test_mashup.py       End-to-end CLI tests with temporary files and mocked public/private APIs.
 test_gitgud.py       CLI-level behaviour (picking, filters, identity, config, caches, notes commands).
 test_training.py     Tracker sessions, --smart profile, virtual reports.

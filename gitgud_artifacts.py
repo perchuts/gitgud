@@ -1,7 +1,7 @@
 """Problem statements and solution files, kept locally so an agent never has to be handed them.
 
 Statements are captured from the page the user is viewing (userscripts/gitgud-statement.user.js
-downloads a JSON file or copies it to the clipboard) and cached in `statements/`: gitgud never guesses
+copies it to the clipboard or downloads a JSON file) and cached in `statements/`: gitgud never guesses
 a statement from a problem's ID or title, and says plainly when it has none. A blind mashup's
 statement is looked up under its Gym or mashup letter only, never under the original problem, so
 reading it can't reveal what the problem was before the user has solved it.

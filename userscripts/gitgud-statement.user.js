@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         gitgud · Codeforces statements
 // @namespace    https://github.com/perchuts/gitgud
-// @version      1.0.0
-// @description  Save the statement of the problem page you are viewing for gitgud: a local file or the clipboard.
+// @version      1.1.0
+// @description  Alt+G copies the statement of the problem page you are viewing for gitgud. Shows nothing until then.
 // @match        https://codeforces.com/contest/*/problem/*
 // @match        https://codeforces.com/problemset/problem/*/*
 // @match        https://codeforces.com/gym/*/problem/*
@@ -13,16 +13,18 @@
 // ==/UserScript==
 
 // Reads only what the page shows inside `.problem-statement` (never the sidebar, which has tags and
-// ratings), writes nothing to Codeforces and sends nothing anywhere: the statement leaves the page as
-// a file the browser downloads (`gitgud statement import` reads it) or as text on the clipboard
-// (`gitgud statement save -`). The extractor only uses childNodes / nodeType / tagName /
-// getAttribute / nodeValue, so test-statement.cjs can run it on a small DOM, without a browser.
+// ratings), writes nothing to Codeforces and sends nothing anywhere. It adds nothing to the page until
+// a key is pressed: Alt+G puts the statement on the clipboard (`gitgud statement save --clipboard` reads
+// it) and Alt+Shift+G downloads it as a file (`gitgud statement import`, --statement-inbox). The extractor
+// only uses childNodes / nodeType / tagName / getAttribute / nodeValue, so test-statement.cjs can run it
+// on a small DOM, without a browser.
 
 (() => {
     "use strict";
 
     const ELEMENT = 1, TEXT = 3;
     const FORMAT = 1;
+    const NOTE_MS = 1500;  // how long the answer to the key stays on the page
     const MATH_CLASSES = ["MathJax", "MathJax_Preview", "MathJax_Display", "MathJax_Processing", "MJX_Assistive_MathML"];
     const SECTIONS = ["input-specification", "output-specification", "sample-tests", "note"];
 
@@ -207,49 +209,40 @@
         return extract(document, location.pathname, location.origin + location.pathname, Math.floor(Date.now() / 1000));
     }
 
-    function save() {
-        const result = capture();
+    function download(result) {
         const link = document.createElement("a");
         link.href = URL.createObjectURL(new Blob([JSON.stringify(result, null, 2)], {type: "application/json"}));
         link.download = filename(result);
-        document.body.append(link);
         link.click();
-        link.remove();
         setTimeout(() => URL.revokeObjectURL(link.href), 10000);
-        return result;
     }
 
-    function status(bar, message) {
-        bar.querySelector("span").textContent = message;
+    // The only thing ever shown: a short answer to the key, which goes away by itself and can't be clicked.
+    let note = null;
+    function tell(message) {
+        if (note) note.remove();
+        const shown = note = document.createElement("div");
+        shown.textContent = message;
+        shown.setAttribute("role", "status");
+        shown.style.cssText = "position:fixed;right:12px;bottom:12px;z-index:9999;pointer-events:none;padding:4px 8px;" +
+            "border-radius:4px;background:#333;color:#fff;opacity:.8;font:12px system-ui";
+        document.body.append(shown);
+        setTimeout(() => shown.remove(), NOTE_MS);
     }
 
-    function button(label, handler) {
-        const element = document.createElement("button");
-        element.type = "button";
-        element.textContent = label;
-        element.style.cssText = "font:12px system-ui;margin-left:6px;padding:3px 8px;cursor:pointer";
-        element.addEventListener("click", handler);
-        return element;
-    }
-
-    const bar = document.createElement("div");
-    bar.style.cssText = "position:fixed;right:8px;bottom:8px;z-index:9999;background:#f7f9fb;border:1px solid #bbc8d4;" +
-        "border-radius:5px;padding:4px 8px;font:12px system-ui;color:#183757";
-    bar.append("gitgud ", document.createElement("span"),
-        button("Save (Alt+G)", () => { const r = save(); status(bar, r.warnings.length ? r.warnings.length + " warning(s)" : "saved"); }),
-        button("Copy", async () => {
-            const r = capture();
-            try {
-                await navigator.clipboard.writeText(JSON.stringify(r));
-                status(bar, r.warnings.length ? "copied, " + r.warnings.length + " warning(s)" : "copied");
-            } catch { status(bar, "the clipboard was refused"); }
-        }));
-    document.body.append(bar);
-    document.addEventListener("keydown", event => {
-        if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === "KeyG") {
-            event.preventDefault();
-            const r = save();
-            status(bar, r.warnings.length ? r.warnings.length + " warning(s)" : "saved");
+    document.addEventListener("keydown", async event => {
+        if (!event.altKey || event.ctrlKey || event.metaKey || event.repeat || event.code !== "KeyG") return;
+        event.preventDefault();
+        const result = capture();
+        if (!result.statement_markdown) return tell("gitgud: no statement on this page");
+        const partial = result.flags.incomplete ? ", but it is incomplete" : "";
+        if (event.shiftKey) {
+            download(result);
+            return tell("gitgud: statement saved" + partial);
         }
+        try {
+            await navigator.clipboard.writeText(JSON.stringify(result));
+            tell("gitgud: statement copied" + partial);
+        } catch { tell("gitgud: the browser refused the clipboard (Alt+Shift+G saves a file)"); }
     });
 })();

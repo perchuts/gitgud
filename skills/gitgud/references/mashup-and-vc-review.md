@@ -4,7 +4,7 @@
 
 - If the user says they just finished a mashup or upsolved a problem, **always refresh first**. For a review, also leave out earlier interpretations until you have your own reading (section 4):
   ```bash
-  gitgud digest --mashup latest-finished --refresh --no-coaching --format json
+  gitgud digest --mashup latest-finished --refresh --no-coaching --include-statement --include-code --format json
   ```
 - If `latest_generated != latest_finished`, check `mashups.pointers` (from `gitgud digest --format json`) so you don't accidentally review an older mashup while a newer one is unattached or still awaiting sync.
 - For a virtual contest: `gitgud digest --vc CONTEST_ID --no-coaching --format json` (if missing, run `gitgud vc CONTEST_ID` first).
@@ -12,6 +12,16 @@
   ```bash
   gitgud digest --mashup upsolving --problem D --refresh --include-statement --include-code --format json
   ```
+
+### What you can judge without the statement
+
+`--include-statement` and `--include-code` load whatever is saved; `statement: null` and `freshness.unavailable` say what isn't.
+
+- **Without them** you can still review the process: time per problem, order, switches, rejections, hints, benchmarks.
+- **With them** you can review the solving: whether the idea was right, which observation was missing, why a submission failed.
+- Never explain a mistake, or name a missing idea, on a problem whose statement you haven't read, even if you recognize its title. Say what you can't judge.
+- Ask for a statement only for the one or two letters where the reasoning matters, not for all of them, and only after the process review shows which ones. The same goes for code.
+- In a virtual contest, load them per problem: `gitgud digest --problem 1975D --include-statement --include-code --no-coaching --format json`.
 
 ## 2. Preserve Spoilers on Unsolved Problems
 

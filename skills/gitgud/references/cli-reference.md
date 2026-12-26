@@ -197,6 +197,6 @@ gitgud code list --format json
 
 1. **Stale results / missing recent contest:** rerun with `--refresh`.
 2. **Unattached mashup:** check `gitgud mashup status --refresh` or ask user for Gym ID (`gitgud mashup attach CONTEST_ID`).
-3. **Missing statement (exit 3):** run `gitgud statement import` if `--statement-inbox` is set; otherwise ask user to hit `Alt+G` on the problem page or run `gitgud statement save --clipboard`.
+3. **Missing statement (exit 3):** run `gitgud statement import` if `--statement-inbox` is set; otherwise ask the user to paste it (store it with `gitgud statement save --stdin`), or to press `Alt+G` on the problem page if they use the userscript and then run `gitgud statement save --clipboard`.
 4. **Missing code (exit 3):** ask which file holds the solution (`gitgud code link FILE`); if `current.may_belong_to_another_problem` is true, read `snapshots` instead of `current`.
 5. **Exit 4 (API/network/auth):** report the exact error and offer to continue on cached data (`--offline`).

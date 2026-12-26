@@ -8,7 +8,7 @@
   `gitgud digest --mashup latest --problem D --include-statement --include-code --format json`
   (Use `upsolving` or the explicit mashup ID as appropriate; pass `--refresh` if the user mentions new submissions.)
 - Coaching memory isn't needed to give a hint or debug a solution: judge the reasoning in front of you, not a habit someone recorded. Add `--no-coaching` to leave it out.
-- **Never guess a problem statement from its ID or title.** If `statement` is `null`, check `gitgud statement import` (if inbox is configured) or ask the user to capture it (`Alt+G` in the browser or paste it).
+- **Never guess a problem statement from its ID or title.** If `statement` is `null`, check `gitgud statement import` (if inbox is configured) or ask the user for it. Pasting it into the chat is enough. If they use the userscript, `Alt+G` on the problem page copies it, and `gitgud statement save --clipboard` stores it for later conversations. Run that only once they say they copied it: it saves whatever the clipboard holds.
 - **Inspect `code` provenance carefully:**
   - `submission_content_verified` is always `false`. Never assume a local file matches a specific Codeforces submission unless the user confirms.
   - Check `code.current.warnings` and `may_belong_to_another_problem`: if `sol.cpp` is shared across problems, confirm the file actually belongs to this problem or inspect the relevant snapshot in `code.snapshots`. When `code.current.text` is `null`, the contents were left out for that reason; `gitgud code link FILE` says that the file is this problem's again.

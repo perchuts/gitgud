@@ -776,15 +776,18 @@ states (`independent`, `no_recorded_assistance`, `assisted`, `unknown`).
 
 Install [userscripts/gitgud-statement.user.js](userscripts/gitgud-statement.user.js) in Tampermonkey
 to capture problem statements (regular Codeforces and blind Gym mashup pages, preserving MathJax
-TeX and flagging images or interactive problems without reading sidebar ratings/tags). Press
-**Alt+G** (or click **Save**) to save `gitgud-statement-*.json` to your downloads folder, and add
-`--statement-inbox ~/Downloads` in `gitgud config` for automatic local ingestion—no background server
-required.
+TeX and flagging images or interactive problems without reading sidebar ratings/tags). It is optional:
+only hints and debugging need the statement, and pasting it to your agent works, too.
+
+The script shows nothing on the page. **Alt+G** copies the statement to the clipboard, where
+`gitgud statement save --clipboard` (or your agent) reads it, and a note confirms it for a moment. If you
+prefer files, **Alt+Shift+G** downloads `gitgud-statement-*.json`, and `--statement-inbox ~/Downloads` in
+`gitgud config` picks them up by itself.
 
 ```bash
 gitgud statement show                                   # show cached statement for active problem
-gitgud statement import ~/Downloads                     # ingest captured statement JSONs
-gitgud statement save --clipboard                       # or --file PATH / --stdin
+gitgud statement save --clipboard                       # after Alt+G; or --file PATH / --stdin
+gitgud statement import ~/Downloads                     # ingest downloaded statement JSONs
 gitgud code link ~/cp/1817C.cpp                         # associate file & take initial snapshot
 gitgud code snapshot --label rejected --submission-id 123456
 gitgud code show                                        # current file + snapshots (flags sol.cpp reuse)

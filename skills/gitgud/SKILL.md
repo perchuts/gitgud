@@ -40,7 +40,7 @@ Do not assume the current working directory is the `gitgud` repository, and neve
 - Use default cached mode (or `--offline`) when reading already-synced history, taking/checking local notes mid-solve, or recovering when offline.
 - When data is missing or stale, diagnose *why* before asking the user to paste anything:
   - Missing local record (exit `3`) vs stale cache (`freshness.stale_warnings`) vs un-synced Codeforces result (retry with `--refresh`).
-  - Missing statement (`statement: null` in digest) → check if `--statement-inbox` has a capture (`gitgud statement import`), else ask the user to press `Alt+G` on the problem page or paste/save it. **Never guess a problem statement from its ID or title.**
+  - Missing statement (`statement: null` in digest) → check if `--statement-inbox` has a capture (`gitgud statement import`), else ask the user to paste it, or to press `Alt+G` on the problem page if they use the userscript: that copies it, and once they say so `gitgud statement save --clipboard` stores it. **Never guess a problem statement from its ID or title.**
   - Missing or reused source code → check `code.snapshots` and `code.current.warnings` (`sol.cpp` reuse!).
   - Network/API/auth failure (exit `4`) or sandbox restriction → state the exact failure and fall back to cached data if helpful.
   - A mashup that couldn't be synced doesn't fail the digest: read `freshness.unavailable` (`mashup_sync:ID`) and say that the results shown are the saved ones.
@@ -66,7 +66,7 @@ Load only the reference document needed for the current request:
 
 | User intent | First command(s) | Load reference |
 |---|---|---|
-| Review a just-finished mashup or VC | `gitgud digest --mashup latest-finished --refresh --no-coaching --format json` (or `gitgud digest --vc CONTEST_ID --no-coaching --format json`), then `gitgud coach --format json` | [references/mashup-and-vc-review.md](references/mashup-and-vc-review.md) |
+| Review a just-finished mashup or VC | `gitgud digest --mashup latest-finished --refresh --no-coaching --include-statement --include-code --format json` (or `gitgud digest --vc CONTEST_ID --no-coaching --format json`), then `gitgud coach --format json` | [references/mashup-and-vc-review.md](references/mashup-and-vc-review.md) |
 | Check a specific mashup problem / upsolve | `gitgud digest --mashup upsolving --problem D --refresh --include-statement --include-code --format json` | [references/mashup-and-vc-review.md](references/mashup-and-vc-review.md) |
 | Stuck on active problem / wants a hint | `gitgud digest --current --include-statement --include-code --format json` | [references/hints-and-debugging.md](references/hints-and-debugging.md) |
 | Validate approach / find counterexample / debug | `gitgud digest --current --include-statement --include-code --format json` (or `--mashup ... --problem L`) | [references/hints-and-debugging.md](references/hints-and-debugging.md) |

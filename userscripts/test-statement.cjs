@@ -1,8 +1,11 @@
 // Offline tests of the statement extractor in gitgud-statement.user.js. They need only Node: the
 // extractor reads childNodes / nodeType / tagName / getAttribute, so a tiny HTML parser stands in for
-// the browser. They check the extraction, not Codeforces' current markup or the download button.
+// the browser. They check the extraction and when the script touches the page, not Codeforces' current markup.
 const {test} = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
 const {extract, targetOf, filename} = require("./gitgud-statement.user.js");
 
 const VOID = new Set(["br", "img", "hr", "input", "meta", "link"]);
@@ -92,6 +95,66 @@ test("a problem page becomes Markdown with TeX, samples, limits and warnings", (
     assert.equal(capture.flags.incomplete, false);
     assert.equal(capture.flags.is_interactive, false);
     assert.equal(filename(capture), "gitgud-statement-problem-1817-C.json");
+});
+
+// The script as the browser runs it, on a page that records what is added to it, copied and downloaded.
+function visit(html, {clipboard = async () => {}} = {}) {
+    const seen = {shown: [], added: 0, copied: [], downloads: [], timers: []};
+    const root = parse(html);
+    let onKey;
+    const document = {
+        childNodes: root.childNodes, nodeType: 9,
+        body: {append: node => { seen.added++; seen.shown.push(node); }},
+        createElement: () => {
+            const node = {style: {}, setAttribute() {}, click: () => seen.downloads.push(node.download),
+                remove: () => { seen.shown = seen.shown.filter(n => n !== node); }};
+            return node;
+        },
+        addEventListener: (type, handler) => { assert.equal(type, "keydown"); onKey = handler; }
+    };
+    const context = {document, location: {pathname: "/contest/1817/problem/C", origin: "https://codeforces.com"}, Blob: class {},
+        URL: {createObjectURL: () => "blob:x", revokeObjectURL() {}}, setTimeout: f => seen.timers.push(f),
+        navigator: {clipboard: {writeText: async text => { await clipboard(); seen.copied.push(text); }}}};
+    context.window = context;
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, "gitgud-statement.user.js"), "utf8"), context);
+    seen.press = async keys => {
+        let prevented = false;
+        await onKey({altKey: true, code: "KeyG", preventDefault: () => { prevented = true; }, ...keys});
+        return prevented;
+    };
+    return seen;
+}
+
+test("nothing is added to the page until Alt+G, which copies without downloading", async () => {
+    const seen = visit(page);
+    assert.equal(seen.added, 0);
+    for (const keys of [{altKey: false}, {code: "KeyH"}, {ctrlKey: true}, {metaKey: true}, {repeat: true}]) {
+        assert.equal(await seen.press(keys), false);
+    }
+    assert.deepEqual([seen.added, seen.copied.length, seen.downloads.length], [0, 0, 0]);
+
+    assert.equal(await seen.press(), true);
+    assert.equal(JSON.parse(seen.copied[0]).target.contestId, 1817);
+    assert.deepEqual(seen.shown.map(n => n.textContent), ["gitgud: statement copied"]);
+    await seen.press();
+    assert.equal(seen.shown.length, 1, "a second answer replaces the first");
+    assert.deepEqual(seen.downloads, []);
+    seen.timers.forEach(f => f());
+    assert.deepEqual(seen.shown, [], "and it goes away by itself");
+});
+
+test("only Alt+Shift+G downloads, and an unusable page or clipboard is said, not hidden", async () => {
+    const file = visit(page);
+    await file.press({shiftKey: true});
+    assert.deepEqual([file.downloads, file.copied], [["gitgud-statement-problem-1817-C.json"], []]);
+
+    const empty = visit("<html><body><p>Please log in</p></body></html>");
+    await empty.press();
+    assert.deepEqual([empty.copied, empty.shown[0].textContent], [[], "gitgud: no statement on this page"]);
+
+    const refused = visit(page, {clipboard: async () => { throw new Error("denied"); }});
+    await refused.press();
+    assert.match(refused.shown[0].textContent, /refused the clipboard/);
 });
 
 test("the sidebar's tags and ratings never enter the capture", () => {

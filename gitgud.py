@@ -691,6 +691,9 @@ def command_parser(command):
         ap.add_argument("--include-statement", action="store_true", help="include locally captured problem statement")
         ap.add_argument("--benchmark", action=argparse.BooleanOptionalAction, default=True,
                         help="include original-round benchmark for finished mashups (default: on)")
+        ap.add_argument("--coaching", action=argparse.BooleanOptionalAction, default=True,
+                        help="include saved coaching reviews and objectives; --no-coaching gives only the training evidence, "
+                             "to assess it before reading earlier interpretations (default: on)")
         ap.add_argument("--refresh", action="store_true",
                         help="explicit read-only sync with Codeforces before building the digest")
         ap.add_argument("--offline", action="store_true", help="use only locally cached data (default)")
@@ -1749,7 +1752,7 @@ def run_digest(args):
             mashup.apply_history(tracker, records, handle)
         mode = "refreshed"
 
-    coach_store = coach.load_store(coaching_file())
+    coach_store = coach.load_store(coaching_file()) if args.coaching else None
     hint_store = hints.load_store(hints_file())
     cdata = virtual.ContestData(os.path.dirname(USER_CACHE),
                                 get_json if args.refresh else saved_only, not args.no_progress)
@@ -1783,7 +1786,7 @@ def run_digest(args):
         mashup_selector=args.mashup_selector, problem_ref=problem_ref,
         session_id=args.session_id, vc_contest_id=args.vc_contest_id,
         include_code=args.include_code, include_statement=args.include_statement,
-        include_benchmark=bool(args.benchmark), show_details=args.show_details,
+        include_benchmark=bool(args.benchmark), include_coaching=args.coaching, show_details=args.show_details,
         show_topics=args.show_topics, mode=mode, unavailable=unavailable,
     )
     emit_agent(args, payload, lambda terminal: digest.digest_document(payload, terminal=terminal))
@@ -1946,9 +1949,10 @@ def run_coach(args):
     store = shown.store(coach.load_store(cpath), handle)
     fin_s = coach.finished_sessions(tracker.practice_sessions())
     fin_m = coach.finished_mashups(records, handle)
+    fin_vc = coach.played_contests(tracker.data.get("virtual_reports", {}).values())
 
     if head == "summary":
-        data = coach.coaching_summary(store, handle, fin_s, fin_m, now, user.get("created_at"))
+        data = coach.coaching_summary(store, handle, fin_s, fin_m, now, user.get("created_at"), fin_vc)
         emit_agent(args, data, lambda _: coach.summary_document(data))
     elif head == "history":
         reviews = coach.list_reviews(store, handle, days=args.days, limit=args.limit, now=now,
@@ -1967,7 +1971,7 @@ def run_coach(args):
                                      log_since=user.get("created_at"))
         emit_agent(args, {"objectives": objs}, lambda _: coach.objectives_document(objs))
     elif head == "patterns":
-        pats = coach.recurring_patterns(store, handle, limit=args.limit)
+        pats = coach.recurring_patterns(store, handle, limit=args.limit, events=coach.Events(fin_s, fin_m, fin_vc))
         emit_agent(args, {"patterns": pats}, lambda _: coach.patterns_document(pats))
     else:
         raise training.ValidationError(f"unknown coach action {head!r}")

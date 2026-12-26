@@ -2,12 +2,12 @@
 
 ## 1. Identify the Right Contest & Refresh First
 
-- If the user says they just finished a mashup or upsolved a problem, **always refresh first**:
+- If the user says they just finished a mashup or upsolved a problem, **always refresh first**. For a review, also leave out earlier interpretations until you have your own reading (section 4):
   ```bash
-  gitgud digest --mashup latest-finished --refresh --format json
+  gitgud digest --mashup latest-finished --refresh --no-coaching --format json
   ```
 - If `latest_generated != latest_finished`, check `mashups.pointers` (from `gitgud digest --format json`) so you don't accidentally review an older mashup while a newer one is unattached or still awaiting sync.
-- For a virtual contest: `gitgud digest --vc CONTEST_ID --format json` (if missing, run `gitgud vc CONTEST_ID` first).
+- For a virtual contest: `gitgud digest --vc CONTEST_ID --no-coaching --format json` (if missing, run `gitgud vc CONTEST_ID` first).
 - For a single mashup letter (e.g., upsolving D):
   ```bash
   gitgud digest --mashup upsolving --problem D --refresh --include-statement --include-code --format json
@@ -20,7 +20,7 @@
 
 ## 3. Evidence-Based Postmortem Analysis
 
-Read `coaching.active_objectives`, `mashup.problems`, `mashup.contest_timeline`, `mashup.upsolve_timeline`, and `mashup.benchmark` together:
+Read `mashup.problems`, `mashup.contest_timeline`, `mashup.upsolve_timeline`, and `mashup.benchmark` together:
 
 1. **Separate what the timestamps actually prove from what they cannot prove:**
    - `ac_elapsed_seconds`: cumulative time from contest start.
@@ -34,12 +34,22 @@ Read `coaching.active_objectives`, `mashup.problems`, `mashup.contest_timeline`,
    - **Execution mistakes:** bugs after having the right algorithm (edge cases, overflow, wrong bounds, skipped stress test, messy implementation).
    - **Strategic / triage mistakes:** staying too long on a stuck problem without switching, coding an unverified conjecture with low/medium confidence, misreading constraints, ignoring overlapping band order (a later letter can be easier).
    - **Technical / conceptual gaps:** missing an observation, mathematical reduction, or known technique; failing to recognize a standard structure.
-4. **Analyze observations & upsolves:**
+   Check the simplest explanation first: a long time on B with every other letter solved isn't a triage mistake.
+4. **Look at what went right with the same care:** a timely switch, a conjecture tested before coding, a clean first submission. These are what can contradict an earlier diagnosis, and nobody else will notice them.
+5. **Analyze observations & upsolves:**
    - Highlight promising early observations that were abandoned prematurely (if notes show them).
    - Inspect upsolve speed and rejections separately from timed contest performance—upsolves never retroactively improve the timed result, but rapid upsolving vs. needing hints tells you whether the barrier was contest pressure/time or a true conceptual gap.
 
-## 4. Close the Debrief
+## 4. Compare with Coaching Memory
 
-- Check whether any active coaching objective (`coaching.active_objectives`) received relevant evidence in this contest, and evaluate if `--due`.
-- Propose at most **1–2 concrete, actionable interventions** grounded in the contest's evidence.
-- Save a concise review via `gitgud coach review add --json-stdin` when the debrief produced durable findings, keeping `facts` strictly separate from `interpretations`.
+Only now read `gitgud coach --format json` and `gitgud coach history --mashup ID --format json` (for a virtual contest, `gitgud digest --vc CONTEST_ID --format json` has its earlier reviews):
+
+- If this contest was reviewed before, you are looking at the same evidence, not at new evidence. Correct that review with `revises` if you read it differently; if you agree, there is nothing to add.
+- For each open hypothesis that had an opportunity to show itself here, decide whether this contest supports it, contradicts it or doesn't settle it ([coaching.md](coaching.md), section 4). Don't stretch the contest to fit one that it says nothing about.
+- Check whether any active objective received relevant evidence, and evaluate it if it is due.
+
+## 5. Close the Debrief
+
+- Give one integrated assessment. Mention an earlier hypothesis only if this contest changes or tests it.
+- Propose at most **1–2 concrete, actionable interventions** grounded in the contest's evidence, and none if the contest went well. Don't repeat one that was already tried without success.
+- Save a concise review via `gitgud coach review add --json-stdin` when the debrief produced durable findings, keeping `facts` strictly separate from `interpretations`. Contradicting an open hypothesis is a durable finding.

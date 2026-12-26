@@ -8,10 +8,16 @@ where the last one stopped. Two kinds of records, kept in `coaching.json` next t
 - a *review*: observed `facts`, the agent's `interpretations` (always tagged as such, with a kind
   and a confidence: a hypothesis stays a hypothesis until a later review says otherwise),
   recommendations, and references that carry enough identifying data to stay useful after the
-  caches are deleted;
+  caches are deleted. Reviews are never edited: a later one can revise a whole review (`revises`), or
+  say what new evidence means for one earlier interpretation (`hypothesis`, its ID "REVIEW_ID#N");
 - an *objective*: a concrete behavior to practice for a horizon ("the next 3 mashups"). It starts
   `proposed`; only the user can make it `active` (`agreed_by_user`, checked here, not left to the
   agent's good manners). Status changes and evaluations are only ever appended.
+
+How often agents repeated a diagnosis says nothing about whether it is right, so `recurring_patterns`
+keeps apart how much a theme was discussed, on how many training events that rests, and what the
+evidence cited for each hypothesis says. It only uses what a record states: nothing is guessed from its
+wording, and evidence nobody classified is reported as such.
 
 Everything here works on plain dicts and knows nothing of argparse or printing, so the CLI, tests or
 any future adapter use the same functions. The documents at the end render the same dicts.
@@ -29,6 +35,12 @@ STORE_VERSION = 1
 REVIEW_SCOPES = ("problem", "session", "mashup", "vc", "period", "general")
 INTERPRETATION_KINDS = ("strength", "weakness", "pattern", "hypothesis", "note")
 CONFIDENCE_LEVELS = ("low", "medium", "high")
+# What an interpretation says about the hypothesis it names: "refuted" was never right, "outdated" was but no
+# longer is (a weakness since corrected). "revised" is never stored: every review stating it was revised.
+HYPOTHESIS_STATUSES = ("open", "refuted", "outdated")
+EVIDENCE_FIELDS = {"supporting": "supporting_refs", "contradicting": "contradicting_refs", "inconclusive": "inconclusive_refs"}
+EVENT_KINDS = ("mashup", "session", "vc", "problem")
+MIN_ID_PREFIX = 6               # a shorter prefix of a mashup or session ID isn't taken for it
 OBJECTIVE_STATUSES = ("proposed", "active", "completed", "abandoned", "superseded")
 CLOSED_STATUSES = ("completed", "abandoned", "superseded")
 HORIZON_KINDS = ("mashups", "sessions", "days", "date")
@@ -36,6 +48,7 @@ EVALUATION_VERDICTS = ("improving", "mixed", "no_change", "regressed", "inconclu
 DUPLICATE_WINDOW_SECONDS = 300  # an identical review within this window is a retry, not a new review
 SUMMARY_REVIEWS = 5             # `gitgud coach` lists this many recent reviews
 SUMMARY_PATTERNS = 5
+SUMMARY_HYPOTHESES = 3          # per theme there; `gitgud coach patterns` lists them all
 
 
 # --- Storage -------------------------------------------------------------------
@@ -176,7 +189,8 @@ def parse_facts(payload):
 
 
 def parse_interpretations(payload):
-    """Interpretations are never facts: the default is a low-confidence hypothesis."""
+    """Interpretations are never facts: the default is a low-confidence hypothesis. The optional `hypothesis`,
+    `status` and evidence refs say what it means for an earlier one; without them, that stays unknown."""
     value = payload.get("interpretations")
     if value is None:
         return []
@@ -191,11 +205,17 @@ def parse_interpretations(payload):
         tags = item.get("tags", [])
         if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
             raise ValidationError("'tags' of an interpretation must be a list of text")
+        hypothesis = text_field(item, "hypothesis", limit=100)
+        status = choice(item.get("status"), HYPOTHESIS_STATUSES, "interpretation.status")
+        if status in ("refuted", "outdated") and not hypothesis:
+            raise ValidationError(f"'status': {status!r} closes an earlier interpretation: name it in 'hypothesis' "
+                                  "(\"REVIEW_ID#N\", see `gitgud coach patterns`)")
         result.append({"text": item["text"].strip(),
                        "kind": choice(item.get("kind"), INTERPRETATION_KINDS, "interpretation.kind", "hypothesis"),
                        "confidence": choice(item.get("confidence"), CONFIDENCE_LEVELS, "interpretation.confidence", "low"),
                        "tags": [normalized(t) for t in tags if t.strip()],
-                       "supporting_refs": refs_field(item, "supporting_refs")})
+                       "hypothesis": hypothesis, "status": status,
+                       **{field: refs_field(item, field) for field in EVIDENCE_FIELDS.values()}})
     return result
 
 
@@ -225,6 +245,10 @@ def add_review(path, handle, payload, now):
         # objective_ids may name objectives saved right after (they point back with origin_review_id).
         if review["revises"] and review["revises"] not in {r["id"] for r in records["reviews"]}:
             raise NotFoundError(f"no review {review['revises']!r} to revise (see `gitgud coach history`)")
+        known = {identifier for r in records["reviews"] for identifier, _ in numbered(r)}
+        for interpretation in review["interpretations"]:
+            if interpretation["hypothesis"] and interpretation["hypothesis"] not in known:
+                raise NotFoundError(f"no interpretation {interpretation['hypothesis']!r} (REVIEW_ID#N, see `gitgud coach patterns`)")
         saved = {"id": new_id("rev"), "created_at": now, **review}
         records["reviews"].append(saved)
         return saved, False
@@ -422,6 +446,68 @@ def finished_mashups(records, handle):
     return sorted(done, key=lambda m: m["at"])
 
 
+def played_contests(virtual_reports):
+    """The virtual contests with a saved report, by start time."""
+    return sorted(({"id": str(r["contestId"]), "at": r["started_at"]} for r in virtual_reports), key=lambda c: c["at"])
+
+
+class Events:
+    """Which training event a reference means: a mashup, a practice session, a virtual contest, else a
+    problem. Several reviews of one contest, or evidence from two of its problems, are one event, so counting
+    events (and not reviews) is what tells repeated observation from repeated discussion.
+
+    The arguments are the dicts of finished_sessions, finished_mashups and played_contests. They only add
+    dates and complete short IDs: an event they don't have (a cleared cache) still counts, undated.
+    """
+
+    def __init__(self, sessions=(), mashups=(), contests=()):
+        self.dates = {(kind, e["id"]): e["at"] for kind, found in
+                      (("mashup", mashups), ("session", sessions), ("vc", contests)) for e in found}
+        self.problems = {s["id"]: s["problem"] for s in sessions}
+
+    def named(self, ref):
+        """(kind, id) of the event a review's scope or a reference names, or None."""
+        kind = ref.get("kind")
+        for owner in ("mashup", "session"):
+            identifier = ref.get(owner + "_id") or (ref.get("id") if kind == owner else None)
+            if identifier:
+                identifier = str(identifier)
+                full = [i for k, i in self.dates if k == owner and i.startswith(identifier)]
+                return owner, full[0] if len(full) == 1 and len(identifier) >= MIN_ID_PREFIX else identifier
+        names = {"vc": ("contest_id", "contestId", "id"), "problem": ("problem", "id")}.get(kind, ())
+        identifier = next((str(ref[name]) for name in names if ref.get(name)), None)
+        return (kind, identifier) if identifier else None
+
+    def of_review(self, review):
+        """What a review is about: the event in its scope, else (a period, say) those it refers to."""
+        scope = self.named(review["scope"])
+        return [scope] if scope else [e for e in map(self.named, review["refs"]) if e]
+
+    def cited(self, refs, review):
+        """The events some evidence comes from. A problem, a submission or a note is evidence from the contest
+        or session that the review is about; without one, it stands for itself."""
+        scope = self.named(review["scope"])
+        found = []
+        for ref in refs:
+            event = self.named(ref)
+            if scope and (event is None or event[0] == "problem" and scope[0] != "problem"):
+                event = scope
+            found.append(event or (ref["kind"], ref["id"]))
+        return found
+
+    def evidence(self, review, interpretation):
+        """{"supporting", "contradicting", "inconclusive", "unclassified"} -> events. Without evidence cited, all it
+        says is what the review was about: that is unclassified, never support."""
+        found = {name: self.cited(interpretation.get(field) or [], review) for name, field in EVIDENCE_FIELDS.items()}
+        return {**found, "unclassified": [] if any(found.values()) else self.of_review(review)}
+
+    def distinct(self, events):
+        """Each event once. A problem and the session on it are the same practice."""
+        events = dict.fromkeys(events)
+        practiced = {self.problems.get(identifier) for kind, identifier in events if kind == "session"}
+        return [e for e in events if e[0] != "problem" or e[1] not in practiced]
+
+
 def objective_progress(objective, sessions, mashups, now, log_since=None):
     """What happened since the objective began, and whether its evaluation is due.
 
@@ -474,12 +560,28 @@ def objective_progress(objective, sessions, mashups, now, log_since=None):
 
 # --- Queries -----------------------------------------------------------------------
 
+def numbered(review):
+    """[(ID, interpretation)] of a review. The ID is its position, "REVIEW_ID#1" for the first: reviews are never
+    edited, so it is stable, and those saved before IDs existed have one, too."""
+    return [(f"{review['id']}#{n}", i) for n, i in enumerate(review["interpretations"], 1)]
+
+
+def revisions(reviews):
+    """Review ID -> IDs of the reviews that revise it. The older record itself stays as it was written."""
+    found = defaultdict(list)
+    for review in reviews:
+        if review.get("revises"):
+            found[review["revises"]].append(review["id"])
+    return found
+
+
 def find_item(store, handle, item_id):
-    """(kind, record) of a review (rev_...), objective (obj_...) or evaluation (eval_...)."""
+    """(kind, record) of a review (rev_..., also by the ID of one of its interpretations), objective (obj_...)
+    or evaluation (eval_...)."""
     records = mine(store, handle)
     for review in records["reviews"]:
-        if review["id"] == item_id:
-            return "review", review
+        if review["id"] == item_id.split("#")[0]:
+            return "review", {**review, "revised_by": revisions(records["reviews"]).get(review["id"], [])}
     for objective in records["objectives"]:
         if objective["id"] == item_id:
             return "objective", objective
@@ -489,11 +591,17 @@ def find_item(store, handle, item_id):
     raise NotFoundError(f"nothing with the ID {item_id!r} (see `gitgud coach history`)")
 
 
-def mentions(review, theme=None, problem=None, mashup_id=None, session_id=None):
-    """Whether a review is about a theme (a tag, or a word of its text), a problem, a mashup or a session."""
+def evidence_refs(record):
+    """The references inside a review's interpretations, next to those of the review itself (`refs`)."""
+    return [ref for i in record.get("interpretations", []) for field in EVIDENCE_FIELDS.values() for ref in i.get(field) or []]
+
+
+def mentions(review, theme=None, problem=None, mashup_id=None, session_id=None, vc_id=None):
+    """Whether a review is about a theme (a tag, or a word of its text), a problem, a mashup, a session or a virtual
+    contest (also when only its text has the contest's number)."""
     haystack = json.dumps([review["summary"], review["facts"], review["interpretations"]], ensure_ascii=False).casefold()
     scope = review["scope"]
-    refs = [r for r in review["refs"] if isinstance(r, dict)]
+    refs = [r for r in [*review["refs"], *evidence_refs(review)] if isinstance(r, dict)]
     if theme and normalized(theme) not in haystack:
         return False
     if problem and not (str(scope.get("problem", "")).upper() == problem.upper()
@@ -505,12 +613,17 @@ def mentions(review, theme=None, problem=None, mashup_id=None, session_id=None):
     if session_id and not (scope.get("session_id") == session_id
                            or any(r.get("kind") == "session" and r.get("id") == session_id for r in refs)):
         return False
+    if vc_id and str(vc_id) not in haystack and ("vc", str(vc_id)) not in map(Events().named, [scope, *refs]):
+        return False
     return True
 
 
 def list_reviews(store, handle, days=0, limit=20, now=None, **filters):
-    """Reviews, newest first, bounded by `limit` (0 = all)."""
-    reviews = [r for r in mine(store, handle)["reviews"]
+    """Reviews, newest first, bounded by `limit` (0 = all). `revised_by` marks those a later one revises, also
+    when that one isn't in the list."""
+    saved = mine(store, handle)["reviews"]
+    revised = revisions(saved)
+    reviews = [{**r, "revised_by": revised.get(r["id"], [])} for r in reversed(saved)  # the later of two in one second first
                if (not days or r["created_at"] >= now - days * DAY) and mentions(r, **filters)]
     reviews.sort(key=lambda r: r["created_at"], reverse=True)
     return reviews[:limit] if limit else reviews
@@ -529,42 +642,92 @@ def list_objectives(store, handle, sessions=(), mashups=(), now=0, status=None, 
     return result
 
 
-def recurring_patterns(store, handle, limit=20):
-    """Interpretations that came back across reviews, grouped by tag (or by their words when untagged):
-    how many reviews, when first and last, which kinds and confidences, and the newest wording. A pattern
-    seen once is listed too, with count 1: the reader decides what counts as recurring."""
-    groups = defaultdict(list)
-    for review in mine(store, handle)["reviews"]:
-        for interpretation in review["interpretations"]:
-            for group in interpretation["tags"] or [normalized(interpretation["text"])[:80]]:
-                groups[group].append((review, interpretation))
+def linked_interpretations(reviews):
+    """{ID of a hypothesis: [(review, interpretation)]}, oldest first: the interpretation that stated it and the
+    later ones that name it. Two that don't name each other are two hypotheses, however alike they sound."""
+    groups, origin = {}, {}
+    for review in reviews:
+        for identifier, interpretation in numbered(review):
+            origin[identifier] = origin.get(interpretation.get("hypothesis"), identifier)
+            groups.setdefault(origin[identifier], []).append((review, interpretation))
+    return groups
+
+
+def describe_hypothesis(identifier, found, revised, events):
+    """What the reviews that still stand say about one hypothesis: its status, and each kind of evidence as a list
+    of distinct events. If all of them were revised, what they said is shown, with the status "revised"."""
+    standing = [(r, i) for r, i in found if r["id"] not in revised]
+    evidence = defaultdict(list)
+    for review, interpretation in standing or found:
+        for name, cited in events.evidence(review, interpretation).items():
+            evidence[name] += cited
+    classified = {e for name in EVIDENCE_FIELDS for e in evidence[name]}
+    evidence["unclassified"] = [e for e in evidence["unclassified"] if e not in classified]
+    status = next((i["status"] for _, i in reversed(standing) if i.get("status")), "open") if standing else "revised"
+    (first, claim), (last, latest) = found[0], (standing or found)[-1]
+    dates = [events.dates[e] for cited in evidence.values() for e in cited if e in events.dates]
+    return {"id": identifier, "text": claim["text"], "kind": claim["kind"], "confidence": claim["confidence"], "status": status,
+            "review_ids": list(dict.fromkeys(r["id"] for r, _ in found)),
+            "first_seen": first["created_at"], "last_seen": found[-1][0]["created_at"],
+            "latest": None if latest is claim else {"review_id": last["id"], "at": last["created_at"], "text": latest["text"],
+                                                    "kind": latest["kind"], "confidence": latest["confidence"]},
+            **{name: [{"kind": e[0], "id": e[1], "at": events.dates.get(e)} for e in events.distinct(evidence[name])]
+               for name in (*EVIDENCE_FIELDS, "unclassified")},
+            "last_event_at": max(dates, default=None)}
+
+
+def recurring_patterns(store, handle, limit=20, events=None):
+    """The themes of the interpretations (their tags, or their words when untagged), each with its hypotheses.
+
+    A theme isn't a claim: "triage" can hold two that contradict each other. `reviews` says how often it was
+    discussed; `events`, on how many distinct training events the reviews that weren't revised rest; and only
+    `hypotheses` say what the evidence supports. `first_seen` / `last_seen` are dates of reviews, `last_event_at`
+    of the newest event with a known date. Themes with a hypothesis still open come first, then by events: how
+    often agents repeated something doesn't rank it. One seen once is listed, too."""
+    events = events or Events()
+    reviews = mine(store, handle)["reviews"]
+    revised = revisions(reviews)
+    order = {review["id"]: n for n, review in enumerate(reviews)}
+    themes = defaultdict(list)
+    for identifier, found in linked_interpretations(reviews).items():
+        tags = dict.fromkeys(tag for _, i in found for tag in i["tags"])
+        for theme in tags or [normalized(found[0][1]["text"])[:80]]:
+            themes[theme].append((identifier, found))
     patterns = []
-    for group, found in groups.items():
-        reviews = sorted({r["id"]: r["created_at"] for r, _ in found}.items(), key=lambda item: item[1])
-        newest = max(found, key=lambda pair: pair[0]["created_at"])[1]
-        patterns.append({"theme": group, "reviews": len(reviews), "review_ids": [i for i, _ in reviews],
-                         "first_seen": reviews[0][1], "last_seen": reviews[-1][1],
-                         "kinds": sorted({i["kind"] for _, i in found}),
-                         "confidences": sorted({i["confidence"] for _, i in found}), "latest_text": newest["text"]})
-    patterns.sort(key=lambda p: (-p["reviews"], -p["last_seen"], p["theme"]))
+    for theme, claims in themes.items():
+        found = sorted((pair for _, pairs in claims for pair in pairs), key=lambda pair: order[pair[0]["id"]])
+        ids = list(dict.fromkeys(r["id"] for r, _ in found))
+        rests_on = events.distinct(e for r, i in found if r["id"] not in revised
+                                   for cited in events.evidence(r, i).values() for e in cited)
+        hypotheses = [describe_hypothesis(identifier, pairs, revised, events) for identifier, pairs in claims]
+        hypotheses.sort(key=lambda h: (h["status"] != "open", -order[h["review_ids"][-1]]))
+        patterns.append({"theme": theme, "reviews": len(ids), "review_ids": ids, "revised_review_ids": [i for i in ids if i in revised],
+                         "events": sum(kind in EVENT_KINDS for kind, _ in rests_on),
+                         "first_seen": min(r["created_at"] for r, _ in found), "last_seen": max(r["created_at"] for r, _ in found),
+                         "last_event_at": max((events.dates[e] for e in rests_on if e in events.dates), default=None),
+                         "kinds": sorted({i["kind"] for _, i in found}), "confidences": sorted({i["confidence"] for _, i in found}),
+                         "latest_text": found[-1][1]["text"], "hypothesis_count": len(hypotheses), "hypotheses": hypotheses})
+    patterns.sort(key=lambda p: (p["hypotheses"][0]["status"] != "open", -p["events"], -p["last_seen"], p["theme"]))
     return patterns[:limit] if limit else patterns
 
 
-def coaching_summary(store, handle, sessions, mashups, now, log_since=None):
-    """A compact view of the coaching context: what a new conversation should read first."""
+def coaching_summary(store, handle, sessions, mashups, now, log_since=None, contests=()):
+    """A compact view of the coaching context. An agent reviewing new practice looks at the practice first."""
     objectives = list_objectives(store, handle, sessions, mashups, now, log_since=log_since)
     return {"active_objectives": [o for o in objectives if o["status"] == "active"],
             "proposed_objectives": [o for o in objectives if o["status"] == "proposed"],
             "due_objective_ids": [o["id"] for o in objectives if o["progress"]["is_due"]],
             "due_unknown_objective_ids": [o["id"] for o in objectives if o["progress"]["is_due"] is None],
             "recent_reviews": [brief_review(r) for r in list_reviews(store, handle, limit=SUMMARY_REVIEWS, now=now)],
-            "recurring_patterns": recurring_patterns(store, handle, SUMMARY_PATTERNS),
+            "recurring_patterns": [{**p, "hypotheses": p["hypotheses"][:SUMMARY_HYPOTHESES]} for p in recurring_patterns(
+                store, handle, SUMMARY_PATTERNS, Events(sessions, mashups, contests))],
             "review_count": len(mine(store, handle)["reviews"])}
 
 
 def brief_review(review):
     return {"id": review["id"], "created_at": review["created_at"], "scope": review["scope"],
-            "summary": review["summary"], "objective_ids": review["objective_ids"], "source": review["source"]}
+            "summary": review["summary"], "objective_ids": review["objective_ids"], "source": review["source"],
+            "revises": review.get("revises"), "revised_by": review["revised_by"]}
 
 
 # --- Documents (the same dicts, for people) ------------------------------------------
@@ -620,20 +783,41 @@ def summary_document(summary):
     if summary["recent_reviews"]:
         doc += [heading("Recent reviews"), reviews_table(summary["recent_reviews"])]
     if summary["recurring_patterns"]:
-        doc += [heading("Themes across reviews"), patterns_table(summary["recurring_patterns"])]
+        doc += [heading("Themes across reviews"), *pattern_blocks(summary["recurring_patterns"])]
     return doc
 
 
 def reviews_table(reviews):
     return table([("ID", "<"), ("Date", "<"), ("Scope", "<"), ("Summary", "<")],
                  [[r["id"], date_label(r["created_at"]).split()[0], r["scope"].get("label") or r["scope"]["kind"],
-                   r["summary"]] for r in reviews])
+                   (f"[revised by {', '.join(r['revised_by'])}] " if r["revised_by"] else "") + r["summary"]] for r in reviews])
 
 
-def patterns_table(patterns):
-    return table([("Theme", "<"), ("Reviews", ">"), ("First", "<"), ("Last", "<"), ("Latest wording", "<")],
-                 [[p["theme"], str(p["reviews"]), date_label(p["first_seen"]).split()[0],
-                   date_label(p["last_seen"]).split()[0], p["latest_text"]] for p in patterns])
+def evidence_label(hypothesis):
+    """"2 for, 1 against", in training events. What nobody classified is said to be so, not counted as support."""
+    names = {"supporting": "for", "contradicting": "against", "inconclusive": "inconclusive", "unclassified": "not classified"}
+    found = [f"{len(hypothesis[name])} {label}" for name, label in names.items() if hypothesis[name]]
+    last = hypothesis["last_event_at"]
+    return (", ".join(found) or "no evidence cited") + (f", last {date_label(last).split()[0]}" if last else "")
+
+
+def pattern_blocks(patterns):
+    doc = []
+    for p in patterns:
+        doc.append(heading(f"{p['theme']} · discussed in {p['reviews']} review{'s' * (p['reviews'] != 1)}, "
+                           f"{p['events']} training event{'s' * (p['events'] != 1)}", 3))
+        lines = []
+        for h in p["hypotheses"]:
+            line = [Span(h["status"], "warn" if h["status"] == "open" else "dim"), f" · {h['text']} ",
+                    Span(f"({h['kind']}, {h['confidence']} confidence)", "dim")]
+            if h["latest"]:
+                line += [f" \u2192 {date_label(h['latest']['at']).split()[0]}: {h['latest']['text']} ",
+                         Span(f"({h['latest']['confidence']} confidence)", "dim")]
+            lines.append([*line, Span(f" · evidence: {evidence_label(h)} · {h['id']}", "dim")])
+        if p["hypothesis_count"] > len(lines):
+            lines.append(Span(f"{p['hypothesis_count'] - len(lines)} more: see `gitgud coach patterns`", "dim"))
+        doc.append(items(lines))
+    return doc
 
 
 def reviews_document(reviews):
@@ -643,7 +827,20 @@ def reviews_document(reviews):
 
 def patterns_document(patterns):
     doc = [title("Themes across reviews")]
-    return doc + ([patterns_table(patterns)] if patterns else [para("None yet.")])
+    if not patterns:
+        return doc + [para("None yet.")]
+    return doc + [para("Being discussed often isn't evidence. A training event (a contest, a session) counts once, however "
+                       "many reviews are about it.", style="dim"), *pattern_blocks(patterns)]
+
+
+def interpretation_details(interpretation):
+    """The hypothesis and the evidence that an interpretation names, if any."""
+    parts = []
+    if interpretation.get("hypothesis"):
+        parts.append(f"on {interpretation['hypothesis']}" + (f", now {interpretation['status']}" if interpretation.get("status") else ""))
+    parts += [f"{name}: " + ", ".join(f"{r['kind']} {r['id']}" for r in interpretation[field])
+              for name, field in EVIDENCE_FIELDS.items() if interpretation.get(field)]
+    return f" ({'; '.join(parts)})" if parts else ""
 
 
 def item_document(kind, record):
@@ -668,12 +865,15 @@ def item_document(kind, record):
         return [title(f"Evaluation {record['id']} of {record['objective_id']} · {record['verdict']}"), para(record["summary"])]
     doc = [title(f"Review {record['id']} · {date_label(record['created_at'])}"), para(record["summary"]),
            fields([("Scope", record["scope"].get("label") or record["scope"]["kind"]),
+                   *([("Revised by", Span(", ".join(record["revised_by"]), "warn"))] if record.get("revised_by") else []),
+                   *([("Revises", record["revises"])] if record.get("revises") else []),
                    *([("Source", ", ".join(f"{k}: {v}" for k, v in record["source"].items()))] if record["source"] else [])])]
     if record["facts"]:
         doc += [heading("Facts", 3), items([f["text"] + (f" ({f['evidence']})" if f.get("evidence") else "") for f in record["facts"]])]
     if record["interpretations"]:
         doc += [heading("Interpretations (not facts)", 3),
-                items([f"[{i['kind']}, {i['confidence']}] {i['text']}" for i in record["interpretations"]])]
+                items([f"#{n} [{i['kind']}, {i['confidence']}] {i['text']}{interpretation_details(i)}"
+                       for n, i in enumerate(record["interpretations"], 1)])]
     if record["recommendations"]:
         doc += [heading("Recommendations", 3), items(record["recommendations"])]
     if record["objective_ids"]:

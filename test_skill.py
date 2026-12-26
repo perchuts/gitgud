@@ -344,6 +344,71 @@ class SkillTests(unittest.TestCase):
         self.assertEqual(len(final_obj["evaluations"]), 1)
         self.assertEqual(final_obj["conclusion"], "Invariant check habit established.")
 
+    def test_a_later_agent_revises_an_earlier_agents_hypothesis_across_processes(self):
+        """Three agents that share nothing but the CLI, each command in a process of its own. The first turns one session
+        into a diagnosis. The second looks at the evidence before that diagnosis, finds a counterexample in another
+        session and a misreading of the first. The third sees where the hypothesis stands, and why."""
+        env = {**os.environ, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / "c"),
+               "XDG_CACHE_HOME": str(self.home / "k"), "XDG_DATA_HOME": str(self.home / "d")}
+
+        def cli(*args, payload=None, code=0):
+            proc = subprocess.run([sys.executable, str(REPO / "gitgud.py"), *args, "--handle", "tester", "--format", "json"], env=env,
+                                  input=json.dumps(payload) if payload else None, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, code, proc.stderr)
+            return json.loads(proc.stdout) if code == 0 else proc.stderr
+
+        def save(**payload):
+            return cli("coach", "review", "add", "--json-stdin", payload=payload)["review"]["id"]
+
+        t0 = 1766000000
+        problems = [{"contestId": 1817, "index": i, "name": f"Problem {i}", "rating": 2000, "tags": ["dp"]} for i in "ABC"]
+        training.save_json(self.home / "k" / "gitgud" / "catalog_cache.json", {
+            "updated_at": t0, "contests": [{"id": 1817, "name": "Codeforces Round 869 (Div. 1)", "startTimeSeconds": t0 - 86400}],
+            "problemset": {"problems": problems, "problemStatistics": []}})
+        training.save_json(self.home / "k" / "gitgud" / "solved_cache.json", {"tester": {
+            "created_at": t0, "last_checked": t0, "submission_format": gitgud.SUBMISSION_FORMAT, "active": None, "suggestions": [],
+            "training": {"submissions": {}, "virtual_reports": {}, "sessions": [
+                {"id": f"sess_00{n}", "problem": p, "started_at": t0 + n * 10000, "ended_at": t0 + n * 10000 + 3000, "status": "solved",
+                 "elapsed_seconds": 3000, "attempts": 1, "failed_attempts": 0} for n, p in enumerate(problems, 1)]}}})
+        session = lambda n: {"kind": "session", "id": f"sess_00{n}"}
+
+        # Agent 1: one session, one confident diagnosis, and an objective the user agrees to.
+        first = save(scope={"kind": "session", "session_id": "sess_001"}, summary="Coded before proving.", source={"agent": "one"},
+                     interpretations=[{"text": "Codes unproved claims", "kind": "weakness", "confidence": "medium", "tags": ["proofs"],
+                                       "supporting_refs": [session(1)]}])
+        objective = cli("coach", "objective", "add", "--title", "Prove first", "--intervention", "Write the proof", "--horizon-sessions", "2",
+                        "--origin-review", first, "--agree")["objective"]["id"]
+
+        # Agent 2: the evidence alone, then what was said about it.
+        alone = cli("digest", "--session", "sess_002", "--no-coaching")
+        self.assertIsNone(alone["coaching"])
+        self.assertEqual(alone["session"]["status"], "solved")
+        self.assertNotIn("Codes unproved claims", json.dumps(alone))
+        [claim] = cli("coach")["recurring_patterns"][0]["hypotheses"]
+        self.assertEqual((claim["id"], claim["status"], [e["id"] for e in claim["supporting"]]), (first + "#1", "open", ["sess_001"]))
+        counter = save(scope={"kind": "session", "session_id": "sess_002"}, summary="Proved it before coding.", source={"agent": "two"},
+                       interpretations=[{"text": "Proof noted before the first submission", "kind": "strength", "tags": ["proofs"],
+                                         "hypothesis": claim["id"], "contradicting_refs": [session(2)]}])
+        [claim] = cli("coach", "patterns")["patterns"][0]["hypotheses"]
+        self.assertEqual((claim["status"], [e["id"] for e in claim["supporting"]], [e["id"] for e in claim["contradicting"]]),
+                         ("open", ["sess_001"], ["sess_002"]), "a counterexample alone closes nothing")
+        # The user says that the proof of the first session was on paper: that reading was wrong, not outdated.
+        fixed = save(scope={"kind": "session", "session_id": "sess_001"}, summary="The proof was on paper.", source={"agent": "two"}, revises=first,
+                     interpretations=[{"text": "Had proved it, too", "hypothesis": claim["id"], "status": "refuted", "contradicting_refs": [session(1)]}])
+
+        # Agent 3: discussed three times, on two events, both against it; and nothing was erased.
+        [theme] = cli("coach", "patterns")["patterns"]
+        self.assertEqual((theme["reviews"], theme["events"], theme["revised_review_ids"]), (3, 2, [first]))
+        [claim] = theme["hypotheses"]
+        self.assertEqual((claim["text"], claim["status"], claim["latest"]["review_id"]), ("Codes unproved claims", "refuted", fixed))
+        self.assertEqual((claim["supporting"], [e["id"] for e in claim["contradicting"]]), ([], ["sess_002", "sess_001"]))
+        self.assertEqual(claim["last_event_at"], t0 + 23000)
+        self.assertEqual({r["id"]: r["revised_by"] for r in cli("coach", "history")["reviews"]}, {first: [fixed], counter: [], fixed: []})
+        self.assertEqual(cli("coach", "show", first)["review"]["interpretations"][0]["confidence"], "medium")
+        saved = cli("coach", "show", objective)["objective"]
+        self.assertEqual((saved["status"], saved["evaluations"], saved["origin_review_id"]), ("active", [], first),
+                         "what happens to the objective is up to the user")
+
 
 if __name__ == "__main__":
     unittest.main()

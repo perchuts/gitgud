@@ -21,6 +21,9 @@ Run `gitgud <command> --help` if a flag is unclear. All commands below assume `-
 # Compact longitudinal overview (last 30 days, cached)
 gitgud digest --days 30 --format json
 
+# The same without earlier coaching reviews and objectives, for a first look of your own (any scope and format)
+gitgud digest --days 30 --no-coaching --format json
+
 # Active individual problem with statement & code
 gitgud digest --current --include-statement --include-code --format json
 
@@ -47,7 +50,9 @@ gitgud digest --vc 1975 --format json
 
 ### Fields worth knowing
 - `freshness.submissions_last_checked`: when gitgud last synced; `newest_submission_at`: when the user last submitted.
-- `smart_topics` is `null` without `--show-topics` (left out, not empty).
+- `smart_topics` is `null` without `--show-topics`, and `coaching` is `null` with `--no-coaching` (left out, not empty).
+- `revised_by` (every listed review): IDs of later reviews that revise it.
+- `recurring_patterns` / `patterns`: `reviews` counts discussion, `events` distinct training events, and `hypotheses` has each claim with its `id`, `status` and evidence (`supporting`, `contradicting`, `inconclusive`, `unclassified`). See [coaching.md](coaching.md), section 3. `gitgud coach` shows the first 3 hypotheses of a theme, out of `hypothesis_count`.
 - `objective.progress.is_due` is `true`, `false` or `null` (unknown: the practice log was cleared after the objective began, `evidence_incomplete: true`). `coach` lists them in `due_objective_ids` and `due_unknown_objective_ids`.
 
 ## Persistent Coaching Memory (`gitgud coach`)
@@ -93,6 +98,37 @@ gitgud coach review add --json-stdin --format json <<'EOF'
 }
 EOF
 ```
+
+Optional fields of an interpretation, to say what new evidence means for an earlier one (its ID is the review's plus its position, `rev_1234567890ab#1`; `coach patterns` lists them):
+
+- `hypothesis`: the ID of the earlier interpretation. An unknown one exits `3`.
+- `supporting_refs`, `contradicting_refs`, `inconclusive_refs`: lists of `{"kind", "id"}`, with kind `mashup`, `session` or `vc` for the training event.
+- `status`: `open`, `refuted` or `outdated`. The last two need `hypothesis` (else exit `2`).
+
+```bash
+# A later mashup contradicts an earlier hypothesis, which is kept but no longer open
+gitgud coach review add --json-stdin --format json <<'EOF'
+{
+  "scope": {"kind": "mashup", "mashup_id": "0f1e2d3c4b5a6978"},
+  "summary": "Tested both B/C conjectures on small cases before coding; no rejections.",
+  "facts": ["Brute force noted before the first submission on B and on C (2 of 2 opportunities)."],
+  "interpretations": [
+    {
+      "text": "Third mashup in a row with conjectures tested first: the habit has changed.",
+      "kind": "strength",
+      "confidence": "medium",
+      "tags": ["greedy-verification"],
+      "hypothesis": "rev_1234567890ab#1",
+      "contradicting_refs": [{"kind": "mashup", "id": "0f1e2d3c4b5a6978"}],
+      "status": "outdated"
+    }
+  ],
+  "idempotency_key": "review-mashup-0f1e2d3c-v1"
+}
+EOF
+```
+
+`"revises": "rev_..."` at the top level of a review corrects a whole earlier review of the same evidence.
 
 ```bash
 # Propose an objective (stays status=proposed until user agrees)

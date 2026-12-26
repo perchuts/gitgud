@@ -513,6 +513,85 @@ class DigestTests(unittest.TestCase):
         gone = self.json_cli("digest", *letter, "--include-code")["mashup"]["problems"]["B"]["code"]
         self.assertNotIn("1975E", gone["unavailable"])
 
+    def test_evidence_and_hypotheses_follow_the_spoiler_rules(self):
+        """The fields that link evidence to a hypothesis, and what is computed from them. The user practiced 1975E on its
+        own, too: then only the mashup a record is about, here named just by its evidence, says that it is letter B."""
+        self.edit_user(lambda u: u["training"]["submissions"].update({"5": self.submission(5, "WRONG_ANSWER", 50, self.problems[2])}))
+        secret = {"kind": "problem", "id": "1975E", "name": "Chain Queries", "rating": 2100, "tags": ["data structures"]}
+        first, _ = coach.add_review(gitgud.coaching_file(), "tester", {
+            "scope": "period", "summary": "Two weeks", "interpretations": [
+                {"text": "Avoids 1975E-like problems", "tags": ["selection"], "supporting_refs": [{"kind": "mashup", "id": self.m_fin_id}, secret]}]},
+            self.now - 60)
+        coach.add_review(gitgud.coaching_file(), "tester", {
+            "scope": "general", "summary": "Later", "interpretations": [
+                {"text": "Opened Chain Queries at once", "hypothesis": first["id"] + "#1", "status": "refuted",
+                 "contradicting_refs": [{"kind": "mashup", "id": self.m_fin_id[:8]}, secret], "inconclusive_refs": [secret]}]}, self.now)
+        secrets = ("1975E", "Chain Queries", "2100", "data structures")
+        for argv in (["coach"], ["coach", "patterns"], ["coach", "history"], ["coach", "show", first["id"] + "#1"], ["digest"],
+                     ["digest", "--mashup", self.m_fin_id]):
+            for fmt in ("json", "markdown", "terminal"):
+                with self.subTest(argv, fmt=fmt):
+                    text = self.text_cli(*argv, fmt=fmt)
+                    self.assertEqual([s for s in secrets if s in text], [])
+        for source in (self.json_cli("coach", "patterns")["patterns"], self.json_cli("digest")["coaching"]["recurring_patterns"]):
+            [claim] = source[0]["hypotheses"]
+            self.assertEqual((claim["status"], claim["text"]), ("refuted", "Avoids B (mashup 11111111)-like problems"))
+            self.assertEqual(claim["contradicting"][0], {"kind": "mashup", "id": self.m_fin_id, "at": self.now - 2 * 86400 + 100},
+                             "a short ID is completed and dated from the mashup's own record")
+        self.assertEqual(len(self.json_cli("digest", "--mashup", self.m_fin_id)["coaching"]["related_reviews"]), 1)
+        self.assertIn("1975E", self.text_cli("coach", "patterns", "--show-details", fmt="json"))
+
+    # --- evidence without earlier coaching ---
+
+    SCOPES = ([], ["--current"], ["--session", "sess_active_001"], ["--mashup", "latest-finished"],
+              ["--mashup", "upsolving", "--problem", "B"], ["--problem", "1817C"], ["--vc", "1975"])
+
+    def coached(self):
+        """A review and an objective that every scope would show, and practice evidence that must stay."""
+        for scope in ({"kind": "session", "session_id": self.active_sid}, {"kind": "problem", "problem": "1817C"},
+                      {"kind": "mashup", "mashup_id": self.m_fin_id}, {"kind": "vc", "contest_id": 1975}):
+            coach.add_review(gitgud.coaching_file(), "tester", {
+                "scope": scope, "summary": "DIAGNOSIS", "recommendations": ["DIAGNOSIS"],
+                "interpretations": [{"text": "DIAGNOSIS", "tags": ["triage"]}]}, self.now - 60)
+        coach.add_objective(gitgud.coaching_file(), "tester", {"title": "DIAGNOSIS", "intervention": "DIAGNOSIS", "status": "active",
+                                                               "agreed_by_user": True}, self.now - 50)
+        for argv in (["note", "MY NOTE", "70"], ["hint", "record", "--level", "1", "--text", "RECORDED HINT"],
+                     ["mashup", "note", "B", "LETTER NOTE", "--id", self.m_fin_id]):
+            code, _, err = self.run_cli([*argv, "--handle", "tester"])
+            self.assertEqual(code, 0, err)
+
+    def test_no_coaching_leaves_out_only_the_coaching_in_every_scope(self):
+        self.coached()
+        for scope in self.SCOPES:
+            with self.subTest(scope):
+                full, bare = self.json_cli("digest", *scope), self.json_cli("digest", *scope, "--no-coaching")
+                self.assertIn("DIAGNOSIS", json.dumps(full["coaching"]))
+                self.assertEqual(bare, {**full, "coaching": None}, "all the evidence stays, and nothing else changes")
+                self.assertNotIn("DIAGNOSIS", json.dumps(bare))
+                for fmt in ("markdown", "terminal"):
+                    text = self.text_cli("digest", *scope, "--no-coaching", fmt=fmt)
+                    self.assertNotIn("DIAGNOSIS", text)
+                    self.assertIn("left out (--no-coaching)", text)
+                    self.assertNotIn("left out (--no-coaching)", self.text_cli("digest", *scope, fmt=fmt))
+        session = self.json_cli("digest", "--current", "--no-coaching")["session"]
+        self.assertEqual((session["notes"][0]["text"], session["hints"][0]["text"]), ("MY NOTE", "RECORDED HINT"))
+        self.assertIn("LETTER NOTE", self.text_cli("digest", "--mashup", self.m_fin_id, "--no-coaching"))
+
+    def test_no_coaching_reveals_no_more_than_the_default(self):
+        self.leak_review()
+        for scope in self.SCOPES:
+            for fmt in ("json", "markdown"):
+                with self.subTest(scope, fmt=fmt):
+                    text = self.text_cli("digest", *scope, "--no-coaching", fmt=fmt)
+                    self.assertEqual([s for s in ("1975E", "Chain Queries", "data structures", "2400", "combinatorics") if s in text], [])
+        self.assertIsNone(self.json_cli("digest", "--no-coaching")["smart_topics"])
+
+    def test_no_coaching_does_not_even_read_the_coaching_file(self):
+        gitgud.coaching_file().write_text("{damaged", encoding="utf-8")
+        self.json_cli("digest", code=1)
+        self.assertIsNone(self.json_cli("digest", "--no-coaching")["coaching"])
+        self.assertEqual(gitgud.coaching_file().read_text(encoding="utf-8"), "{damaged")
+
     # --- hints, targets and code ---
 
     def test_a_hint_by_problem_code_belongs_to_the_session(self):

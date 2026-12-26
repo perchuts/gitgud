@@ -12,6 +12,9 @@ Invariants enforced here:
   hints, submissions, and benchmark rows): ratings, solve counts and tags stay hidden unless
   `show_details` / `show_topics` are set; unsolved/in-progress blind mashup letters never leak
   their original problem code, title, URL, rating, tags, or benchmark statistics.
+- Coaching memory can be left out (`include_coaching=False`, `--no-coaching`), so that an agent can assess the
+  practice before reading what earlier ones made of it. `coaching` is then None (left out, not empty); the
+  user's own notes, postmortems and recorded hints are evidence and stay.
 - Explicit data freshness: distinguishes `cached` vs `refreshed`, reports cache ages, stale
   warnings, and unavailable components with recovery hints.
 - Reliable mashup state resolution: distinguishes `latest-generated`, `latest-started`,
@@ -114,7 +117,7 @@ class SpoilerFilter:
 
     def record(self, item):
         """A review, objective or evaluation as it may be shown."""
-        refs = [item.get("scope") or {}, *item.get("refs", []), *item.get("relevant_refs", [])]
+        refs = [item.get("scope") or {}, *item.get("refs", []), *item.get("relevant_refs", []), *coach.evidence_refs(item)]
         about = {ref.get("mashup_id") or (ref.get("id") if ref.get("kind") == "mashup" else None) for ref in refs}
         about.update(ref for e in [item, *item.get("evaluations", [])] for ref in e.get("mashup_refs", []))
         codes, titles = {}, {}
@@ -442,7 +445,7 @@ def mashup_benchmark_data(record, report, handle, interval, contest_data, show_d
 
 def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAULT_LIMIT,
                  mashup_selector=None, problem_ref=None, session_id=None, vc_contest_id=None,
-                 include_code=False, include_statement=False, include_benchmark=True,
+                 include_code=False, include_statement=False, include_benchmark=True, include_coaching=True,
                  show_details=False, show_topics=False, mode="cached", unavailable=None):
     """Assemble the complete structured context dict (`schema_version: 1`).
 
@@ -451,6 +454,7 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
       catalog_updated_at, submissions_last_checked, cache_dir, data_dir,
       benchmark_range, min_rating, max_rating, training_window,
       code_dir, code_file, protected, contest_data
+    Without include_coaching, coach_store isn't used and may be None.
     """
     handle = env["handle"].lower()
     now = env["now"]
@@ -458,13 +462,21 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
     notebook = env["notebook"]
     records = env["mashup_records"]
     coach_store = SpoilerFilter(records, handle, tracker, env["user"].get("active"), show_details,
-                                show_topics).store(env["coach_store"], handle)
+                                show_topics).store(env["coach_store"], handle) if include_coaching else None
     hint_store = env["hint_store"]
     unavailable = list(unavailable or [])
 
     base_sessions = tracker.practice_sessions()
     fin_sessions = coach.finished_sessions(base_sessions)
     fin_mashups = coach.finished_mashups(records, handle)
+
+    def coaching(objectives=False, **about):
+        """The reviews related to a scope (and the active objectives), or None when coaching is left out."""
+        if not include_coaching:
+            return None
+        active = {"active_objectives": coach.list_objectives(coach_store, handle, fin_sessions, fin_mashups, now, status="active",
+                                                             log_since=env["user"].get("created_at"))} if objectives else {}
+        return {**active, "related_reviews": coach.list_reviews(coach_store, handle, limit=5, now=now, **about)}
 
     def make_header(scope_obj, mashup_synced_at=None):
         return {
@@ -500,14 +512,10 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
             unavailable.append({"component": "code", "reason": sdata["code"].get("unavailable") or "no code linked",
                                 "recovery": "link a file with `gitgud code link FILE`"})
         p = session["problem"]
-        code_str = f"{p['contestId']}{p['index']}" if "contestId" in p else None
-        related_reviews = coach.list_reviews(coach_store, handle, limit=5, now=now, problem=code_str) if code_str else []
-        active_objs = coach.list_objectives(coach_store, handle, fin_sessions, fin_mashups, now, status="active",
-                                            log_since=env["user"].get("created_at"))
         return {
             **make_header({"kind": "current", "session_id": session["id"]}),
             "session": sdata,
-            "coaching": {"active_objectives": active_objs, "related_reviews": related_reviews},
+            "coaching": coaching(objectives=True, problem=f"{p['contestId']}{p['index']}"),
         }
 
     # --- Scope: specific session ---
@@ -529,11 +537,10 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
         if include_statement and sdata.get("statement") is None:
             unavailable.append({"component": "statement", "reason": "no cached statement for this session's problem",
                                 "recovery": "capture with gitgud-statement.user.js or `gitgud statement save`"})
-        related_reviews = coach.list_reviews(coach_store, handle, limit=5, now=now, session_id=session["id"])
         return {
             **make_header({"kind": "session", "session_id": session["id"]}),
             "session": sdata,
-            "coaching": {"related_reviews": related_reviews},
+            "coaching": coaching(session_id=session["id"]),
         }
 
     # --- Scope: mashup (full or single letter) ---
@@ -670,9 +677,6 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
                                     "reason": "original round standings not cached locally",
                                     "recovery": "pass --refresh or run `gitgud mashup report` online"})
 
-        related_reviews = coach.list_reviews(coach_store, handle, limit=5, now=now, mashup_id=mid)
-        active_objs = coach.list_objectives(coach_store, handle, fin_sessions, fin_mashups, now, status="active",
-                                            log_since=env["user"].get("created_at"))
         return {
             **make_header({"kind": "mashup", "selector": mashup_selector, "mashup_id": mid, "letter": filter_letter},
                           mashup_synced_at=state["synced_at"]),
@@ -685,7 +689,7 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
                 "benchmark": benchmark_out,
                 "participants": report.get("participants", []) if report and len(report.get("participants", [])) > 1 else [],
             },
-            "coaching": {"active_objectives": active_objs, "related_reviews": related_reviews},
+            "coaching": coaching(objectives=True, mashup_id=mid),
         }
 
     # --- Scope: single problem ---
@@ -736,7 +740,6 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
                 belongs=artifacts.problem_targets(enriched, {s["id"] for s in matching_sessions}, tracker.identify),
                 opened_at=latest.get("started_at"), closed_at=latest.get("solved_at") or latest.get("ended_at"),
             )
-        related_reviews = coach.list_reviews(coach_store, handle, limit=5, now=now, problem=code_str)
         return {
             **make_header({"kind": "problem", "problem": code_str}),
             "problem": sanitize_problem(enriched, show_details, show_topics),
@@ -747,7 +750,7 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
             "mashups": mashup_refs,
             **({"statement": stmt_out} if include_statement else {}),
             **({"code": code_out} if include_code else {}),
-            "coaching": {"related_reviews": related_reviews},
+            "coaching": coaching(problem=code_str),
         }
 
     # --- Scope: single virtual contest ---
@@ -779,7 +782,7 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
                 "notes": rep.get("notes", []), "problems": probs,
             },
             "baseline": tracker.data.get("baseline", {}),
-            "coaching": {"related_reviews": coach.list_reviews(coach_store, handle, limit=5, now=now, theme=str(vc_contest_id))},
+            "coaching": coaching(vc_id=vc_contest_id),
         }
 
     # --- Default Scope: compact longitudinal overview ---
@@ -848,9 +851,6 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
         topics_out = [{"topic": t, "priority": round(info["priority"], 3), "observations": info["evidence"]}
                       for t, info in ranked_topics]
 
-    coaching_out = coach.coaching_summary(coach_store, handle, fin_sessions, fin_mashups, now,
-                                          env["user"].get("created_at"))
-
     return {
         **make_header({"kind": "overview", "days": days, "limit": limit}),
         "active_problem": active_out,
@@ -872,7 +872,9 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
         },
         "virtual_contests": recent_vcs,
         "smart_topics": topics_out,
-        "coaching": coaching_out,
+        "coaching": coach.coaching_summary(coach_store, handle, fin_sessions, fin_mashups, now, env["user"].get("created_at"),
+                                           coach.played_contests(tracker.data.get("virtual_reports", {}).values()))
+                    if include_coaching else None,
     }
 
 
@@ -905,6 +907,8 @@ def digest_document(data, terminal=False):
         fresh_fields.append(("Warnings", "; ".join(fresh["stale_warnings"])))
     if fresh["unavailable"]:
         fresh_fields.append(("Unavailable", "; ".join(f"{u['component']}: {u['reason']}" for u in fresh["unavailable"])))
+    if data["coaching"] is None:
+        fresh_fields.append(("Coaching", "left out (--no-coaching); `gitgud coach` shows it"))
     doc.append(fields(fresh_fields))
 
     kind = scope["kind"]
@@ -950,7 +954,8 @@ def digest_document(data, terminal=False):
             doc += [heading("Weak topics (--smart)"),
                     table([("Topic", "<"), ("Priority", ">"), ("Obs", ">")],
                           [[t["topic"], f"{t['priority']:.2f}", str(t["observations"])] for t in data["smart_topics"]])]
-        doc += [heading("Coaching"), *coach.summary_document(data["coaching"])[1:]]
+        if data["coaching"] is not None:
+            doc += [heading("Coaching"), *coach.summary_document(data["coaching"])[1:]]
         return doc
 
     if kind in ("current", "session"):

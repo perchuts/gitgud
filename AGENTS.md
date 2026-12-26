@@ -53,7 +53,8 @@ gitgud_mashup_report.py   Signed native results, upsolves, report documents, pub
                      historical comparison (time since the previous AC).
 gitgud_coach.py      Durable longitudinal coaching memory (`coaching.json`): reviews separating facts
                      from interpretations, objectives with explicit user-agreement activation gate,
-                     horizon progress/due calculation, recurring themes.
+                     horizon progress/due calculation, themes with their hypotheses and evidence (`Events` decides
+                     which training event a reference means).
 gitgud_hints.py      Durable assistance tracking (`hints.json`): levels 1-5, categories, phases
                      (solving/upsolve/post_solve), 4-state assistance stats (unknown,
                      no_recorded_assistance, independent, assisted), optional independent confirmation.
@@ -77,11 +78,13 @@ test_gitgud.py       CLI-level behaviour (picking, filters, identity, config, ca
 test_training.py     Tracker sessions, --smart profile, virtual reports.
 test_notes.py        Notes, postmortems and the notes report, on sessions played through Tracker.
 test_render.py       The renderer: wrapping, alignment, colors, Markdown, when to wrap and color.
-test_coach.py        Coaching reviews, objectives, agreement gate, due horizons, locks, corruption checks.
+test_coach.py        Coaching reviews, hypotheses and their evidence, objectives, agreement gate, due horizons, locks,
+                     corruption checks.
 test_hints.py        Hint tracking, 4-state assistance stats, timeline interleaving, calibration isolation.
 test_artifacts.py    Statement inbox/isolation, code snapshots, honest provenance, sol.cpp reuse, security.
 test_digest.py       Structured digest scopes, mashup pointers, spoiler filtering, read-only refresh.
-test_skill.py        Skill installer, documented CLI command validation, 11-step cross-process workflow.
+test_skill.py        Skill installer, documented CLI command validation, cross-process workflows (an objective's life;
+                     a later agent revising an earlier one's hypothesis).
 ```
 Dependency direction: gitgud.py -> gitgud_notes.py -> gitgud_training.py <- gitgud_virtual.py; every
 module that builds output imports gitgud_render.py, which imports nothing of gitgud. The API function is
@@ -117,6 +120,9 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   - `mashups.json`: mashup manifests, originals, parameters, native IDs, and saved reports.
   - `coaching.json`: versioned per-handle coaching reviews (`facts` vs `interpretations`) and
     training objectives (`proposed` -> user-agreed `active` -> closed, append-only history & evaluations).
+    An interpretation may name an earlier one (`hypothesis`: `REVIEW_ID#N`), its evidence (`supporting_refs`,
+    `contradicting_refs`, `inconclusive_refs`) and a `status`; older records lack these fields. IDs of
+    interpretations, `revised_by` and the status `revised` are derived when reading, never stored.
   - `hints.json`: versioned per-handle assistance records (levels 1-5, categories, phases; `phase_inferred`
     when nobody stated the phase), `tracking_since`, and explicit independent confirmations.
   - `code.json` + `code_snapshots/`: solution file links and content-addressed SHA-256 snapshots.
@@ -234,7 +240,8 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   (even with `--refresh`, never closes sessions or picks problems) and strips ratings, tags, solve
   counts, original problem codes/URLs/filenames from every nested object for unsolved/blind problems
   unless `--show-details`/`--show-topics` are explicitly passed. That includes what other agents saved
-  (`digest.SpoilerFilter`, for every coaching record any command prints), file names of blind letters
+  (`digest.SpoilerFilter`, for every coaching record any command prints; themes and hypotheses are computed from
+  the filtered store), file names of blind letters
   (`public_link` / `public_snapshot`, also in error messages), `smart_topics` (null without
   `--show-topics`) and the fact that a problem is an open mashup letter. `--refresh` keeps going past mashups
   that can't be synced; saved results are shown with the reason in `freshness.unavailable`.
@@ -249,6 +256,16 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   `submission_content_verified: false` (`unassociated` or `user_claimed_unverified`) and warn on
   shared/reused files such as `sol.cpp`; `another_problem` decides both whether to show a file's
   current contents and whether to snapshot it automatically.
+- **Discussion isn't evidence**: `recurring_patterns` keeps apart mentions (`reviews`), distinct training events
+  (`events`: a contest or session once, however many reviews or problems of it; a problem and the session on it
+  are one) and the evidence each hypothesis cites. Themes are ranked by events, never by mentions. Two
+  interpretations are the same hypothesis only if the later one names the earlier: never compare texts. Without
+  evidence refs, the event a review is about is `unclassified`, never support, and an objective's verdict isn't
+  evidence for a hypothesis. A revised review stops counting but is always shown, marked (`revised_by`). No
+  scores and no decay: counts, dates and explicit statuses only.
+- **`digest --no-coaching`** doesn't read `coaching.json` at all and sets `coaching` to null in every scope. A new
+  digest field that carries what an agent concluded must respect it; the user's notes, postmortems and recorded
+  hints are evidence and stay. The skill uses it to assess evidence before reading earlier interpretations.
 - **The skill installer never destroys what it didn't make**: a copy the user edited (`copied_modified`) needs
   `--force`, an unrelated skill is never uninstalled, and a destination that is, contains or lies in the
   canonical source is refused even with `--force`.

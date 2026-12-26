@@ -7,6 +7,7 @@
 - Mashup problem (blind/upsolve):
   `gitgud digest --mashup latest --problem D --include-statement --include-code --format json`
   (Use `upsolving` or the explicit mashup ID as appropriate; pass `--refresh` if the user mentions new submissions.)
+- Coaching memory isn't needed to give a hint or debug a solution: judge the reasoning in front of you, not a habit someone recorded. Add `--no-coaching` to leave it out.
 - **Never guess a problem statement from its ID or title.** If `statement` is `null`, check `gitgud statement import` (if inbox is configured) or ask the user to capture it (`Alt+G` in the browser or paste it).
 - **Inspect `code` provenance carefully:**
   - `submission_content_verified` is always `false`. Never assume a local file matches a specific Codeforces submission unless the user confirms.

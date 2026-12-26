@@ -247,6 +247,191 @@ class CoachTests(unittest.TestCase):
         _, text, _ = self.run_cli(["coach", "objectives", "--due", "--handle", "tester", "--format", "markdown"])
         self.assertIn("can't be counted", text)
 
+    # --- themes, hypotheses and their evidence ---
+
+    M1, M2, M3 = "aaaa1111aaaa1111", "bbbb2222bbbb2222", "cccc3333cccc3333"
+
+    def review(self, now, *interpretations, mashup=None, **payload):
+        scope = {"kind": "mashup", "mashup_id": mashup} if mashup else {"kind": "general"}
+        return coach.add_review(self.coach_path, "tester", {"scope": scope, "summary": f"at {now}",
+                                                            "interpretations": list(interpretations), **payload}, now)[0]["id"]
+
+    def patterns(self, events=None, limit=0):
+        return {p["theme"]: p for p in coach.recurring_patterns(coach.load_store(self.coach_path), "tester", limit, events)}
+
+    @staticmethod
+    def ids(found):
+        return [e["id"] for e in found]
+
+    @staticmethod
+    def on(mashup):
+        return [{"kind": "mashup", "id": mashup}]
+
+    def test_reviews_of_the_same_training_event_are_one_event(self):
+        triage = {"text": "Poor triage", "tags": ["triage"]}
+        for n in range(3):
+            self.review(1000 + n, triage, mashup=self.M1)
+        theme = self.patterns()["triage"]
+        self.assertEqual((theme["reviews"], theme["events"]), (3, 1))
+        # A letter, a submission of it or a shortened ID are still that contest.
+        mashups = coach.Events(mashups=[{"id": self.M1, "at": 500}])
+        self.review(1010, {**triage, "supporting_refs": [{"kind": "problem", "id": "B"}, {"kind": "submission", "id": 77},
+                                                         {"kind": "mashup", "id": self.M1, "letter": "C"}]}, mashup=self.M1[:8])
+        theme = self.patterns(mashups)["triage"]
+        self.assertEqual((theme["reviews"], theme["events"], theme["last_event_at"]), (4, 1, 500))
+        # A problem and the practice session on it, too; another contest isn't.
+        sessions = coach.Events(sessions=[{"id": "sess01", "at": 700, "status": "solved", "problem": "1817C"}])
+        self.review(1020, {"text": "Slow proof", "tags": ["proofs"]}, scope={"kind": "problem", "problem": "1817C"})
+        self.review(1021, {"text": "Slow proof", "tags": ["proofs"]}, scope={"kind": "session", "session_id": "sess01"})
+        self.assertEqual(self.patterns(sessions)["proofs"]["events"], 1)
+        self.review(1022, {"text": "Slow proof", "tags": ["proofs"]}, mashup=self.M2)
+        self.assertEqual(self.patterns(sessions)["proofs"]["events"], 2)
+
+    def test_a_revised_diagnosis_stops_counting_but_stays_on_record(self):
+        first = self.review(1000, {"text": "Poor triage", "kind": "weakness", "tags": ["triage"]}, mashup=self.M1)
+        before = coach.load_store(self.coach_path)["handles"]["tester"]["reviews"][0]
+        second = self.review(1000, {"text": "Triage was fine", "kind": "strength", "tags": ["triage"]},  # in the same second
+                             mashup=self.M1, revises=first)
+        theme = self.patterns()["triage"]
+        self.assertEqual((theme["reviews"], theme["events"], theme["revised_review_ids"]), (2, 1, [first]))
+        self.assertEqual(theme["latest_text"], "Triage was fine")
+        self.assertEqual([(h["text"], h["status"]) for h in theme["hypotheses"]], [("Triage was fine", "open"), ("Poor triage", "revised")])
+        store = coach.load_store(self.coach_path)
+        self.assertEqual(store["handles"]["tester"]["reviews"][0], before, "the older record isn't touched")
+        self.assertEqual([(r["id"], r["revised_by"]) for r in coach.list_reviews(store, "tester")], [(second, []), (first, [second])])
+        self.assertEqual(coach.coaching_summary(store, "tester", [], [], 2000)["recent_reviews"][1]["revised_by"], [second])
+        self.assertEqual(coach.find_item(store, "tester", first + "#1"), ("review", {**before, "revised_by": [second]}))
+        for argv in (["coach"], ["coach", "history"], ["coach", "show", first]):
+            _, text, _ = self.run_cli([*argv, "--handle", "tester", "--format", "markdown"])
+            self.assertRegex(text, rf"(?i)revised by:? {second}")
+        # What only a revised review rested on counts no more, and a theme left without any other has no event.
+        wide = self.review(3000, {"text": "Slow starts", "tags": ["pace"], "supporting_refs": self.on(self.M1) + self.on(self.M2)})
+        self.assertEqual(self.patterns()["pace"]["events"], 2)
+        self.review(3001, mashup=self.M1, revises=wide)
+        pace = self.patterns()["pace"]
+        self.assertEqual((pace["reviews"], pace["events"], pace["hypotheses"][0]["status"]), (1, 0, "revised"))
+        self.assertEqual(self.ids(pace["hypotheses"][0]["supporting"]), [self.M1, self.M2], "what it claimed can still be read")
+
+    def test_contradicting_evidence_from_other_sessions_stays_apart_from_support(self):
+        claim = self.review(5000, {"text": "Stays too long on stuck problems", "kind": "weakness", "confidence": "medium",
+                                   "tags": ["triage"], "supporting_refs": self.on(self.M1)}, mashup=self.M1) + "#1"
+        self.review(6000, {"text": "Never stuck here", "hypothesis": claim, "inconclusive_refs": self.on(self.M2)}, mashup=self.M2)
+        events = coach.Events(mashups=[{"id": self.M1, "at": 100}, {"id": self.M2, "at": 200}, {"id": self.M3, "at": 300}])
+        theme = self.patterns(events)["triage"]
+        self.assertEqual((theme["events"], theme["hypothesis_count"]), (2, 1), "a follow-up needs no tag to be found")
+        self.assertEqual(theme["hypotheses"][0]["status"], "open")
+        last = self.review(7000, {"text": "Left B after 15m, twice", "hypothesis": claim, "status": "outdated", "confidence": "low",
+                                  "contradicting_refs": self.on(self.M3)}, mashup=self.M3)
+        [found] = self.patterns(events)["triage"]["hypotheses"]
+        self.assertEqual((found["id"], found["text"], found["confidence"]), (claim, "Stays too long on stuck problems", "medium"))
+        self.assertEqual([self.ids(found[name]) for name in ("supporting", "contradicting", "inconclusive", "unclassified")],
+                         [[self.M1], [self.M3], [self.M2], []])
+        self.assertEqual((found["status"], found["latest"]["review_id"], found["latest"]["text"]), ("outdated", last, "Left B after 15m, twice"))
+        self.assertEqual((found["last_event_at"], found["last_seen"]), (300, 7000), "when it was observed isn't when it was written about")
+        # It can come back, also by naming the follow-up; and revising a follow-up takes its verdict away.
+        again = self.review(8000, {"text": "40m on C", "hypothesis": last + "#1", "status": "open",
+                                   "supporting_refs": self.on("dddd4444dddd4444")}, mashup="dddd4444dddd4444")
+        [found] = self.patterns(events)["triage"]["hypotheses"]
+        self.assertEqual((found["status"], self.ids(found["supporting"])), ("open", [self.M1, "dddd4444dddd4444"]))
+        self.review(9000, revises=again, mashup="dddd4444dddd4444")
+        [found] = self.patterns(events)["triage"]["hypotheses"]
+        self.assertEqual((found["status"], self.ids(found["supporting"])), ("outdated", [self.M1]))
+
+    def test_hypotheses_that_share_a_theme_are_never_merged_by_their_words(self):
+        self.review(1000, {"text": "Stays too long on stuck problems", "tags": ["triage"], "supporting_refs": self.on(self.M1)},
+                    {"text": "Abandons promising ideas too early", "tags": ["triage"], "supporting_refs": self.on(self.M1)}, mashup=self.M1)
+        self.review(2000, {"text": "Stays too long on stuck problems", "tags": ["triage"], "supporting_refs": self.on(self.M2)}, mashup=self.M2)
+        theme = self.patterns()["triage"]
+        self.assertEqual((theme["reviews"], theme["events"], theme["hypothesis_count"]), (2, 2, 3))
+        self.assertEqual([self.ids(h["supporting"]) for h in theme["hypotheses"]], [[self.M2], [self.M1], [self.M1]])
+
+    def test_records_from_before_these_fields_stay_readable_and_unclassified(self):
+        old = {"id": "rev_old", "created_at": 1000, "summary": "s", "scope": {"kind": "mashup", "mashup_id": self.M1}, "refs": [],
+               "facts": [], "recommendations": [], "objective_ids": [], "analysis_markdown": None, "revises": None, "source": {},
+               "idempotency_key": None, "interpretations": [
+                   {"text": "Poor triage", "kind": "weakness", "confidence": "high", "tags": ["triage"], "supporting_refs": []},
+                   {"text": "Untagged", "kind": "note", "confidence": "low", "tags": [], "supporting_refs": self.on(self.M2)}]}
+        self.coach_path.parent.mkdir(parents=True)
+        self.coach_path.write_text(json.dumps({"version": 1, "handles": {"tester": {"reviews": [old], "objectives": []}}}), encoding="utf-8")
+        before = self.coach_path.read_bytes()
+        found = self.patterns()
+        [triage] = found["triage"]["hypotheses"]
+        self.assertEqual((triage["id"], triage["status"], triage["latest"]), ("rev_old#1", "open", None))
+        self.assertEqual((triage["supporting"], self.ids(triage["unclassified"])), ([], [self.M1]), "being about it isn't support")
+        self.assertEqual(self.ids(found["untagged"]["hypotheses"][0]["supporting"]), [self.M2], "what it did say is kept")
+        for argv in (["coach"], ["coach", "history"], ["coach", "patterns"], ["coach", "show", "rev_old"]):
+            for fmt in ("json", "markdown", "terminal"):
+                code, _, err = self.run_cli([*argv, "--handle", "tester", "--format", fmt])
+                self.assertEqual(code, 0, err)
+        self.assertEqual(self.coach_path.read_bytes(), before, "reading never rewrites it")
+        # And a new review can still say what later evidence means for it.
+        self.review(2000, {"text": "Fine", "hypothesis": "rev_old#1", "status": "refuted", "contradicting_refs": self.on(self.M2)})
+        self.assertEqual(self.patterns()["triage"]["hypotheses"][0]["status"], "refuted")
+
+    def test_missing_evidence_is_said_to_be_missing(self):
+        self.review(1000, {"text": "Rushes proofs", "tags": ["proofs"]})
+        self.review(1001, {"text": "Rushes tests", "tags": ["tests"], "supporting_refs": self.on(self.M1)})
+        found = self.patterns()
+        [claim] = found["proofs"]["hypotheses"]
+        self.assertEqual((found["proofs"]["events"], claim["last_event_at"]), (0, None))
+        self.assertEqual([claim[name] for name in ("supporting", "contradicting", "inconclusive", "unclassified")], [[], [], [], []])
+        self.assertEqual(found["tests"]["hypotheses"][0]["supporting"], [{"kind": "mashup", "id": self.M1, "at": None}], "undated, not dropped")
+        _, text, _ = self.run_cli(["coach", "patterns", "--handle", "tester", "--format", "markdown"])
+        self.assertIn("evidence: no evidence cited", text)
+        self.assertIn("evidence: 1 for ·", text)
+
+    def test_themes_are_ranked_by_events_and_open_hypotheses_not_by_mentions(self):
+        for n in range(5):
+            self.review(3000 + n, {"text": f"Triage, take {n}", "tags": ["triage"]}, mashup=self.M1)
+        closed = self.review(1000, {"text": "Skips proofs", "tags": ["proofs"]}, mashup=self.M1)
+        for n, mashup in enumerate((self.M1, self.M2)):
+            self.review(1001 + n, {"text": "Skips small cases", "tags": ["testing"]}, mashup=mashup)
+        for n, mashup in enumerate((self.M1, self.M2, self.M3)):
+            self.review(5000 + n, {"text": "Proved it", "hypothesis": closed + "#1", "status": "refuted",
+                                   "contradicting_refs": self.on(mashup)}, mashup=mashup)
+        self.assertEqual(list(self.patterns()), ["testing", "triage", "proofs"])
+        self.assertEqual(self.patterns()["proofs"]["events"], 3)
+        summary = {p["theme"]: p for p in coach.coaching_summary(coach.load_store(self.coach_path), "tester", [], [], 9000)["recurring_patterns"]}
+        self.assertEqual((len(summary["triage"]["hypotheses"]), summary["triage"]["hypothesis_count"]), (coach.SUMMARY_HYPOTHESES, 5))
+        _, text, _ = self.run_cli(["coach", "--handle", "tester", "--format", "markdown"])
+        self.assertIn("2 more: see `gitgud coach patterns`", text)
+
+    def test_a_link_has_to_name_a_saved_interpretation(self):
+        first = self.review(1000, {"text": "a"}, mashup=self.M1)
+        before = self.coach_path.read_bytes()
+        for wrong in ("rev_nope#1", first, first + "#2", first + "#0"):
+            with self.subTest(wrong), self.assertRaises(NotFoundError):
+                self.review(2000, {"text": "b", "hypothesis": wrong})
+        for item in ({"text": "b", "status": "refuted"}, {"text": "b", "status": "wrong", "hypothesis": first + "#1"},
+                     {"text": "b", "hypothesis": first + "#1", "contradicting_refs": ["m1"]}, {"text": "b", "hypothesis": 1}):
+            with self.subTest(item), self.assertRaises(ValidationError):
+                self.review(2000, item)
+        self.assertEqual(self.coach_path.read_bytes(), before)
+        payload = {"scope": "general", "summary": "s", "interpretations": [{"text": "b", "hypothesis": "rev_nope#1"}]}
+        code, _, err = self.run_cli(["coach", "review", "add", "--json-stdin", "--handle", "tester"], json.dumps(payload))
+        self.assertEqual((code, "rev_nope#1" in err), (3, True))
+
+    def test_what_an_objective_achieved_is_not_evidence_for_the_diagnosis(self):
+        first = self.review(1000, {"text": "Skips small cases", "tags": ["testing"]}, mashup=self.M1)
+        obj = self.objective(1100, status="active", agreed_by_user=True, origin_review_id=first, horizon={"kind": "mashups", "target_count": 1})
+        before = self.patterns()
+        coach.evaluate_objective(self.coach_path, "tester", obj["id"], {"verdict": "improving", "summary": "s", "mashup_refs": [self.M2]}, 1300)
+        self.assertEqual(self.patterns(), before)
+        # And linking evidence leaves the objective as it was: its horizon, evaluations and status are separate.
+        store = coach.load_store(self.coach_path)
+        objectives = coach.list_objectives(store, "tester", [], [{"id": self.M2, "at": 1200}], 1400)
+        self.review(1500, {"text": "Tested", "hypothesis": first + "#1", "status": "outdated", "contradicting_refs": self.on(self.M2)}, mashup=self.M2)
+        self.assertEqual(coach.list_objectives(coach.load_store(self.coach_path), "tester", [], [{"id": self.M2, "at": 1200}], 1400), objectives)
+
+    def test_reviews_are_found_by_the_events_their_evidence_names(self):
+        self.review(1000, {"text": "a", "supporting_refs": self.on(self.M1)}, scope="period")
+        self.review(1001, {"text": "b"}, scope={"kind": "vc", "contest_id": 1975})
+        self.review(1002, {"text": "Rushed in 1975"})
+        store = coach.load_store(self.coach_path)
+        self.assertEqual([r["summary"] for r in coach.list_reviews(store, "tester", mashup_id=self.M1)], ["at 1000"])
+        self.assertEqual([r["summary"] for r in coach.list_reviews(store, "tester", vc_id=1975)], ["at 1002", "at 1001"])
+        self.assertEqual(coach.list_reviews(store, "tester", vc_id=1976), [])
+
 
 if __name__ == "__main__":
     unittest.main()

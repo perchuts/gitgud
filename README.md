@@ -699,6 +699,7 @@ gitgud digest --mashup upsolving --problem D --refresh          # single letter 
 gitgud digest --problem 1817C --format json                     # single problem across history
 gitgud digest --session SESSION_ID --format json                # single practice session
 gitgud digest --vc 1975 --format json                           # saved virtual contest report
+gitgud digest --days 30 --no-coaching --format json             # only the evidence, without earlier coaching
 ```
 
 `gitgud digest` is strictly read-only (even with `--refresh`, it never closes sessions or picks new
@@ -710,6 +711,9 @@ problems), reports data freshness explicitly, distinguishes `latest-generated`, 
 - `freshness.submissions_last_checked` is when gitgud last synced; `newest_submission_at` is when you last submitted.
 - Without `--show-topics`, `smart_topics` is `null`: the weak topics can include those of a letter you
   haven't solved yet. `--problem CODE` doesn't say that the problem is an open letter of a mashup.
+- `--no-coaching` (any scope and format) leaves out saved coaching reviews and objectives, so that an agent can
+  look at your practice before reading what earlier agents made of it. `coaching` is then `null`. Your own notes,
+  postmortems, submissions, recorded hints and benchmarks stay.
 - `--include-code` and `--include-statement` put the complete code, snapshots and statement in every format.
 
 ### Persistent coaching memory (`gitgud coach`)
@@ -726,9 +730,18 @@ gitgud coach review add --json-stdin                    # save facts vs. interpr
 gitgud coach objective add --json-stdin                 # defaults to proposed; requires --agree to activate
 gitgud coach objective update OBJ_ID --status active --agree
 gitgud coach objective evaluate OBJ_ID --json-stdin     # append an evaluation and optionally close
-gitgud coach patterns                                   # recurring themes across reviews
+gitgud coach patterns                                   # themes across reviews, their hypotheses and evidence
 ```
 
+- **Being discussed often isn't evidence.** For each theme, `coach patterns` tells apart how many reviews discuss it
+  and how many distinct training events those rest on: several reviews of one contest are one event. Under it,
+  each hypothesis has its own evidence for, against and inconclusive, and the date of the newest event.
+- A hypothesis is `open`, `refuted` (it was wrong), `outdated` (it was right, but you corrected it) or `revised` (the
+  review that stated it was revised later). Nothing is deleted, and lists mark revised reviews.
+- An agent links a new observation to an earlier hypothesis with optional fields of an interpretation:
+  `hypothesis` (`"rev_1234567890ab#1"`, the first interpretation of that review), `supporting_refs`,
+  `contradicting_refs`, `inconclusive_refs` and `status`. gitgud never guesses from the wording that two
+  hypotheses agree, and reviews without these fields count as *not classified*, not as support.
 - An objective counts practice from the moment you agree to it. Reopening a closed one needs `--agree` again
   and starts a new count.
 - Sessions live in the cache. If you delete it, an objective measured in sessions may be missing evidence:

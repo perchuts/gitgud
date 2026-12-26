@@ -26,6 +26,7 @@ import gitgud_hints as hints
 import gitgud_mashup as mashup
 import gitgud_mashup_report as mashup_report
 import gitgud_notes as notes
+import gitgud_receiver as receiver
 import gitgud_render as render
 import gitgud_skill as skill
 import gitgud_training as training
@@ -557,6 +558,7 @@ COMMANDS = {
     "statement": "manage locally captured problem statements",
     "code": "associate and snapshot local solution files for problems",
     "skill": "install, verify or uninstall the portable gitgud Agent Skill",
+    "receiver": "save the statements of the problems you open in the browser by themselves (set up once)",
     "config": "open your defaults and profiles in your editor",
 }
 # Commands that can start a new active problem (and so wrap up a solve they notice first).
@@ -567,7 +569,7 @@ REPORT_COMMANDS = ("stats", "solved", "topics", "vc", "notes")
 REPORT_FORMATS = ("terminal", "markdown")
 AGENT_FORMATS = ("terminal", "markdown", "json")
 # Commands that only use the local files and never contact Codeforces (see run_offline; `digest --refresh` syncs read-only).
-OFFLINE_COMMANDS = ("note", "notes", "config", "digest", "coach", "hint", "statement", "code", "skill")
+OFFLINE_COMMANDS = ("note", "notes", "config", "digest", "coach", "hint", "statement", "code", "skill", "receiver")
 # Flags from before the subcommands, mapped to what replaced them (for a helpful error).
 RENAMED_FLAGS = {
     "--give-up": "gitgud give-up [TIME]",
@@ -670,6 +672,13 @@ def command_parser(command):
         ap.add_argument("--copy", action="store_true", help="copy files instead of symlinking")
         ap.add_argument("--force", action="store_true", help="also replace an unrelated skill in the way, or (install and uninstall) discard "
                                                                   "your own edits to an installed copy")
+        ap.add_argument("--format", choices=AGENT_FORMATS, help="terminal, markdown or json")
+        return ap
+    if command == "receiver":
+        ap.epilog = "Works with userscripts/gitgud-statement.user.js. No handle required."
+        ap.add_argument("action", nargs="?", choices=("install", "status", "uninstall"), default="status",
+                        help="install (prints the code to paste into the script), status (default), or uninstall")
+        ap.add_argument("--new-key", action="store_true", help="install: replace the secret key, disconnecting the script")
         ap.add_argument("--format", choices=AGENT_FORMATS, help="terminal, markdown or json")
         return ap
     if command == "mashup":
@@ -845,7 +854,7 @@ def parse_args(argv=None):
         sys.exit()
     ap = command_parser(command)
     ap.set_defaults(command=command)
-    if command in ("config", "skill"):
+    if command in ("config", "skill", "receiver"):
         return ap.parse_args(argv)  # No handle or valid config required.
     combined = config_args(ap, argv) + argv
     for token in combined:
@@ -2101,6 +2110,12 @@ def run_statement(args):
                **({"reason": reason} if reason else {})}
         emit_agent(args, out, lambda _: [render.para(f"Statement {key}: {status}{f' ({reason})' if reason else ''}.")])
 
+    def report_several(res):
+        emit_agent(args, res, lambda _: [
+            render.para("Imported: " + ", ".join(f"{len(res[name])} {name}" for name in res) + "."),
+            *([render.items([f"{item.get('key') or item['file']}: {item['reason']}"
+                             for item in res["skipped"] + res["invalid"]])] if res["skipped"] or res["invalid"] else [])])
+
     if args.action == "list":
         listing = artifacts.list_statements(cache_dir(), hidden)
         emit_agent(args, {"statements": listing}, lambda _: artifacts.statements_document(listing))
@@ -2112,15 +2127,15 @@ def run_statement(args):
             raise training.ValidationError("pass a captured file/directory or configure --statement-inbox")
         p = Path(src).expanduser()
         if p.is_dir():
-            res = artifacts.ingest_inbox(cache_dir(), p, now)
-            emit_agent(args, res, lambda _: [
-                render.para("Imported: " + ", ".join(f"{len(res[name])} {name}" for name in res) + "."),
-                *([render.items([f"{item.get('key') or item['file']}: {item['reason']}"
-                                 for item in res["skipped"] + res["invalid"]])] if res["skipped"] or res["invalid"] else [])])
+            report_several(artifacts.ingest_inbox(cache_dir(), p, now))
             return
         if not p.is_file():
             raise training.NotFoundError(f"no such file or directory: {p}")
-        capture = artifacts.parse_capture(p.read_text(encoding="utf-8"))
+        captures = artifacts.captures_in(p.read_text(encoding="utf-8"))
+        if len(captures) != 1:
+            report_several(artifacts.save_captures(cache_dir(), captures, "file", now))
+            return
+        capture = artifacts.parse_capture(captures[0])
         key = artifacts.capture_key(capture)
         report(key, *artifacts.save_statement(cache_dir(), key, capture, "file", now))
         return
@@ -2145,7 +2160,13 @@ def run_statement(args):
         # Accept either userscript JSON capture or plain Markdown text
         stripped = raw.strip()
         if stripped.startswith("{"):
-            capture = artifacts.parse_capture(stripped)
+            captures = artifacts.captures_in(stripped)
+            if len(captures) != 1:  # a page with every problem: each says which one it is
+                if args.mashup_selector or args.problem or args.session_id:
+                    raise training.ValidationError("this has the statements of several problems; save it without --problem, --mashup or --session")
+                report_several(artifacts.save_captures(cache_dir(), captures, method, now))
+                return
+            capture = artifacts.parse_capture(captures[0])
         else:
             capture = {"target": None, "title": args.title or "", "time_limit": "", "memory_limit": "",
                        "statement_markdown": stripped, "input_spec": "", "output_spec": "",
@@ -2286,13 +2307,30 @@ def run_skill(args):
     emit_agent(args, data, lambda _: skill.uninstall_document(data))
 
 
+def run_receiver(args):
+    base = Path(CONFIG_FILE).parent
+    where = base, base.parent / "systemd" / "user"  # where systemd looks for the user's services
+    if args.action == "install":
+        data = receiver.install(*where, cache_dir(), new_key=args.new_key, run=receiver.systemctl, probe=receiver.check)
+        emit_agent(args, data, lambda _: receiver.install_document(data))
+    elif args.action == "uninstall":
+        data = receiver.uninstall(*where, run=receiver.systemctl)
+        emit_agent(args, data, lambda _: receiver.uninstall_document(data))
+    else:
+        data = receiver.status(*where, probe=receiver.check)
+        emit_agent(args, data, lambda _: receiver.status_document(data))
+
+
 def run_offline(args):
-    """Offline commands: config, skill, note, notes, digest, coach, hint, statement, code."""
+    """Offline commands: config, skill, receiver, note, notes, digest, coach, hint, statement, code."""
     if args.command == "config":
         run_config(args)
         return
     if args.command == "skill":
         run_skill(args)
+        return
+    if args.command == "receiver":
+        run_receiver(args)
         return
     if args.command == "digest":
         run_digest(args)

@@ -184,6 +184,8 @@ gitgud statement show --format json
 gitgud statement show --mashup latest-finished --problem D --format json
 gitgud statement import ~/Downloads --format json
 gitgud statement list --format json
+# Does the browser save opened problems by itself?
+gitgud receiver status --format json
 
 gitgud code link ~/cp/1817C.cpp --format json
 gitgud code snapshot --label rejected --submission-id 299001122 --format json
@@ -193,10 +195,12 @@ gitgud code list --format json
 
 `statement import` reports `skipped` captures: older or less complete than the saved one.
 
+`gitgud receiver` lets the userscript save every problem the user opens, without a key press. Setting it up is the user's choice, and `install` prints a secret code: suggest that they run `gitgud receiver install` in their own terminal instead of running it for them, and never ask for the code.
+
 ## Recovery Checklist When Data Is Missing
 
 1. **Stale results / missing recent contest:** rerun with `--refresh`.
 2. **Unattached mashup:** check `gitgud mashup status --refresh` or ask user for Gym ID (`gitgud mashup attach CONTEST_ID`).
-3. **Missing statement (exit 3):** run `gitgud statement import` if `--statement-inbox` is set; otherwise ask the user to paste it (store it with `gitgud statement save --stdin`), or to press `Alt+G` on the problem page if they use the userscript and then run `gitgud statement save --clipboard`.
+3. **Missing statement (exit 3):** if `gitgud receiver status` says it works, ask the user to open the problem in the browser and read again. Otherwise run `gitgud statement import` if `--statement-inbox` is set, or ask the user to paste it (store it with `gitgud statement save --stdin`), or to press `Alt+G` on the problem page if they use the userscript and then run `gitgud statement save --clipboard`.
 4. **Missing code (exit 3):** ask which file holds the solution (`gitgud code link FILE`); if `current.may_belong_to_another_problem` is true, read `snapshots` instead of `current`.
 5. **Exit 4 (API/network/auth):** report the exact error and offer to continue on cached data (`--offline`).

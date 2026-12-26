@@ -71,7 +71,7 @@ class SkillTests(unittest.TestCase):
                     # Replace obvious uppercase placeholders with valid sample values
                     normalized = [placeholder_map.get(t, t) for t in tokens]
                     # Commands other than config/skill require --handle when no config file exists
-                    if normalized[0] not in ("config", "skill") and "--handle" not in normalized:
+                    if normalized[0] not in ("config", "skill", "receiver") and "--handle" not in normalized:
                         normalized += ["--handle", "tester"]
                     try:
                         gitgud.parse_args(normalized)

@@ -6,7 +6,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const {extract, targetOf, filename} = require("./gitgud-statement.user.js");
+const {extract, extractPage, targetOf, filename, connection} = require("./gitgud-statement.user.js");
 
 const VOID = new Set(["br", "img", "hr", "input", "meta", "link"]);
 const ENTITIES = {"&lt;": "<", "&gt;": ">", "&amp;": "&", "&nbsp;": " ", "&quot;": '"', "&#39;": "'"};
@@ -98,8 +98,8 @@ test("a problem page becomes Markdown with TeX, samples, limits and warnings", (
 });
 
 // The script as the browser runs it, on a page that records what is added to it, copied and downloaded.
-function visit(html, {clipboard = async () => {}} = {}) {
-    const seen = {shown: [], added: 0, copied: [], downloads: [], timers: []};
+function visit(html, {clipboard = async () => {}, code = "", pathname = "/contest/1817/problem/C", respond = () => 200, invalid = 0} = {}) {
+    const seen = {shown: [], added: 0, copied: [], downloads: [], timers: [], sent: [], stored: code, menu: null};
     const root = parse(html);
     let onKey;
     const document = {
@@ -112,9 +112,16 @@ function visit(html, {clipboard = async () => {}} = {}) {
         },
         addEventListener: (type, handler) => { assert.equal(type, "keydown"); onKey = handler; }
     };
-    const context = {document, location: {pathname: "/contest/1817/problem/C", origin: "https://codeforces.com"}, Blob: class {},
+    const context = {document, location: {pathname, origin: "https://codeforces.com"}, Blob: class {},
         URL: {createObjectURL: () => "blob:x", revokeObjectURL() {}}, setTimeout: f => seen.timers.push(f),
-        navigator: {clipboard: {writeText: async text => { await clipboard(); seen.copied.push(text); }}}};
+        navigator: {clipboard: {writeText: async text => { await clipboard(); seen.copied.push(text); }}},
+        GM_getValue: () => seen.stored, GM_setValue: (_, value) => { seen.stored = value; },
+        GM_registerMenuCommand: (_, action) => { seen.menu = action; }, prompt: () => seen.typed,
+        GM_xmlhttpRequest: request => {
+            seen.sent.push(request);
+            const status = respond(seen.sent.length);
+            if (status) request.onload({status, responseText: JSON.stringify({saved: 1, invalid})}); else request.onerror();
+        }};
     context.window = context;
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, "gitgud-statement.user.js"), "utf8"), context);
     seen.press = async keys => {
@@ -155,6 +162,96 @@ test("only Alt+Shift+G downloads, and an unusable page or clipboard is said, not
     const refused = visit(page, {clipboard: async () => { throw new Error("denied"); }});
     await refused.press();
     assert.match(refused.shown[0].textContent, /refused the clipboard/);
+});
+
+const CODE = "24680." + "ab".repeat(32);
+const every = page.replace("C. Trees and Segments", "A. Trees and Segments") +
+    page.replace("C. Trees and Segments", "B1. Harder Trees") + page.replace("C. Trees and Segments", "Announcement");
+
+test("the page with all problems gives each of them, as its own page would", () => {
+    const root = parse(every), base = "https://codeforces.com/gym/104000";
+    const result = extractPage(root, "/gym/104000/problems", base + "/problems", 5);
+    assert.deepEqual(result.captures.map(c => [c.target.index, c.title, c.samples.length]),
+        [["A", "Trees and Segments", 2], ["B1", "Harder Trees", 2]], "a statement without a letter can't be told apart: left out");
+    const alone = extract(parse(page.replace("C. Trees and Segments", "B1. Harder Trees")), "/gym/104000/problem/B1", base + "/problem/B1", 5);
+    assert.deepEqual(result.captures[1], alone, "so both pages open at once save the same");
+    assert.equal(filename(result), "gitgud-statement-gym-104000-all.json");
+    assert.deepEqual(extractPage(parse(page), "/contest/1817/problem/C", url, 1), extract(parse(page), "/contest/1817/problem/C", url, 1));
+});
+
+test("nothing is sent until connected, and then every opened problem is, silently and only to this computer", async () => {
+    const before = visit(page);
+    assert.deepEqual([before.sent.length, before.added], [0, 0]);
+
+    const seen = visit(page, {code: CODE});
+    assert.deepEqual([seen.sent.length, seen.added, seen.copied.length, seen.downloads.length], [1, 0, 0, 0]);
+    const [request] = seen.sent;
+    assert.deepEqual([request.method, request.url, request.anonymous], ["POST", "http://127.0.0.1:24680/statements", true]);
+    assert.equal(request.headers["X-Gitgud-Key"], "ab".repeat(32));
+    assert.doesNotMatch(request.data, /abababab|tag-box|2400/);
+
+    const all = visit(every.slice(0, every.lastIndexOf("<html>")), {code: CODE, pathname: "/gym/104000/problems"});
+    assert.equal(all.added, 0);
+    assert.deepEqual(JSON.parse(all.sent[0].data).captures.map(c => c.target), [
+        {kind: "gym", contestId: 104000, index: "A"}, {kind: "gym", contestId: 104000, index: "B1"}]);
+    await all.press();
+    assert.equal(all.shown[0].textContent, "gitgud: 2 statements copied");
+});
+
+test("whatever wasn't saved is said, so nobody counts on it", () => {
+    for (const pathname of ["/gym/104000/problems", "/gym/104000/problem/A"]) {
+        const empty = visit("<html><body><p>Please log in</p></body></html>", {code: CODE, pathname});
+        assert.equal(empty.sent.length, 0);
+        assert.match(empty.shown[0].textContent, /no statement found/);
+    }
+    const unnamed = visit(every, {code: CODE, pathname: "/gym/104000/problems"});
+    assert.equal(unnamed.shown[0].textContent, "gitgud: 1 statement on this page not saved");
+    const refused = visit(every, {code: CODE, pathname: "/gym/104000/problems", invalid: 1});
+    assert.equal(refused.shown[0].textContent, "gitgud: 2 statements on this page not saved");
+});
+
+test("saving on load doesn't depend on whether MathJax has drawn the formulas yet", () => {
+    const body = tex => `<div class="problem-statement"><div class="header"><div class="title">A. X</div></div><div><p>Given ${tex}</p></div></div>`;
+    const at = html => extract(parse(html), "/contest/1/problem/A", url, 1);
+    const drawn = '<span class="MathJax_Preview"></span><span class="MathJax">n2</span><script type="math/tex">n^2</script> and ' +
+        '<span class="MathJax_Display">s</span><script type="math/tex; mode=display">s</script>';
+    const halfway = '<span class="MathJax_Preview"></span><script type="math/tex">n^2</script> and $$$$$$s$$$$$$';
+    for (const html of [halfway, drawn]) assert.deepEqual(at(body(html)), at(body("$$$n^2$$$ and $$$$$$s$$$$$$")));
+    assert.equal(at(body(drawn)).statement_markdown, "Given $n^2$ and $$s$$");
+});
+
+test("a busy receiver is tried again, and a failure is said once", () => {
+    const busy = visit(page, {code: CODE, respond: n => n === 1 ? 0 : 200});
+    assert.equal(busy.added, 0);
+    busy.timers.shift()();
+    assert.deepEqual([busy.sent.length, busy.added], [2, 0]);
+
+    const gone = visit(page, {code: CODE, respond: () => 0});
+    gone.timers.shift()();
+    gone.timers.shift()();
+    assert.equal(gone.sent.length, 3);
+    assert.match(gone.shown[0].textContent, /not saved/);
+
+    const revoked = visit(page, {code: CODE, respond: () => 403});
+    assert.deepEqual([revoked.sent.length, revoked.timers.length], [1, 1], "a wrong key isn't tried again");
+    assert.match(revoked.shown[0].textContent, /connect again/);
+});
+
+test("the menu connects with the code, refuses anything else and disconnects", () => {
+    assert.equal(connection("1.2"), null);
+    const seen = visit(page);
+    seen.typed = "hello";
+    seen.menu();
+    assert.deepEqual([seen.stored, seen.sent.length], ["", 0]);
+    seen.typed = " " + CODE + "\n";
+    seen.menu();
+    assert.deepEqual([seen.stored, seen.sent.length, seen.shown[0].textContent], [CODE, 1, "gitgud: connected, and this page was saved"]);
+    seen.typed = null;
+    seen.menu();
+    assert.equal(seen.stored, CODE);
+    seen.typed = "";
+    seen.menu();
+    assert.equal(seen.stored, "");
 });
 
 test("the sidebar's tags and ratings never enter the capture", () => {

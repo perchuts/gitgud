@@ -1,7 +1,7 @@
 """Problem statements and solution files, kept locally so an agent never has to be handed them.
 
 Statements are captured from the page the user is viewing (userscripts/gitgud-statement.user.js
-copies it to the clipboard or downloads a JSON file) and cached in `statements/`: gitgud never guesses
+sends it to gitgud_receiver.py, copies it to the clipboard or downloads a JSON file) and cached in `statements/`: gitgud never guesses
 a statement from a problem's ID or title, and says plainly when it has none. A blind mashup's
 statement is looked up under its Gym or mashup letter only, never under the original problem, so
 reading it can't reveal what the problem was before the user has solved it.
@@ -30,6 +30,9 @@ from gitgud_training import (GitgudError, NotFoundError, ValidationError, date_l
 STATEMENT_FORMAT = 1
 CODE_FORMAT = 1
 MAX_CAPTURE_BYTES = 512 * 1024
+PAGE_KIND = "gitgud-statements"      # the captures of a page that shows every problem of a contest
+MAX_PAGE_BYTES = 4 * 1024 * 1024
+MAX_PAGE_CAPTURES = 60
 MAX_CODE_BYTES = 256 * 1024
 CODE_LABELS = re.compile(r"[a-z0-9_-]{1,30}")
 SOURCE_EXTENSIONS = (".cpp", ".cc", ".cxx", ".c", ".py", ".rs", ".java", ".go", ".kt", ".cs", ".js", ".ts", ".hs", ".ml")
@@ -108,6 +111,23 @@ def parse_capture(raw):
             "captured_at": captured if type(captured) is int else None}
 
 
+def captures_in(raw):
+    """The captures (not validated yet) in what the userscript made: one, or those of a page with all problems."""
+    if isinstance(raw, (str, bytes)):
+        if len(raw) > MAX_PAGE_BYTES:
+            raise ValidationError("the statement capture is too large")
+        try:
+            raw = json.loads(raw)
+        except ValueError as error:
+            raise ValidationError(f"the statement capture isn't JSON ({error})") from error
+    if not isinstance(raw, dict) or raw.get("kind") != PAGE_KIND:
+        return [raw]
+    captures = raw.get("captures")
+    if raw.get("v") != STATEMENT_FORMAT or not isinstance(captures, list) or len(captures) > MAX_PAGE_CAPTURES:
+        raise ValidationError(f"not a gitgud page of statements (expected v {STATEMENT_FORMAT}, at most {MAX_PAGE_CAPTURES} captures)")
+    return captures
+
+
 def capture_key(capture):
     target = capture["target"]
     if target is None:
@@ -162,6 +182,23 @@ def list_statements(cache_dir, hidden=lambda key: False):
     return found
 
 
+def save_captures(cache_dir, captures, method, now, captured_at=None, source=None):
+    """Store several captures, each where its own target says. A bad one is reported and never keeps the others from
+    being saved. Returns {"saved": [keys], "unchanged": [keys], "skipped": [{"key", "reason"}],
+    "invalid": [{"file", "reason"}]}, with `source` (a file name) or the position as "file"."""
+    result = {"saved": [], "unchanged": [], "skipped": [], "invalid": []}
+    for position, raw in enumerate(captures, 1):
+        try:
+            capture = parse_capture(raw)
+            key = capture_key(capture)
+            capture["captured_at"] = capture["captured_at"] or captured_at
+            _, status, reason = save_statement(cache_dir, key, capture, method, now, keep_newer=True)
+            result[status].append({"key": key, "reason": reason} if reason else key)
+        except (OSError, GitgudError) as error:
+            result["invalid"].append({"file": source or f"statement {position}", "reason": str(error)})
+    return result
+
+
 def ingest_inbox(cache_dir, inbox, now):
     """Import the `gitgud-statement*.json` files the userscript downloaded into `inbox`. Files stay
     where they are (an import twice is a no-op); a bad file is reported, never fatal. The browser names
@@ -174,13 +211,12 @@ def ingest_inbox(cache_dir, inbox, now):
         raise NotFoundError(f"the statement inbox {directory} doesn't exist")
     for path in sorted(directory.glob("gitgud-statement*.json")):
         try:
-            if path.stat().st_size > MAX_CAPTURE_BYTES:
+            if path.stat().st_size > MAX_PAGE_BYTES:
                 raise ValidationError("too large")
-            capture = parse_capture(path.read_text(encoding="utf-8"))
-            key = capture_key(capture)
-            capture["captured_at"] = capture["captured_at"] or int(path.stat().st_mtime)
-            _, status, reason = save_statement(cache_dir, key, capture, "file", now, keep_newer=True)
-            result[status].append({"key": key, "reason": reason} if reason else key)
+            found = save_captures(cache_dir, captures_in(path.read_text(encoding="utf-8")), "file", now,
+                                  int(path.stat().st_mtime), path.name)
+            for name in result:
+                result[name] += found[name]
         except (OSError, GitgudError, UnicodeDecodeError) as error:
             result["invalid"].append({"file": path.name, "reason": str(error)})
     return result

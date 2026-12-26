@@ -1,30 +1,40 @@
 // ==UserScript==
 // @name         gitgud · Codeforces statements
 // @namespace    https://github.com/perchuts/gitgud
-// @version      1.1.0
-// @description  Alt+G copies the statement of the problem page you are viewing for gitgud. Shows nothing until then.
+// @version      1.2.0
+// @description  Saves the statement of the problems you open for gitgud on this computer (once connected). Alt+G copies it.
 // @match        https://codeforces.com/contest/*/problem/*
 // @match        https://codeforces.com/problemset/problem/*/*
 // @match        https://codeforces.com/gym/*/problem/*
+// @match        https://codeforces.com/contest/*/problems*
+// @match        https://codeforces.com/gym/*/problems*
 // @run-at       document-idle
 // @noframes
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @connect      127.0.0.1
 // @license      MIT
 // ==/UserScript==
 
 // Reads only what the page shows inside `.problem-statement` (never the sidebar, which has tags and
-// ratings), writes nothing to Codeforces and sends nothing anywhere. It adds nothing to the page until
-// a key is pressed: Alt+G puts the statement on the clipboard (`gitgud statement save --clipboard` reads
-// it) and Alt+Shift+G downloads it as a file (`gitgud statement import`, --statement-inbox). The extractor
-// only uses childNodes / nodeType / tagName / getAttribute / nodeValue, so test-statement.cjs can run it
-// on a small DOM, without a browser.
+// ratings) and writes nothing to Codeforces. Once connected to `gitgud receiver` (its code is pasted in the
+// Tampermonkey menu, once), it sends the statement of every problem page the user opens to this computer
+// and nowhere else, silently; until then it sends nothing. It loads no page by itself. By hand, Alt+G puts the
+// statement on the clipboard (`gitgud statement save --clipboard` reads it) and Alt+Shift+G downloads it as
+// a file (`gitgud statement import`, --statement-inbox). Nothing is ever added to the page but a short
+// message after a key or a problem. The extractor only uses childNodes / nodeType / tagName /
+// getAttribute / nodeValue, so test-statement.cjs can run it on a small DOM, without a browser.
 
 (() => {
     "use strict";
 
     const ELEMENT = 1, TEXT = 3;
     const FORMAT = 1;
-    const NOTE_MS = 1500;  // how long the answer to the key stays on the page
+    const NOTE_MS = 1500, PROBLEM_MS = 5000;  // how long a message stays on the page
+    const RETRY_MS = [1000, 4000];  // many tabs opened at once can find the receiver busy
+    const CODE = "receiver";  // where Tampermonkey keeps the code, also through updates of the script
     const MATH_CLASSES = ["MathJax", "MathJax_Preview", "MathJax_Display", "MathJax_Processing", "MJX_Assistive_MathML"];
     const SECTIONS = ["input-specification", "output-specification", "sample-tests", "note"];
 
@@ -196,18 +206,93 @@
         return capture;
     }
 
-    const filename = capture => capture.target
-        ? `gitgud-statement-${capture.target.kind}-${capture.target.contestId}-${capture.target.index}.json`
-        : "gitgud-statement.json";
+    // Everything a page shows: one capture, or, for the page with all the problems of a contest, each of them as if
+    // its own page were open. There the title says which letter it is ("A. Name"), wherever on the page it stands.
+    function extractPage(root, pathname, url, now) {
+        const all = /^\/(contest|gym)\/(\d+)\/problems\/?$/.exec(pathname);
+        if (!all) return extract(root, pathname, url, now);
+        const captures = [], pages = find(root, n => has(n, "problem-statement"));
+        for (const page of pages) {
+            const heading = find(page, n => has(n, "title"))[0];
+            const letter = /^\s*([A-Z][0-9]*)\.\s/.exec(heading ? textOf(heading) : "");
+            if (!letter) continue;
+            const own = "/" + all[1] + "/" + all[2] + "/problem/" + letter[1];
+            captures.push(extract({nodeType: ELEMENT, tagName: "div", childNodes: [page], getAttribute: () => null},
+                own, url.slice(0, url.length - pathname.length) + own, now));
+        }
+        return {v: FORMAT, kind: "gitgud-statements", page: {kind: all[1] === "gym" ? "gym" : "problem", contestId: Number(all[2])},
+            unnamed: pages.length - captures.length, captures};
+    }
+
+    const several = result => Array.isArray(result.captures);
+    const usable = result => several(result) ? result.captures.length > 0 : Boolean(result.statement_markdown);
+
+    const filename = result => {
+        const from = several(result) ? result.page : result.target;
+        return from ? `gitgud-statement-${from.kind}-${from.contestId}${from.index ? "-" + from.index : "-all"}.json` : "gitgud-statement.json";
+    };
+
+    // "PORT.KEY", as `gitgud receiver install` prints it.
+    function connection(code) {
+        const match = /^\s*(\d{4,5})\.([0-9a-f]{64})\s*$/.exec(code || "");
+        return match ? {url: "http://127.0.0.1:" + match[1] + "/statements", key: match[2]} : null;
+    }
 
     if (typeof module !== "undefined" && module.exports) {
-        module.exports = {extract, targetOf, filename};
+        module.exports = {extract, extractPage, targetOf, filename, connection};
     }
     if (typeof window === "undefined" || typeof document === "undefined") return;
 
     function capture() {
-        return extract(document, location.pathname, location.origin + location.pathname, Math.floor(Date.now() / 1000));
+        return extractPage(document, location.pathname, location.origin + location.pathname, Math.floor(Date.now() / 1000));
     }
+
+    // The only thing ever shown: a short message, which goes away by itself and can't be clicked.
+    let note = null;
+    function tell(message, ms = NOTE_MS) {
+        if (note) note.remove();
+        const shown = note = document.createElement("div");
+        shown.textContent = "gitgud: " + message;
+        shown.setAttribute("role", "status");
+        shown.style.cssText = "position:fixed;right:12px;bottom:12px;z-index:9999;pointer-events:none;padding:4px 8px;" +
+            "border-radius:4px;background:#333;color:#fff;opacity:.8;font:12px system-ui";
+        document.body.append(shown);
+        setTimeout(() => shown.remove(), ms);
+    }
+
+    // Send what the page shows to the receiver of this computer. Silent only when all of it was saved: otherwise
+    // the user would count on a statement that isn't there. GM_xmlhttpRequest, not fetch: the page never sees
+    // the key, and a website that isn't this script can't make the request.
+    function send(result, saved = () => {}, retries = [...RETRY_MS]) {
+        const to = connection(GM_getValue(CODE, ""));
+        if (!to) return;
+        if (!usable(result)) return tell("no statement found on this page, so none was saved");
+        const failed = () => {
+            if (retries.length) setTimeout(() => send(result, saved, retries), retries.shift());
+            else tell("statement not saved (see `gitgud receiver status`)", PROBLEM_MS);
+        };
+        GM_xmlhttpRequest({method: "POST", url: to.url, anonymous: true, timeout: 10000, data: JSON.stringify(result),
+            headers: {"Content-Type": "application/json", "X-Gitgud-Key": to.key},
+            onload: response => {
+                if (response.status === 200) {
+                    const missed = JSON.parse(response.responseText).invalid + (result.unnamed || 0);
+                    if (missed) tell(missed + (missed === 1 ? " statement" : " statements") + " on this page not saved", PROBLEM_MS);
+                    else saved();
+                } else if (response.status === 403) tell("the code is no longer valid: connect again", PROBLEM_MS);
+                else failed();
+            }, onerror: failed, ontimeout: failed});
+    }
+
+    GM_registerMenuCommand("Connect to gitgud on this computer", () => {
+        const code = prompt("Paste the code from `gitgud receiver install` (empty: disconnect)");
+        if (code === null) return;
+        if (code.trim() && !connection(code)) return tell("that isn't the code: nothing was changed", PROBLEM_MS);
+        GM_setValue(CODE, code.trim());
+        if (!code.trim()) return tell("disconnected");
+        const result = capture();
+        if (usable(result)) send(result, () => tell("connected, and this page was saved"));
+        else tell("code stored");
+    });
 
     function download(result) {
         const link = document.createElement("a");
@@ -217,32 +302,22 @@
         setTimeout(() => URL.revokeObjectURL(link.href), 10000);
     }
 
-    // The only thing ever shown: a short answer to the key, which goes away by itself and can't be clicked.
-    let note = null;
-    function tell(message) {
-        if (note) note.remove();
-        const shown = note = document.createElement("div");
-        shown.textContent = message;
-        shown.setAttribute("role", "status");
-        shown.style.cssText = "position:fixed;right:12px;bottom:12px;z-index:9999;pointer-events:none;padding:4px 8px;" +
-            "border-radius:4px;background:#333;color:#fff;opacity:.8;font:12px system-ui";
-        document.body.append(shown);
-        setTimeout(() => shown.remove(), NOTE_MS);
-    }
-
     document.addEventListener("keydown", async event => {
         if (!event.altKey || event.ctrlKey || event.metaKey || event.repeat || event.code !== "KeyG") return;
         event.preventDefault();
         const result = capture();
-        if (!result.statement_markdown) return tell("gitgud: no statement on this page");
-        const partial = result.flags.incomplete ? ", but it is incomplete" : "";
+        if (!usable(result)) return tell("no statement on this page");
+        const what = several(result) ? result.captures.length + " statements" : "statement";
+        const partial = (several(result) ? result.captures : [result]).some(c => c.flags.incomplete) ? ", but incomplete" : "";
         if (event.shiftKey) {
             download(result);
-            return tell("gitgud: statement saved" + partial);
+            return tell(what + " saved to a file" + partial);
         }
         try {
             await navigator.clipboard.writeText(JSON.stringify(result));
-            tell("gitgud: statement copied" + partial);
-        } catch { tell("gitgud: the browser refused the clipboard (Alt+Shift+G saves a file)"); }
+            tell(what + " copied" + partial);
+        } catch { tell("the browser refused the clipboard (Alt+Shift+G saves a file)", PROBLEM_MS); }
     });
+
+    send(capture());
 })();

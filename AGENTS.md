@@ -10,7 +10,7 @@ User docs: README.md. Only dependency: `requests`.
 ## Run / test
 - Run: `python3 gitgud.py [COMMAND] --handle H [options]` (commands in `COMMANDS`: next (default),
   start, done, give-up, skip, log, note, show, stats, solved, topics, vc, mashup, notes, digest,
-  coach, hint, statement, code, skill, config).
+  coach, hint, statement, code, skill, receiver, config).
   The command must come first. Defaults come
   from `~/.config/gitgud/config` (options written as on the command line; CLI options override them).
   `[name]` lines start profiles: their options are appended after the top part only with
@@ -18,7 +18,7 @@ User docs: README.md. Only dependency: `requests`.
   Only `next` ever picks a problem and only `start PROBLEM` sets one the user chose
   (`PICKING_COMMANDS`). Offline commands (`OFFLINE_COMMANDS`) never contact Codeforces by default
   (`digest --refresh` performs an explicit read-only sync without closing sessions or picking).
-  `config` and `skill` bypass config parsing and handle validation so they work before any handle
+  `config`, `skill` and `receiver` bypass config parsing and handle validation so they work before any handle
   is set. Exit codes for typed `GitgudError` failures: `1` general/corrupt store, `2` validation /
   agreement-gate / skill conflict, `3` target or local data unavailable, `4` Codeforces API/auth.
 - Tests: `python3 -m unittest` — mocked API, temp caches, no network. Keep it that way.
@@ -64,16 +64,19 @@ gitgud_artifacts.py  Cached statement management (`statements/`, blind mashup is
 gitgud_digest.py     Pure-Python structured context builder (`gitgud digest`, schema_version 1) shared
                      by JSON and Markdown/terminal output, strict spoiler filtering, explicit freshness
                      and 4-state mashup selectors.
+gitgud_receiver.py   `gitgud receiver`: receives statements from the userscript on 127.0.0.1. systemd starts it for each
+                     connection (nothing keeps running); also installs, checks and removes that service.
 gitgud_skill.py      Idempotent symlink-first (with copy fallback + drift hash) installer for the
                      canonical Agent Skill in `skills/gitgud/`.
 gitgud_render.py     Documents (heading / para / fields / items / table / verbatim code, with styled, linked spans)
                      rendered as Markdown or as aligned, width-aware, sparingly colored terminal text.
 skills/gitgud/       Canonical portable Agent Skill (`SKILL.md` + `references/*.md`) for external AI agents.
 userscripts/gitgud-mashup.user.js      Tampermonkey companion for the native new mashup editor.
-userscripts/gitgud-statement.user.js   Tampermonkey companion for local problem statement capture. It adds nothing to the
-                                       page until a key is pressed: Alt+G copies, Alt+Shift+G downloads.
+userscripts/gitgud-statement.user.js   Tampermonkey companion for local problem statement capture. Once connected, sends the
+                                       statements of each opened page to `gitgud receiver`; Alt+G copies,
+                                       Alt+Shift+G downloads. Only ever shows a short message, after a key or a problem.
 userscripts/test-mashup.cjs            Optional offline Chrome fixture tests (see README).
-userscripts/test-statement.cjs         Offline Node tests of the statement extractor and its keys.
+userscripts/test-statement.cjs         Offline Node tests of the statement extractor, its keys and what it sends.
 test_mashup.py       End-to-end CLI tests with temporary files and mocked public/private APIs.
 test_gitgud.py       CLI-level behaviour (picking, filters, identity, config, caches, notes commands).
 test_training.py     Tracker sessions, --smart profile, virtual reports.
@@ -83,6 +86,7 @@ test_coach.py        Coaching reviews, hypotheses and their evidence, objectives
                      corruption checks.
 test_hints.py        Hint tracking, 4-state assistance stats, timeline interleaving, calibration isolation.
 test_artifacts.py    Statement inbox/isolation, code snapshots, honest provenance, sol.cpp reuse, security.
+test_receiver.py     Statement receiver: requests, the key, a process per connection, install / uninstall in temporary folders.
 test_digest.py       Structured digest scopes, mashup pointers, spoiler filtering, read-only refresh.
 test_skill.py        Skill installer, documented CLI command validation, cross-process workflows (an objective's life;
                      a later agent revising an earlier one's hypothesis).
@@ -106,6 +110,7 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   `virtual_reports`, `baseline`.
 - `contest_analysis/`: standings / rating changes of finished contests (immutable, cached forever).
 - `statements/`: locally captured Codeforces / Gym problem statements (`cf_<cid>_<idx>.json`, `gym_<gid>_<letter>.json`, `mashup_<id>_<letter>.json`).
+- `receiver.json` (next to the config file, private): port and secret key of the statement receiver. Not a cache.
 - Schema changes: old fields are dropped in `load_user` (`OBSOLETE_*_FIELDS`); add to those
   lists instead of breaking existing caches. Always write through `save_json` (atomic) and
   `update_json_file` / `file_lock` for durable stores so concurrent writers never lose records.
@@ -267,6 +272,12 @@ passed into gitgud_virtual (not imported) so tests can mock it.
 - **`digest --no-coaching`** doesn't read `coaching.json` at all and sets `coaching` to null in every scope. A new
   digest field that carries what an agent concluded must respect it; the user's notes, postmortems and recorded
   hints are evidence and stay. The skill uses it to assess evidence before reading earlier interpretations.
+- **The statement receiver can only store statements**: it listens on the loopback address only, checks the `Host` and the
+  key before anything else, sends no CORS headers, stores through `save_captures` (the validation of every import) and
+  answers with counts, never contents. Only `receiver install` prints the key; no other output, error or log may.
+  `run` (systemctl) and `probe` have no defaults, so a test can't touch the user's services by accident. It must stay
+  started per connection: no process that keeps running. The script sends only pages the user opened, is silent
+  only when everything on the page was saved, and never loads a page by itself.
 - **The skill installer never destroys what it didn't make**: a copy the user edited (`copied_modified`) needs
   `--force`, an unrelated skill is never uninstalled, and a destination that is, contains or lies in the
   canonical source is refused even with `--force`.
@@ -291,7 +302,7 @@ The user wants this codebase easy for the next agent to navigate. With every cha
 - Add a test for every behaviour change or bug fix; tests must stay offline.
 
 ## Adding an option or command
-1. An option the config file may hold goes in `add_common_options` (every command except `config` accepts it);
+1. An option the config file may hold goes in `add_common_options` (every command except `config`, `skill` and `receiver` accepts it);
    one that only makes sense for one command goes in `command_parser` under that command.
    A new command is an entry in `COMMANDS` plus its arguments in `command_parser`.
 2. Validate it in `parse_args` (see the existing `ap.error` checks). A removed flag goes in

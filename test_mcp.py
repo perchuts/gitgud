@@ -1,0 +1,528 @@
+import asyncio
+import errno
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+import requests
+
+import gitgud
+import gitgud_mcp
+import gitgud_training as training
+import test_digest
+import test_receiver
+
+SERVER = Path(gitgud_mcp.__file__).resolve()
+HAS_SDK = importlib.util.find_spec("mcp") is not None
+
+
+class McpCase(unittest.TestCase):
+    """A whole home of its own: the server runs as a process, where patching paths can't reach."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.config = self.home / "c" / "gitgud" / "config"
+        self.data, self.cache = self.home / "d" / "gitgud", self.home / "k" / "gitgud"
+        for folder in (self.config.parent, self.data, self.cache, self.home / "elsewhere"):
+            folder.mkdir(parents=True)
+        self.config.write_text("--handle Tester\n", encoding="utf-8")
+        # A proxy that refuses connections: a request that escapes the mocks fails here, it never leaves the machine.
+        self.env = {"HOME": str(self.home), "PATH": os.environ["PATH"], "XDG_CONFIG_HOME": str(self.home / "c"),
+                    "XDG_DATA_HOME": str(self.home / "d"), "XDG_CACHE_HOME": str(self.home / "k"),
+                    "HTTPS_PROXY": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9", "NO_PROXY": ""}
+        for name, value in (("CONFIG_FILE", str(self.config)), ("NOTES_FILE", str(self.data / "notes.json")),
+                            ("USER_CACHE", str(self.cache / "solved_cache.json"))):
+            patcher = patch.object(gitgud, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_server(self, *args, **kwargs):
+        return subprocess.run([sys.executable, str(SERVER), *args], env=self.env, cwd=self.home / "elsewhere",
+                              capture_output=True, text=True, timeout=60, **kwargs)
+
+
+class ReportTests(McpCase):
+    def test_ping_names_the_handle_and_folders_the_cli_uses(self):
+        report = gitgud_mcp.ping_report()
+        self.assertEqual(report["handle"], "Tester")
+        self.assertEqual(report["build"], gitgud_mcp.source_build())
+        found = self.data.stat()
+        self.assertEqual(report["data"], {"path": str(self.data), "exists": True, "folder_id": f"{found.st_dev}:{found.st_ino}"})
+        self.assertEqual((report["config"]["path"], report["cache"]["path"]), (str(self.config), str(self.cache)))
+        self.assertNotIn("handle_problem", report)
+
+    def test_ping_follows_the_profile_and_works_without_a_usable_handle(self):
+        self.config.write_text("--profile duo\n[duo]\n--handle Other\n", encoding="utf-8")
+        self.assertEqual(gitgud_mcp.ping_report()["handle"], "Other")
+        for broken in ("--min-rating 2200\n", "--handle Tester --no-such-option s3cret\n", '--handle "Tester\n'):
+            self.config.write_text(broken, encoding="utf-8")
+            with patch("sys.stderr") as stderr:
+                report = gitgud_mcp.ping_report()
+            self.assertIsNone(report["handle"])
+            self.assertIn("gitgud show", report["handle_problem"])
+            self.assertNotIn("s3cret", json.dumps(report))
+            stderr.write.assert_not_called()
+        self.config.unlink()
+        self.assertEqual(gitgud_mcp.ping_report()["config"]["error"], "ENOENT")
+
+    def test_write_probe_uses_the_real_helpers_and_leaves_nothing(self):
+        (self.data / "coaching.json").write_text("not even JSON", encoding="utf-8")
+        locked, real_lock = [], training.file_lock
+        with patch.object(training, "file_lock", side_effect=lambda path: locked.append(Path(path)) or real_lock(path)):
+            report = gitgud_mcp.write_report()
+        for name, root in (("data", self.data), ("cache", self.cache)):
+            self.assertEqual(report[name], {"path": str(root), "ok": True, "passed": [
+                "create_folder", "lock", "write", "replace", "readback", "cleanup"]})
+        self.assertTrue(locked and all(path.name == "probe.json" and path.parent.name.startswith(gitgud_mcp.PROBE_PREFIX)
+                                       for path in locked))
+        self.assertEqual([p.name for p in self.data.iterdir()], ["coaching.json"])
+        self.assertEqual((self.data / "coaching.json").read_text(encoding="utf-8"), "not even JSON")
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_a_failed_write_names_the_step_and_errno_and_still_cleans_up(self):
+        denied = OSError(errno.EROFS, "Read-only file system")
+        for name, step in (("save_json", "write"), ("update_json_file", "replace"), ("file_lock", "lock")):
+            with patch.object(training, name, side_effect=denied):
+                report = gitgud_mcp.probe_folder(self.data)
+            self.assertEqual((report["ok"], report["failed_step"], report["errno"], report["reason"]),
+                             (False, step, "EROFS", "Read-only file system"))
+            self.assertNotIn("left_behind", report)
+            self.assertEqual(list(self.data.iterdir()), [])
+        with patch.object(gitgud_mcp.shutil, "rmtree"):
+            report = gitgud_mcp.probe_folder(self.data)
+        self.assertTrue(Path(report["left_behind"]).is_dir())
+
+    def test_each_folder_is_tested_apart_and_a_missing_one_is_not_created(self):
+        self.cache.rmdir()
+        report = gitgud_mcp.write_report()
+        self.assertTrue(report["data"]["ok"])
+        self.assertEqual((report["cache"]["failed_step"], report["cache"]["errno"]), ("create_folder", "ENOENT"))
+        self.assertFalse(self.cache.exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores permissions")
+    def test_a_folder_that_refuses_writes_fails_the_probe(self):
+        self.data.chmod(0o500)
+        self.addCleanup(self.data.chmod, 0o700)
+        report = gitgud_mcp.write_report()
+        self.assertEqual((report["data"]["failed_step"], report["data"]["errno"]), ("create_folder", "EACCES"))
+        self.assertTrue(report["cache"]["ok"])
+
+    def test_network_probe_makes_one_request_and_never_quotes_the_url(self):
+        with patch.object(gitgud, "get_json", return_value=[{"handle": "Tester", "email": "x"}]) as call:
+            self.assertEqual(gitgud_mcp.network_report(), {"ok": True})
+        call.assert_called_once_with("user.info", {"handles": "Tester"})
+        url = "https://codeforces.com/api/user.info?handles=Tester"
+        for error, failure in ((requests.ConnectionError(url), "ConnectionError"), (requests.Timeout(url), "Timeout"),
+                               (RuntimeError(url), "Codeforces answered with an error")):
+            with patch.object(gitgud, "get_json", side_effect=error):
+                self.assertEqual(gitgud_mcp.network_report(), {"ok": False, "failure": failure})
+        self.config.unlink()
+        with patch.object(gitgud, "get_json") as call:
+            self.assertFalse(gitgud_mcp.network_report()["ok"])
+        call.assert_not_called()
+
+    def test_info_works_from_any_folder_without_the_sdk(self):
+        shown = self.run_server("--info")
+        self.assertEqual(json.loads(shown.stdout), gitgud_mcp.ping_report())
+        with patch.dict(sys.modules, {"mcp": None, "mcp.server": None}), self.assertRaises(SystemExit) as stopped:
+            gitgud_mcp.main([])
+        self.assertIn("requirements-mcp.txt", str(stopped.exception))
+
+
+# Runs gitgud with Codeforces answered from a file: {"METHOD": result} or {"METHOD": {"error": text}}.
+FAKE_CLI = """
+import json, sys
+sys.path.insert(0, {repo!r})
+import gitgud
+def respond(method, params=None, verbose=False):
+    answer = json.load(open({answers!r}))[method if params.get("contestId") != 555001 else "gym " + method]
+    if isinstance(answer, dict) and "error" in answer:
+        raise RuntimeError(answer["error"])
+    return answer
+gitgud.get_json = respond
+gitgud.main()
+"""
+SPOILERS = ("1975E", "Chain Queries", "data structures", "2100", "1975D", "Paint the Tree", "1817C", "Similar Polynomials")
+
+
+class ReviewCase(McpCase):
+    """The practice of test_digest: a finished mashup with B still open, whose problems are 1975D and 1975E, a newer
+    one that wasn't started, and an active problem. The config asks for every spoiler, which MCP must not follow."""
+
+    def setUp(self):
+        super().setUp()
+        seed = test_digest.DigestTests()
+        seed.setUp()
+        try:
+            shutil.copytree(seed.root / "cache", self.cache, dirs_exist_ok=True)
+            shutil.copytree(seed.root / "data", self.data, dirs_exist_ok=True)
+        finally:
+            seed.doCleanups()
+        self.now, self.done, self.newer = seed.now, seed.m_fin_id, seed.m_gen_id
+        self.config.write_text("--handle Tester\n--show-details --show-topics\n", encoding="utf-8")
+        patcher = patch.dict(os.environ, self.env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def use(self, name, **arguments):
+        return gitgud_mcp.TOOLS[name][0](**arguments)
+
+    def fails(self, kind, name, **arguments):
+        with self.assertRaises(gitgud_mcp.ToolFailure) as failure:
+            self.use(name, **arguments)
+        self.assertEqual(failure.exception.kind, kind, failure.exception)
+        return str(failure.exception)
+
+    def cli(self, *args, payload=None):
+        """The normal CLI in a process of its own."""
+        done = subprocess.run([sys.executable, gitgud.__file__, *args, "--format", "json"], env=self.env, capture_output=True,
+                              text=True, input=json.dumps(payload) if payload else "")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def review(self, key="review-1", **fields):
+        return {"scope": {"kind": "mashup", "mashup_id": self.done}, "summary": f"Summary of {key}", "idempotency_key": key, **fields}
+
+    def saved(self):
+        return json.loads((self.data / "coaching.json").read_text(encoding="utf-8"))["handles"]["tester"]["reviews"]
+
+    def files(self):
+        return {str(p): p.read_bytes() for root in (self.data, self.cache) for p in root.rglob("*") if p.is_file()}
+
+    def answer_from(self, **answers):
+        """Let refreshes reach a Codeforces of fixtures."""
+        path, script = self.home / "answers.json", self.home / "fake_cli.py"
+        path.write_text(json.dumps({"user.status": [], "contest.list": [], **answers}), encoding="utf-8")
+        script.write_text(FAKE_CLI.format(repo=str(SERVER.parent), answers=str(path)), encoding="utf-8")
+        os.environ.update(GITGUD_CF_KEY="key-for-mock-api", GITGUD_CF_SECRET="not-a-real-secret")
+        for patcher in (patch.object(gitgud_mcp, "CLI", (sys.executable, str(script))), patch.object(gitgud, "API_REQUEST_INTERVAL_SECONDS", 0)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        catalog = json.loads((self.cache / "catalog_cache.json").read_text(encoding="utf-8"))
+        training.save_json(self.cache / "catalog_cache.json", {**catalog, "updated_at": int(time.time())})
+
+
+class ReviewTests(ReviewCase):
+    def test_the_digest_is_the_clis_without_coaching_or_spoilers(self):
+        (self.data / "coaching.json").write_text("corrupt", encoding="utf-8")  # not even read
+        self.config.write_text("--handle Tester\n", encoding="utf-8")
+        by_cli = self.cli("digest", "--mashup", "latest-finished", "--no-coaching")
+        self.config.write_text("--handle Tester\n--show-details --show-topics\n", encoding="utf-8")
+        before = self.files()
+        by_mcp = self.use("gitgud_digest")
+        self.assertEqual(self.files(), before)
+        self.assertEqual({**by_mcp, "freshness": None}, {**by_cli, "freshness": None})
+        self.assertEqual((by_mcp["mashup"]["local_id"], by_mcp["coaching"]), (self.done, None))
+        self.assertEqual(by_mcp["mashups"]["pointers"], {"latest_generated": self.newer, "latest_started": self.done,
+                                                         "latest_finished": self.done, "currently_upsolving": [self.done]})
+        self.assertTrue(by_mcp["freshness"]["stale_warnings"])
+        self.assertIn("no problem 'Q'", self.fails("not_available_locally", "gitgud_digest", letter="Q"))
+        self.assertIn("coaching.json", self.fails("storage", "gitgud_digest", include_coaching=True))
+
+    def test_nothing_names_an_open_letters_original_problem(self):
+        code = self.home / "1975E.cpp"
+        code.write_text("int main() {}\n", encoding="utf-8")
+        self.cli("code", "link", str(code), "--mashup", self.done, "--problem", "B")
+        self.cli("code", "snapshot", "--mashup", self.done, "--problem", "B")
+        training.save_json(self.cache / "statements" / f"mashup_{self.done}_B.json", {
+            "version": 1, "key": f"mashup_{self.done}_B", "title": "Chain Queries", "statement_markdown": "Given a tree.",
+            "source_url": "https://codeforces.com/contest/1975/problem/E", "samples": [], "captured_at": self.now})
+        added = self.use("gitgud_coach_review_add", **self.review(
+            summary="Skipped 1975E, Chain Queries.", facts=[{"text": "No attempt on CF1975E"}],
+            refs=[{"kind": "problem", "id": "1975E", "label": "Chain Queries"}]))
+        shown = [added, self.use("gitgud_digest", include_statement=True, include_code=True, include_coaching=True),
+                 self.use("gitgud_digest", mashup=self.newer), self.use("gitgud_refresh"), self.use("gitgud_coach_summary"),
+                 self.use("gitgud_coach_history", mashup_id=self.done), self.use("gitgud_coach_history", review_id=added["review"]["id"]),
+                 self.fails("not_available_locally", "gitgud_digest", letter="Z")]
+        for answer in shown:
+            for spoiler in SPOILERS:
+                self.assertNotIn(spoiler, json.dumps(answer))
+        letter = shown[1]["mashup"]["problems"]["B"]
+        self.assertEqual(letter["statement"]["statement_markdown"], "Given a tree.")
+        self.assertEqual((letter["code"]["current"]["file"], letter["code"]["current"]["text"]), ("B.cpp", "int main() {}\n"))
+        self.assertIs(letter["code"]["snapshots"][0]["submission_content_verified"], False)
+
+    def test_missing_statements_and_stale_code_are_reported(self):
+        code = self.home / "sol.cpp"
+        code.write_text("// something newer\n", encoding="utf-8")
+        self.cli("code", "link", str(code), "--mashup", self.done, "--problem", "A")
+        found = self.use("gitgud_digest", letter="A", include_statement=True, include_code=True)
+        self.assertIsNone(found["mashup"]["problems"]["A"]["statement"])
+        self.assertIn("statement:A", [u["component"] for u in found["freshness"]["unavailable"]])
+        current = found["mashup"]["problems"]["A"]["code"]["current"]
+        self.assertIs(current["submission_content_verified"], False)
+        self.assertTrue(any("modified after this attempt" in w for w in current["warnings"]))
+
+    def test_only_a_refresh_imports_from_the_statement_inbox(self):
+        inbox = self.home / "inbox"
+        inbox.mkdir()
+        (inbox / "gitgud-statement-x.json").write_text(json.dumps(test_receiver.capture("B", "gym", 555001)), encoding="utf-8")
+        self.config.write_text(f"--handle Tester --statement-inbox {inbox}\n", encoding="utf-8")
+        before = self.files()
+        self.assertIsNone(self.use("gitgud_digest", include_statement=True)["mashup"]["problems"]["B"]["statement"])
+        self.assertEqual(self.files(), before)
+        self.use("gitgud_refresh")
+        self.assertIn("print $2n$", self.use("gitgud_digest", include_statement=True)["mashup"]["problems"]["B"]["statement"]["statement_markdown"])
+
+    # --- refresh ---
+
+    def native(self):
+        """What the Gym says about the finished mashup: A accepted in the contest, B only after it."""
+        start = self.now - 2 * 86400 + 100
+        party = {"participantType": "VIRTUAL", "members": [{"handle": "tester"}], "startTimeSeconds": start}
+        problems = [{"contestId": 555001, "index": letter, "name": name, "type": "PROGRAMMING"}
+                    for letter, name in (("A", "Paint the Tree"), ("B", "Chain Queries"))]
+        contest = {"id": 555001, "name": f"gitgud {self.done}", "durationSeconds": 6300, "phase": "FINISHED", "type": "ICPC",
+                   "startTimeSeconds": start - 1000}
+        result = [{"points": 1, "rejectedAttemptCount": 0, "bestSubmissionTimeSeconds": 1200, "type": "FINAL"},
+                  {"points": 0, "rejectedAttemptCount": 0, "type": "FINAL"}]
+        accepted = [{"id": n, "contestId": 555001, "problem": p, "author": {**party, "participantType": mode}, "verdict": "OK",
+                     "creationTimeSeconds": start + at, "relativeTimeSeconds": at}
+                    for n, p, mode, at in ((61, problems[1], "PRACTICE", 9000), (60, problems[0], "VIRTUAL", 1200))]
+        return {"gym contest.standings": {"contest": contest, "problems": problems, "rows": [
+                    {"party": party, "rank": 1, "points": 1, "penalty": 20, "problemResults": result}]},
+                "gym contest.status": accepted, "contest.standings": {"error": "no"}, "contest.ratingChanges": {"error": "no"}}
+
+    def test_refresh_syncs_without_touching_the_practice_or_the_timed_result(self):
+        solved = {"id": 999, "contestId": 1817, "creationTimeSeconds": self.now - 10, "verdict": "OK", "passedTestCount": 20,
+                  "problem": {"contestId": 1817, "index": "C", "name": "Similar Polynomials", "type": "PROGRAMMING"},
+                  "author": {"participantType": "PRACTICE", "members": [{"handle": "tester"}]}}
+        self.answer_from(**{**self.native(), "user.status": [solved]})
+        found = self.use("gitgud_refresh")
+        self.assertEqual((found["refreshed"], found["mashup_synced"], found["freshness"]["mode"]), (True, True, "refreshed"))
+        self.assertEqual((found["mashup"]["local_id"], found["mashup"]["contest_id"]), (self.done, 555001))
+        self.assertEqual((found["mashup"]["solved_count"], found["mashup"]["score"], found["mashup"]["upsolved_letters"]), (1, 1, ["B"]))
+        self.assertNotIn("problems", found["mashup"])
+        # The newer mashup was tried first, since it might have been the latest finished one.
+        self.assertEqual([u["component"] for u in found["freshness"]["unavailable"] if u["component"].startswith("mashup_sync")],
+                         [f"mashup_sync:{self.newer}"])
+        problems = self.use("gitgud_digest", mashup=found["mashup"]["local_id"])["mashup"]["problems"]
+        self.assertEqual([problems[letter]["solved_in_contest"] for letter in "AB"], [True, False])
+        user = json.loads((self.cache / "solved_cache.json").read_text(encoding="utf-8"))["tester"]
+        self.assertIn("999", user["training"]["submissions"])
+        self.assertEqual((user["active"]["index"], user["training"]["sessions"][0]["status"], user["suggestions"]), ("C", "active", []))
+
+    def test_a_mashup_that_cannot_sync_is_said_even_if_the_rest_did(self):
+        self.answer_from(**{**self.native(), "gym contest.standings": {"error": "https://x/api/y?apiKey=k&apiSig=s"}})
+        found = self.use("gitgud_refresh", mashup=self.done, benchmark=False)
+        self.assertEqual((found["refreshed"], found["mashup_synced"]), (True, False))
+        self.assertIn("showing the results saved", found["freshness"]["unavailable"][0]["reason"])
+        self.assertNotIn("apiSig", json.dumps(found))
+
+    def test_a_failed_refresh_gives_the_reason_and_the_age_of_what_is_saved(self):
+        before = self.files()
+        found = self.use("gitgud_refresh")
+        self.assertEqual((found["refreshed"], found["mashup_synced"], found["mashup"]["local_id"]), (False, False, self.done))
+        self.assertIn("codeforces.com", found["reason"])
+        self.assertNotIn("handle=", found["reason"])
+        self.assertEqual(found["freshness"]["mode"], "cached")
+        self.assertEqual(found["freshness"]["mashup_synced_at"], self.now - 2 * 86400 + 7000)
+        self.assertEqual(self.files(), before)
+        self.assertIn("no mashup", self.fails("codeforces", "gitgud_refresh", mashup="gym:77"))
+
+    def test_refreshes_keep_the_interval_between_requests(self):
+        with patch.object(gitgud_mcp, "_last_network_use", None), patch.object(gitgud_mcp.time, "sleep") as sleep:
+            with gitgud_mcp.paced():
+                sleep.assert_not_called()
+            with gitgud_mcp.paced():
+                pass
+        self.assertAlmostEqual(sleep.call_args.args[0], gitgud.API_REQUEST_INTERVAL_SECONDS, delta=.5)
+
+    # --- saving ---
+
+    def test_a_saved_review_is_found_exactly_once_by_a_new_cli_process(self):
+        sent = self.review(
+            facts=[{"text": "A at 20:00, first try", "evidence": "timeline"}],
+            interpretations=[{"text": "Starts well", "kind": "strength", "confidence": "low", "tags": ["opening"],
+                              "supporting_refs": [{"kind": "mashup", "id": self.done}]}],
+            recommendations=["Keep it"], source={"agent": "chatgpt", "model": "m"}, analysis_markdown="Wait: \\(n\\le 5\\) — ok")
+        first, again = (self.use("gitgud_coach_review_add", **sent) for _ in range(2))
+        self.assertEqual((first["duplicate"], again["duplicate"]), (False, True))
+        self.assertEqual(first["review"], again["review"])
+        (found,) = self.cli("coach", "history", "--mashup", self.done)["reviews"]
+        self.assertEqual({k: v for k, v in found.items() if k != "revised_by"}, self.saved()[0])
+        self.assertEqual((found["id"], found["source"], found["analysis_markdown"], found["facts"], found["recommendations"]),
+                         (first["review"]["id"], sent["source"], sent["analysis_markdown"], sent["facts"], ["Keep it"]))
+        fixed = self.use("gitgud_coach_review_add", **self.review("review-2", revises=found["id"], interpretations=[
+            {"text": "Not only the start", "hypothesis": f"{found['id']}#1", "status": "outdated"}]))
+        newest, older = self.use("gitgud_coach_history", mashup_id=self.done)["reviews"]
+        self.assertEqual((newest["id"], older["revised_by"]), (fixed["review"]["id"], [fixed["review"]["id"]]))
+        self.assertEqual(self.use("gitgud_coach_history", mashup_id=self.done, limit=1)["more"], True)
+        self.assertEqual(self.use("gitgud_coach_history", review_id=found["id"])["review"]["id"], found["id"])
+        self.assertIn("rev_000000000000", self.fails("not_available_locally", "gitgud_coach_review_add",
+                                                     **self.review("review-3", revises="rev_000000000000")))
+        self.assertEqual(len(self.saved()), 2)
+
+    def test_a_review_is_never_filed_under_the_gym_id(self):
+        gym = {"kind": "mashup", "id": "555001"}
+        for wrong in ({"scope": {"kind": "mashup"}}, {"refs": [gym]}, {"interpretations": [{"text": "x", "contradicting_refs": [gym]}]}):
+            self.assertIn("local", self.fails("invalid_input", "gitgud_coach_review_add", **self.review(**wrong)))
+        self.assertFalse((self.data / "coaching.json").exists())
+        self.fails("invalid_input", "gitgud_coach_history")
+        self.fails("invalid_input", "gitgud_coach_history", mashup_id=self.done, review_id="rev_000000000000")
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores permissions")
+    def test_storage_that_cannot_be_used_is_an_error_and_never_replaced(self):
+        self.data.chmod(0o500)
+        self.addCleanup(self.data.chmod, 0o700)
+        self.assertIn("Permission denied", self.fails("storage", "gitgud_coach_review_add", **self.review()))
+        self.data.chmod(0o700)
+        (self.data / "coaching.json").write_text("corrupt", encoding="utf-8")
+        for name, arguments in (("gitgud_coach_review_add", self.review()), ("gitgud_coach_summary", {}),
+                                ("gitgud_coach_history", {"mashup_id": self.done})):
+            self.assertIn("can't read your coaching data", self.fails("storage", name, **arguments))
+        self.assertEqual((self.data / "coaching.json").read_text(encoding="utf-8"), "corrupt")
+
+    def test_writers_in_both_front_ends_lose_nothing(self):
+        def write(n):
+            if n % 2:
+                return self.use("gitgud_coach_review_add", **self.review(f"key-{n // 4}-mcp"))
+            return self.cli("coach", "review", "add", "--json-stdin", payload=self.review(f"key-{n // 4}-cli"))
+        with ThreadPoolExecutor(8) as pool:
+            answers = list(pool.map(write, range(16)))
+        self.assertEqual(sorted(r["idempotency_key"] for r in self.saved()), sorted(f"key-{n}-{by}" for n in range(4) for by in ("cli", "mcp")))
+        self.assertEqual(sum(not a["duplicate"] for a in answers), 8)
+
+    def test_a_timeout_says_that_the_review_may_be_saved(self):
+        slow = (sys.executable, "-c", "import time; time.sleep(30)")
+        with patch.object(gitgud_mcp, "CLI", slow), patch.object(gitgud_mcp.run_gitgud, "__kwdefaults__", {"payload": None, "timeout": .2}):
+            self.assertIn("may or may not be saved", self.fails("timeout", "gitgud_coach_review_add", **self.review()))
+            self.assertNotIn("saved", self.fails("timeout", "gitgud_coach_summary"))
+
+    def test_a_broken_config_or_a_crash_is_reported_without_its_text(self):
+        self.config.write_text("--handle Tester --no-such-option s3cret\n", encoding="utf-8")
+        self.assertNotIn("s3cret", self.fails("setup", "gitgud_digest"))
+        with patch.object(gitgud_mcp, "CLI", (sys.executable, "-c", "raise KeyError('s3cret')")):
+            self.assertNotIn("s3cret", self.fails("internal", "gitgud_digest"))
+
+
+class SchemaTests(unittest.TestCase):
+    def test_schemas_are_small_closed_and_written_out(self):
+        def objects(schema):
+            if isinstance(schema, dict):
+                yield from [schema] if schema.get("type") == "object" else []
+                for value in schema.values():
+                    yield from objects(value)
+        for name, (_, description, schema, _) in {**gitgud_mcp.TOOLS, **gitgud_mcp.DIAGNOSTICS}.items():
+            with self.subTest(name):
+                self.assertLess(len(json.dumps(schema)), 5000)
+                self.assertLess(len(description), 500)
+                self.assertNotIn("$ref", json.dumps(schema))
+                self.assertTrue(all(found["additionalProperties"] is False for found in objects(schema)))
+        self.assertEqual({name for name, tool in gitgud_mcp.TOOLS.items() if not tool[3]["read_only_hint"]},
+                         {"gitgud_refresh", "gitgud_coach_review_add"})
+
+    def test_the_skill_names_only_tools_that_exist(self):
+        named = {found for path in (SERVER.parent / "skills" / "gitgud").rglob("*.md")
+                 for found in re.findall(r"`(gitgud_\w+)`", path.read_text(encoding="utf-8"))}
+        self.assertEqual(named, set(gitgud_mcp.TOOLS))
+
+    def test_error_text_loses_queries_and_length(self):
+        self.assertEqual(gitgud_mcp.scrub("no: https://x/api/user.status?apiKey=k&apiSig=s (Caused by y?)"),
+                         "no: https://x/api/user.status (Caused by y?)")
+        self.assertEqual(len(gitgud_mcp.scrub("x" * 5000)), gitgud_mcp.MAX_ERROR_CHARS)
+
+
+@unittest.skipUnless(HAS_SDK, "needs requirements-mcp.txt")
+class StdioTests(ReviewCase):
+    def talk(self, *args, calls=()):
+        """(tools by name, results of the calls: a name or (name, arguments)) over a real stdio connection, started
+        from an unrelated folder."""
+        from mcp import Client, StdioServerParameters
+
+        async def session():
+            server = StdioServerParameters(command=sys.executable, args=[str(SERVER), *args], env=self.env,
+                                           cwd=self.home / "elsewhere")
+            async with Client(server) as client:
+                tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+                return tools, [await client.call_tool(*(c if isinstance(c, tuple) else (c, {}))) for c in calls]
+        return asyncio.run(asyncio.wait_for(session(), 60))
+
+    def test_probes_are_not_offered_by_default(self):
+        tools, (ping,) = self.talk(calls=["gitgud_ping"])
+        self.assertEqual(list(tools), list(gitgud_mcp.TOOLS))
+        self.assertTrue(tools["gitgud_ping"].annotations.read_only_hint)
+        self.assertFalse(ping.is_error)
+        self.assertEqual(json.loads(ping.content[0].text), json.loads(self.run_server("--info").stdout))
+
+    def test_a_whole_review_over_stdio_survives_a_lost_response_and_a_restart(self):
+        _, answers = self.talk(calls=["gitgud_refresh", ("gitgud_digest", {"mashup": self.done, "letter": "b"}), "gitgud_coach_summary",
+                                      ("gitgud_coach_history", {"mashup_id": self.done})])
+        self.assertEqual([a.is_error for a in answers], [False] * 4)
+        self.assertEqual(json.loads(answers[3].content[0].text)["reviews"], [])
+        # The client goes away right after asking to save: nobody reads the answer.
+        self.raw({"id": 2, "method": "tools/call", "params": {"name": "gitgud_coach_review_add", "arguments": self.review()}}, read=1)
+        _, (history, retry) = self.talk(calls=[("gitgud_coach_history", {"mashup_id": self.done}), ("gitgud_coach_review_add", self.review())])
+        (saved,) = json.loads(history.content[0].text)["reviews"]
+        self.assertEqual({"id": saved["id"], "duplicate": True},
+                         {"id": json.loads(retry.content[0].text)["review"]["id"], "duplicate": json.loads(retry.content[0].text)["duplicate"]})
+        self.assertEqual([r["id"] for r in self.cli("coach", "history", "--mashup", self.done)["reviews"]], [saved["id"]])
+
+    def test_arguments_outside_the_schema_never_reach_gitgud(self):
+        review = self.review()
+        wrong = [("gitgud_digest", {"show_details": True}), ("gitgud_digest", {"mashup": "--show-details"}),
+                 ("gitgud_digest", {"mashup": "latest-finished\n"}), ("gitgud_digest", {"letter": "1975E"}),
+                 ("gitgud_refresh", {"handle": "other"}), ("gitgud_coach_history", {"mashup_id": "555001"}),
+                 ("gitgud_coach_review_add", {**review, "scope": {"kind": "mashup", "mashup_id": self.done + "\n"}}),
+                 ("gitgud_coach_history", {"mashup_id": self.done, "limit": 0}), ("gitgud_coach_history", {"review_id": "obj_000000000000"}),
+                 ("gitgud_coach_review_add", {k: v for k, v in review.items() if k != "idempotency_key"}),
+                 ("gitgud_coach_review_add", {**review, "agreed_by_user": True}),
+                 ("gitgud_coach_review_add", {**review, "scope": {**review["scope"], "rating": 2100}}),
+                 ("gitgud_coach_review_add", {**review, "interpretations": [{"text": "x", "confidence": "certain"}]}), "gitgud_shell"]
+        _, answers = self.talk(calls=wrong)
+        for sent, answer in zip(wrong, answers):
+            with self.subTest(sent):
+                self.assertTrue(answer.is_error)
+                self.assertEqual(json.loads(answer.content[0].text)["error"], "invalid_input")
+        self.assertFalse((self.data / "coaching.json").exists())
+
+    def test_diagnostics_adds_the_probes_with_their_effects_marked(self):
+        before = self.files()
+        tools, (written, reached) = self.talk("--diagnostics", calls=["gitgud_test_write", "gitgud_test_network"])
+        self.assertEqual(set(tools), {*gitgud_mcp.TOOLS, "gitgud_test_write", "gitgud_test_network"})
+        self.assertFalse(tools["gitgud_test_write"].annotations.read_only_hint)
+        self.assertTrue(tools["gitgud_test_network"].annotations.open_world_hint)
+        self.assertTrue(all(root["ok"] for root in json.loads(written.content[0].text).values()))
+        self.assertEqual(json.loads(reached.content[0].text), {"ok": False, "failure": "ProxyError"})
+        self.assertEqual(self.files(), before)
+
+    def raw(self, request, read=2):
+        """(answers read, what came after them, stderr) of a client that sends one request after the plain handshake
+        clients use today, reads `read` answers and leaves."""
+        process = subprocess.Popen([sys.executable, str(SERVER)], env=self.env, cwd=self.home / "elsewhere", text=True,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(process.kill)
+        for message in ({"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                                                     "clientInfo": {"name": "test", "version": "1"}}},
+                        {"method": "notifications/initialized"}, request):
+            process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+        process.stdin.flush()
+        answers = [json.loads(process.stdout.readline()) for _ in range(read)]
+        rest, errors = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, errors)
+        return answers, rest, errors
+
+    def test_stdout_carries_only_the_protocol(self):
+        """With a broken config, which makes argparse complain."""
+        self.config.write_text("--no-such-option s3cret\n", encoding="utf-8")
+        (first, second), rest, errors = self.raw({"id": 2, "method": "tools/call", "params": {"name": "gitgud_ping", "arguments": {}}})
+        self.assertEqual(first["result"]["protocolVersion"], "2025-06-18")
+        self.assertIsNone(json.loads(second["result"]["content"][0]["text"])["handle"])
+        self.assertEqual(rest, "")
+        self.assertNotIn("s3cret", errors)
+
+
+if __name__ == "__main__":
+    unittest.main()

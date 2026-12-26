@@ -1,0 +1,3 @@
+# Only for the optional gitgud_mcp.py; the CLI needs just requirements.txt.
+-r requirements.txt
+mcp==2.4.1

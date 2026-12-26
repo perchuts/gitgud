@@ -22,7 +22,11 @@ Never hardcode or assume mutable personal weaknesses. They come from current tra
 
 ## 1. Locating and Operating `gitgud`
 
-Do not assume the current working directory is the `gitgud` repository, and never edit `~/.cache/gitgud/` or `~/.local/share/gitgud/` directly. Always use the CLI:
+Do not assume the current working directory is the `gitgud` repository, and never edit `~/.cache/gitgud/` or `~/.local/share/gitgud/` directly.
+
+**If tools named `gitgud_...` are available** (gitgud's local MCP server), use them for what they cover, above all where the shell can't write files or reach the network: read [references/mcp-tools.md](references/mcp-tools.md) first. The commands below have the same meaning there. Never save the same thing through both routes.
+
+Otherwise use the CLI:
 
 1. Locate the executable:
    `command -v gitgud || ls ~/.local/bin/gitgud ~/gitgud/gitgud.py`
@@ -74,6 +78,7 @@ Load only the reference document needed for the current request:
 | Longitudinal training review | `gitgud digest --days 30 --no-coaching --format json`, then `gitgud coach --format json` | [references/training-analysis.md](references/training-analysis.md) |
 | Check or evaluate an objective / what to train | `gitgud coach objectives --due --format json` and `gitgud digest --days 30 --format json` | [references/training-analysis.md](references/training-analysis.md) |
 | Save review, propose/activate/evaluate objective | `gitgud coach --format json` | [references/coaching.md](references/coaching.md) |
+| Any of these through `gitgud_...` tools | the same steps with the tools | [references/mcp-tools.md](references/mcp-tools.md) |
 | Uncertain CLI syntax / JSON payload fields | `gitgud <command> --help` | [references/cli-reference.md](references/cli-reference.md) |
 
 ## 5. Non-Negotiable Coaching & Data Invariants

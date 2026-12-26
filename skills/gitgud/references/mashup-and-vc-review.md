@@ -6,7 +6,7 @@
   ```bash
   gitgud digest --mashup latest-finished --refresh --no-coaching --include-statement --include-code --format json
   ```
-- If `latest_generated != latest_finished`, check `mashups.pointers` (from `gitgud digest --format json`) so you don't accidentally review an older mashup while a newer one is unattached or still awaiting sync.
+- If `latest_generated != latest_finished`, check `mashups.pointers` (in the same output) so you don't accidentally review an older mashup while a newer one is unattached or still awaiting sync.
 - For a virtual contest: `gitgud digest --vc CONTEST_ID --no-coaching --format json` (if missing, run `gitgud vc CONTEST_ID` first).
 - For a live round: `gitgud live CONTEST_ID` (reads the official results), then `gitgud digest --live CONTEST_ID --no-coaching --format json`. See section 6: live rounds are a category of their own.
 - For a single mashup letter (e.g., upsolving D):
@@ -26,7 +26,7 @@
 
 ## 2. Preserve Spoilers on Unsolved Problems
 
-- By default, `gitgud digest` hides original codes, ratings, tags, and benchmark rows for unsolved, non-upsolved blind mashup letters.
+- By default (unless the user's config turns on `--show-details` or `--show-topics`; `--no-show-details --no-show-topics` insists), `gitgud digest` hides original codes, ratings, tags, and benchmark rows for unsolved, non-upsolved blind mashup letters.
 - **Do not pass `--show-details` or `--show-topics`** if the user still intends to upsolve open letters blind. Only ask or reveal details when the user explicitly requests them.
 
 ## 3. Evidence-Based Postmortem Analysis

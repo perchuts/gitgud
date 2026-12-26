@@ -170,6 +170,9 @@ class SpoilerFilter:
 
 # --- Mashup state classification & resolution -----------------------------------
 
+POINTERS = ("latest_generated", "latest_started", "latest_finished", "currently_upsolving")
+
+
 def mashup_state_summary(record, handle, tracker):
     """Classify one mashup's lifecycle state and upsolve activity."""
     m = record["manifest"]
@@ -689,6 +692,8 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
                 "benchmark": benchmark_out,
                 "participants": report.get("participants", []) if report and len(report.get("participants", [])) > 1 else [],
             },
+            # Where the overview has them, too: a newer mashup may be the one that the user means.
+            "mashups": {"pointers": {k: v for k, v in classify_mashups(records, handle, tracker).items() if k in POINTERS}},
             "coaching": coaching(objectives=True, mashup_id=mid),
         }
 
@@ -857,7 +862,7 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
         **make_header({"kind": "overview", "days": days, "limit": limit}),
         "active_problem": active_out,
         "mashups": {
-            "pointers": {k: mashup_info[k] for k in ("latest_generated", "latest_started", "latest_finished", "currently_upsolving")},
+            "pointers": {k: mashup_info[k] for k in POINTERS},
             "total": len(mashup_info["summaries"]),
             "recent": recent_mashups,
         },

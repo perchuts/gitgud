@@ -615,8 +615,11 @@ def add_common_options(ap):
     mashup.add_defaults(ap)
 
     display = ap.add_argument_group("display")
-    display.add_argument("--show-details", action="store_true", help="show problem ratings and solve counts")
-    display.add_argument("--show-topics", action="store_true", help="show problem tags and topic analysis")
+    # Each has a --no-... form, so that a caller can insist on no spoilers whatever the config file says.
+    display.add_argument("--show-details", action=argparse.BooleanOptionalAction, default=False,
+                         help="show problem ratings and solve counts (default: off)")
+    display.add_argument("--show-topics", action=argparse.BooleanOptionalAction, default=False,
+                         help="show problem tags and topic analysis (default: off)")
     display.add_argument("--bar-color", type=parse_bar_color, default="blue", metavar="COLOR",
                          help=f"color of the bars in reports: {', '.join(render.BAR_COLORS)}, none or a hex "
                               "RRGGBB like ff8800 (default: blue)")

@@ -50,6 +50,7 @@ gitgud digest --live 1984 --format json
 - `<LOCAL_ID>` (full or >=6-char unique prefix) or `gym:<CONTEST_ID>`.
 
 ### Fields worth knowing
+- `mashups.pointers` (overview and `--mashup`): the local IDs of the latest generated, started and finished mashups, to notice a newer one than the one shown.
 - `freshness.submissions_last_checked`: when gitgud last synced; `newest_submission_at`: when the user last submitted.
 - `smart_topics` is `null` without `--show-topics`, and `coaching` is `null` with `--no-coaching` (left out, not empty).
 - `revised_by` (every listed review): IDs of later reviews that revise it.

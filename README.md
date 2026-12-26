@@ -245,7 +245,7 @@ Every report (`stats`, `solved`, `topics`, `vc`, `live`, `notes`, `mashup report
 
 ## AI coaching
 
-gitgud works with local AI agents that have shell access—**Claude Code, Codex CLI, Gemini CLI, and Antigravity**. It never calls an LLM itself, needs no AI API key, and runs no MCP server.
+gitgud works with local AI agents that have shell access—**Claude Code, Codex CLI, Gemini CLI, and Antigravity**. It never calls an LLM itself and needs no AI API key.
 
 Install the bundled [Agent Skill](skills/gitgud/SKILL.md) once:
 
@@ -270,6 +270,35 @@ What powers it under the hood:
 - **Statement capture (`gitgud receiver`, `gitgud statement`):** Install [userscripts/gitgud-statement.user.js](userscripts/gitgud-statement.user.js) in Tampermonkey so agents never guess statements from titles. Run `gitgud receiver install` and paste the one-time code into Tampermonkey to save every problem page you open automatically (localhost socket activation, no always-on server). Prefer manual capture? Press **Alt+G** to copy (`gitgud statement save --clipboard`) or **Alt+Shift+G** to download (`--statement-inbox ~/Downloads`). The script never reads sidebar tags or ratings.
 
 See [skills/gitgud/references/cli-reference.md](skills/gitgud/references/cli-reference.md) for the full agent CLI reference.
+
+### Restricted clients (MCP)
+
+Some clients, like ChatGPT Work, run shell commands where `~/.local/share/gitgud` is read-only and Codeforces is unreachable. For them there is an optional local MCP server, [gitgud_mcp.py](gitgud_mcp.py): it lets the agent refresh a mashup, read the evidence and your coaching history, and save a review, through the same code, files and IDs as the CLI. It never shows ratings, tags or original problems. Hints, objectives and other contests still need the CLI.
+
+```bash
+cd ~/gitgud
+uv venv .venv && uv pip install --python .venv/bin/python -r requirements-mcp.txt   # Python 3.11+
+
+# ChatGPT desktop, Codex CLI and the Codex IDE extension share ~/.codex/config.toml
+codex mcp add gitgud -- ~/gitgud/.venv/bin/python ~/gitgud/gitgud_mcp.py
+# Claude Code (optional: its shell can already use the CLI)
+claude mcp add --scope user gitgud -- ~/gitgud/.venv/bin/python ~/gitgud/gitgud_mcp.py
+```
+
+Restart the client and ask in a new conversation: *"Can you review my latest mashup?"* The first refresh of a mashup also reads the original rounds and can take longer than the 60 seconds Codex waits by default. Asking again works, or add `tool_timeout_sec = 300` under `[mcp_servers.gitgud]` in `~/.codex/config.toml`. Restart the client after updating gitgud, too.
+
+To remove it: `codex mcp remove gitgud`, `claude mcp remove --scope user gitgud`, `rm -r ~/gitgud/.venv`.
+
+<details>
+<summary>Check what a client can do</summary>
+
+MCP gives no permissions of its own: the server has whatever the client that starts it gives it. Register it with `--diagnostics` at the end to also get two probes, `gitgud_test_write` (a temporary folder in each of gitgud's folders) and `gitgud_test_network` (one public Codeforces request), restart and ask:
+
+> Use only the registered gitgud MCP tools for this check. Call gitgud_ping and gitgud_test_write. Report the configured handle, whether you can access the intended data and cache locations, and whether the disposable lock, write, readback and cleanup succeeded in each. If a tool is unavailable, say which one. Do not run shell commands, contact Codeforces or save a coaching review.
+
+Compare the answer with `python3 gitgud_mcp.py --info`: the handle, paths and each `folder_id` must match (another ID means another folder at the same path), and so must `build` (another one means that the client still runs older code: restart it).
+
+</details>
 
 ## Commands
 
@@ -322,8 +351,8 @@ Defaults can be saved in `~/.config/gitgud/config`; CLI flags override them.
 | `--duration MIN` | preset | Override mashup duration |
 | `--define-preset NAME:MIN:LOW-HIGH,...` | none | Define a custom mashup preset (repeatable) |
 | `--benchmark-range LOW-HIGH` | 2300–2499 | Pre-contest rating band for mashup benchmarks |
-| `--show-details` | off | Reveal ratings and solver counts |
-| `--show-topics` | off | Reveal tags and topic analysis |
+| `--show-details` / `--no-show-details` | off | Reveal ratings and solver counts |
+| `--show-topics` / `--no-show-topics` | off | Reveal tags and topic analysis |
 | `--notes` | off | Enable note reminders and postmortem prompts |
 | `--note-reminder MIN` | 15 | Minutes before a note reminder (`0` = off) |
 | `--bar-color COLOR` | `blue` | Bar color (`red`..`white`, `none`, or hex `RRGGBB`) |
@@ -350,10 +379,11 @@ Multiple terminals can run `gitgud` concurrently—each run merges only what it 
 
 ```bash
 python3 -m unittest
+.venv/bin/python -m unittest test_mcp   # the MCP server over stdio; skipped without requirements-mcp.txt
 node --test userscripts/test-statement.cjs
 ```
 
-Both suites use mocked responses and offline fixtures (no network needed). Contributor and agent conventions live in [AGENTS.md](AGENTS.md).
+All of them use mocked responses and offline fixtures (no network needed). Contributor and agent conventions live in [AGENTS.md](AGENTS.md).
 
 <details>
 <summary>Optional browser fixture test for the mashup userscript</summary>

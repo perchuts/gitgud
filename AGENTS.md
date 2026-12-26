@@ -5,7 +5,7 @@ filters) until it's Accepted, logs practice sessions, can bias picks toward weak
 (`--smart`), keeps opt-in practice notes with postmortems (`--notes`, `gitgud note` / `notes`)
 and reports virtual (`gitgud vc`) and live (`gitgud live`) contests with a score + estimated performance. `gitgud mashup` separately
 builds blind practice contests for the native Codeforces Gym editor.
-User docs: README.md. Only dependency: `requests`.
+User docs: README.md. Only dependency: `requests` (the optional `gitgud_mcp.py` also needs `requirements-mcp.txt`).
 
 ## Run / test
 - Run: `python3 gitgud.py [COMMAND] --handle H [options]` (commands in `COMMANDS`: next (default),
@@ -21,7 +21,8 @@ User docs: README.md. Only dependency: `requests`.
   `config`, `skill` and `receiver` bypass config parsing and handle validation so they work before any handle
   is set. Exit codes for typed `GitgudError` failures: `1` general/corrupt store, `2` validation /
   agreement-gate / skill conflict, `3` target or local data unavailable, `4` Codeforces API/auth.
-- Tests: `python3 -m unittest` — mocked API, temp caches, no network. Keep it that way.
+- Tests: `python3 -m unittest` — mocked API, temp caches, no network. Keep it that way. The stdio tests of `test_mcp.py` are
+  skipped without the MCP SDK: also run `.venv/bin/python -m unittest test_mcp` (`requirements-mcp.txt`) when you change it.
 - Don't touch the user's real caches in `~/.cache/gitgud/` or notes in `~/.local/share/gitgud/`
   while experimenting; tests patch those paths (`USER_CACHE`, `CATALOG_CACHE`, `CONFIG_FILE`,
   `NOTES_FILE`), and so should any manual experiment. Prompts call `input()` at call time, so
@@ -66,6 +67,8 @@ gitgud_digest.py     Pure-Python structured context builder (`gitgud digest`, sc
                      and 4-state mashup selectors.
 gitgud_receiver.py   `gitgud receiver`: receives statements from the userscript on 127.0.0.1. systemd starts it for each
                      connection (nothing keeps running); also installs, checks and removes that service.
+gitgud_mcp.py        Optional stdio MCP server, run by itself (`gitgud_mcp.py [--diagnostics | --info]`), not a gitgud command. Runs
+                     the CLI for each call: refresh, digest, coaching summary / history / review add; probes with --diagnostics.
 gitgud_skill.py      Idempotent symlink-first (with copy fallback + drift hash) installer for the
                      canonical Agent Skill in `skills/gitgud/`.
 gitgud_render.py     Documents (heading / para / fields / items / table / verbatim code, with styled, linked spans)
@@ -87,6 +90,7 @@ test_coach.py        Coaching reviews, hypotheses and their evidence, objectives
 test_hints.py        Hint tracking, 4-state assistance stats, timeline interleaving, calibration isolation.
 test_artifacts.py    Statement inbox/isolation, code snapshots, honest provenance, sol.cpp reuse, security.
 test_receiver.py     Statement receiver: requests, the key, a process per connection, install / uninstall in temporary folders.
+test_mcp.py          The MCP tools over real CLI processes in a temporary home, and stdio connections (only with the SDK installed).
 test_digest.py       Structured digest scopes, mashup pointers, spoiler filtering, read-only refresh.
 test_skill.py        Skill installer, documented CLI command validation, cross-process workflows (an objective's life;
                      a later agent revising an earlier one's hypothesis).
@@ -287,6 +291,16 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   `run` (systemctl) and `probe` have no defaults, so a test can't touch the user's services by accident. It must stay
   started per connection: no process that keeps running. The script sends only pages the user opened, is silent
   only when everything on the page was saved, and never loads a page by itself.
+- **The MCP server is a thin adapter over the CLI** (`gitgud_mcp.py`): one fixed command per tool, run as a process with
+  `--format json`, so filtering, validation, locks and merging exist once and each call reads the current files. A tool never
+  takes a handle, path, flag, URL or command, and its schema refuses unknown fields. `run_gitgud` always passes `--no-show-details
+  --no-show-topics`, which win over the config, and an empty stdin or the payload, never the server's stdin. No gitgud module
+  imports it, and only `build_server` / `call` import the SDK. stdout is the protocol's; errors never quote the config or a URL's query.
+- **MCP tools say what they do**: `gitgud_digest` and the `gitgud_coach_*` reads write nothing (so the digest ignores the
+  statement inbox); syncing, original rounds and the inbox are `gitgud_refresh`, one at a time and 2 s apart (`paced`). A review
+  needs an `idempotency_key` and the mashup's full local ID. No tool activates an objective or confirms an independent solve:
+  an agent's boolean isn't the user's agreement. The probes stay behind `--diagnostics`, on disposable data only. How to
+  coach stays in the skill; tool descriptions only say what a tool is for. Schemas stay below 5,000 bytes, without `$ref`.
 - **The skill installer never destroys what it didn't make**: a copy the user edited (`copied_modified`) needs
   `--force`, an unrelated skill is never uninstalled, and a destination that is, contains or lies in the
   canonical source is refused even with `--force`.

@@ -21,6 +21,9 @@ from gitgud_render import Span, heading, items, para, table, title
 MODES = ("CONTESTANT", "VIRTUAL", "OUT_OF_COMPETITION")
 MIN_SAMPLE = 4  # fewer people than this say nothing about quartiles or a whole rating range
 BAR_WIDTH = 24  # benchmark bars: the widest that keeps the table within 80 columns
+UNAVAILABLE = "unavailable"  # a round without usable data, or that couldn't be loaded
+HIDDEN = "hidden"  # a problem still to be solved: how many people solved it is a spoiler
+RATINGS_SETTLED = 30 * training.DAY  # rating changes still missing this long after a round never come
 BANDS = (-2, -1, 0, 1)  # rating ranges --benchmark also shows, in steps of the target range's size
 
 
@@ -550,21 +553,23 @@ def reachable_interval(changes, interval):
     return low - shift, high - shift
 
 
-def round_references(p, handle, interval, data):
+def round_references(p, handle, interval, data, now):
     """What one original round says about problem `p`: {"target": result, "bands": [result or None]},
     or {"missing": why} when it says nothing."""
     try:
         standings = data.load(p["contestId"], "standings")
-        changes = data.load(p["contestId"], "ratingChanges")
+        contest = standings["contest"]
+        end = contest.get("startTimeSeconds", now) + contest.get("durationSeconds", 0)
+        changes = data.load(p["contestId"], "ratingChanges", settled=end + RATINGS_SETTLED < now)
         if not changes:
             return {"missing": "unrated round"}
         target = historical_result(standings, changes, p["index"], handle, reachable_interval(changes, interval))
         if target is None:
-            return {"missing": "unavailable"}
+            return {"missing": UNAVAILABLE}
         return {"target": target, "bands": [historical_result(standings, changes, p["index"], handle, band)
                                             for band in rating_bands(interval)]}
     except (requests.RequestException, RuntimeError, OSError, ValueError, KeyError, TypeError):
-        return {"missing": "unavailable"}
+        return {"missing": UNAVAILABLE}
 
 
 def rating_bands(interval):
@@ -576,15 +581,24 @@ def range_label(interval):
     return f"{interval[0]}–{interval[1]}"
 
 
-def benchmark(manifest, report, handle, interval, data, show_details=False, terminal=False, bar_style=None):
-    """The only mashup code path reading historical data. Reuse the public VC disk cache.
+def benchmark(manifest, report, handle, interval, data, show_details=False, terminal=False, bar_style=None,
+              required=False, hidden=()):
+    """The only mashup code path reading historical data. Reuse the public VC disk cache. Without any
+    usable round (offline, say) there is nothing to show, unless the comparison is `required`.
+    The rounds of the `hidden` letters aren't even read, so nothing about them can slip out.
 
     Speed among solvers flatters or punishes on its own: being slower than most of the few who
     solved a hard problem still beats everyone who didn't. So each row shows both shares and a bar
     of the whole range."""
-    rounds = {p["letter"]: round_references(p, handle, interval, data) for p in manifest["problems"]}
+    rounds = {p["letter"]: {"missing": HIDDEN} if p["letter"] in hidden
+              else round_references(p, handle, interval, data, report["started_at"]) for p in manifest["problems"]}
+    if not required and {found.get("missing") for found in rounds.values()} in ({UNAVAILABLE}, {UNAVAILABLE, HIDDEN}):
+        return []
     problem = ("" if terminal else "Problem", "<")
-    rows, moved = [], []
+    rows, notes_below = [], []
+    if hidden:
+        notes_below.append(f"{', '.join(hidden)}: hidden until you solve {'it' if len(hidden) == 1 else 'them'}, "
+                     "or use --show-details.")
     for letter, found in rounds.items():
         gap = own_gap(report, letter)
         you = elapsed(gap) if gap is not None else "solved" if report["problems"][letter]["solved"] else "unsolved"
@@ -593,7 +607,7 @@ def benchmark(manifest, report, handle, interval, data, show_details=False, term
             continue
         target = found["target"]
         if target["interval"] != tuple(interval):
-            moved.append(f"{letter}*: nobody rated {range_label(interval)} entered officially, "
+            notes_below.append(f"{letter}*: nobody rated {range_label(interval)} entered officially, "
                          f"compared with {range_label(target['interval'])}.")
         rows.append([letter + ("*" if target["interval"] != tuple(interval) else ""), you,
                      elapsed(statistics.median(target["gaps"])) if target["gaps"] else "—",
@@ -606,7 +620,7 @@ def benchmark(manifest, report, handle, interval, data, show_details=False, term
                  Span("░", bar_style), " tried and failed  ", Span("·", bar_style), " never submitted"],
                 "Faster: than solvers. Ahead: of everyone, counting ░ and · as behind you.",
                 "You and Median: time since the previous AC.",
-                *moved, style="dim")]
+                *notes_below, style="dim")]
     doc += band_blocks(rounds, report, interval, problem)
     if show_details:
         doc += detail_blocks(rounds, problem)

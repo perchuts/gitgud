@@ -92,6 +92,8 @@ passed into gitgud_virtual (not imported) so tests can mock it.
 ## Invariants (decided behaviour — tests guard most of them)
 - **No spoilers by default**: rating, solve count and tags appear only with `--show-details` /
   `--show-topics` (or `gitgud topics`, which exists to show them). New output must respect these flags.
+  The comparison in a finished `mashup report` shows how many people solved each problem, but only for
+  problems solved in the contest or upsolved; `--show-details` shows the others (`hidden` in `benchmark`).
 - **Problem identity**: Div.1/Div.2 copies of a shared task are the same problem
   (`problem_identity`: same title, same start time, round names equal apart from the division
   label). Use `tracker.identify` / `identify(p)` for every "is this the same problem" check,
@@ -104,21 +106,23 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   submissions by ID. Native attempts feed --smart, never the public VC performance estimator.
   A mashup report is `finished` when its time is over or, earlier, when every problem is solved with
   nothing pending (`analyze`); use that flag, not the clock, to unlock final-only features.
-  Only `mashup report --benchmark` reads original standings and rating changes for mashups. It compares
+  Only `mashup report` reads original standings and rating changes for mashups, once the result is final
+  and unless `--no-benchmark` (`--offline`: only saved rounds; an explicit `--benchmark` insists). It compares
   times only as time since the solver's own previous AC (`since_previous_ac`, same rule for the user and
   the entrants), never as accumulated contest time. Speed among solvers is never shown alone: the
   share of everyone (non-solvers count as behind), the bar and the solve count go with it. The
   bar keeps those who never submitted apart, since they can inflate that share. If nobody in
   the target range entered officially, `reachable_interval` moves down and the report says so (`*`).
 - `mashup report` stays short: no explanations beyond the benchmark's legend (they live in README.md),
-  empty sections are left out, and secondary benchmark numbers need `--show-details`. With
-  `--benchmark`, the comparison follows the result and the timeline is always the last section.
+  empty sections are left out, and secondary benchmark numbers need `--show-details`. The
+  comparison follows the result and then the timeline is the last section. A new option that changes
+  the report also goes in `mashup.report_help`, the short `mashup report --help`.
 - Upsolves (`upsolves()`): after the participation ends, on a letter it left unsolved, in the Gym
   or on the original (either division). They never change the saved result, score or contest
   timeline; they count in `solved` and resubmission; `apply_history` gives them a practice author
   so contest groups and `mashup_attempts` ignore them, and a logged solve of a problem attempted in
   a mashup participation stays hidden (`practice_sessions`). A final report makes no request
-  unless `--refresh`; a run that does fetch also syncs public history while a letter is open.
+  unless `--refresh`, except for original rounds not saved yet; a run that does fetch also syncs public history while a letter is open.
 - Output is built as gitgud_render documents, not printed line by line. Reports
   (`REPORT_COMMANDS` + `mashup report`, through `show_report`) print the terminal layout when
   stdout is a terminal, Markdown otherwise (`--format` overrides); other output (the problem

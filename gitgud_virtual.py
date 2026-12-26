@@ -70,18 +70,20 @@ class ContestData:
         self.get_json = get_json
         self.verbose = verbose
 
-    def load(self, contest_id, method):
+    def load(self, contest_id, method, settled=False):
+        """`settled`: an empty answer is final (an old unrated round has no rating changes and never
+        will), so save it too instead of asking again on every run."""
         path = self.directory / f"{contest_id}-{method}.json"
         try:
             data = json.loads(path.read_text())
-            if data:
+            if data or settled:
                 return data
         except (FileNotFoundError, json.JSONDecodeError):
             pass
         # Public regular standings now accept only contestId, with no handle or
         # showUnofficial filters. Virtual scores are reconstructed locally.
         data = self.get_json(f"contest.{method}", {"contestId": contest_id}, verbose=self.verbose)
-        if data and (method != "standings" or data["contest"].get("phase") == "FINISHED"):
+        if settled or data and (method != "standings" or data["contest"].get("phase") == "FINISHED"):
             save_json(path, data)
         return data
 

@@ -62,7 +62,7 @@ def add_defaults(parser):
     group.add_argument("--define-preset", type=preset_definition, action="append", default=[],
                        metavar="NAME:MIN:LOW-HIGH,...", help="define an ordered mashup preset, repeatable")
     group.add_argument("--benchmark-range", type=rating_range, default="2300-2499", metavar="LOW-HIGH",
-                       help="pre-contest ratings for mashup report --benchmark (default: 2300-2499)")
+                       help="pre-contest ratings for the mashup report's comparison (default: 2300-2499)")
 
 
 def add_options(parser):
@@ -77,12 +77,44 @@ def add_options(parser):
     parser.add_argument("--handles", help="comma-separated participants to include alongside --handle")
     parser.add_argument("--no-open", action="store_true", help="generate without opening the creator")
     parser.add_argument("--open", action="store_true", help="open both links per problem for resubmit")
-    parser.add_argument("--benchmark", action="store_true", help="compare a finished report with original rounds")
+    parser.add_argument("--benchmark", action=argparse.BooleanOptionalAction,
+                        help="compare a finished report with the original rounds (default: on)")
     parser.add_argument("--refresh", action="store_true",
                         help="fetch native results again for status/report/resubmit, e.g. to look for upsolves")
     parser.add_argument("--offline", action="store_true", help="read the last saved report without network access")
     parser.add_argument("--format", choices=("terminal", "markdown"),
                         help="report layout (default: terminal when printing to one, else Markdown)")
+
+
+def wants_report_help(argv):
+    """`gitgud mashup report --help`, with the options in any order."""
+    return bool({"-h", "--help"} & set(argv)) and next((word for word in argv if word in ACTIONS), None) == "report"
+
+
+def report_help():
+    """Only the options that change the report. The real parser also accepts everything the config file
+    may hold (filters, presets, notes...), which would bury them."""
+    parser = argparse.ArgumentParser(
+        prog="gitgud mashup report", usage="%(prog)s [options]", add_help=False,
+        description="Show your latest mashup's result, compared with the original rounds once it is finished.",
+        epilog="`gitgud mashup --help` lists every action and option.")
+    common = parser.add_argument_group("common")
+    common.add_argument("--no-benchmark", action="store_true", help="leave out the comparison (on by default)")
+    common.add_argument("--show-details", action="store_true",
+                        help="add the original problems and ratings, more numbers in the comparison, "
+                             "and its rows for problems you haven't solved (spoilers)")
+    common.add_argument("--refresh", action="store_true", help="check Codeforces again, e.g. after an upsolve in the Gym")
+    common.add_argument("--id", metavar="ID", help="show an older mashup (`gitgud mashup --list` has the IDs)")
+    config = parser.add_argument_group("set once in your config (`gitgud config`)")
+    config.add_argument("--benchmark-range", metavar="LOW-HIGH", help="ratings to compare with (default: 2300-2499)")
+    config.add_argument("--bar-color", metavar="COLOR", help="a color name, none or a hex RRGGBB (default: blue)")
+    rare = parser.add_argument_group("rarely needed")
+    rare.add_argument("--show-topics", action="store_true", help="add the original problems' tags")
+    rare.add_argument("--offline", action="store_true", help="use only saved data, without network access")
+    rare.add_argument("--format", metavar="FORMAT",
+                      help="terminal or markdown (default: Markdown when piped or redirected)")
+    rare.add_argument("--no-progress", action="store_true", help="hide the [gitgud] messages")
+    return parser
 
 
 def check_options(parser, args):
@@ -111,10 +143,10 @@ def check_options(parser, args):
         parser.error("use --open with resubmit and --no-open when generating")
     if args.refresh and action not in ("status", "report", "resubmit"):
         parser.error("--refresh is for status, report or resubmit")
-    if args.benchmark and action != "report":
+    if args.benchmark is not None and action != "report":
         parser.error("--benchmark is only for mashup report")
-    if args.offline and (action != "report" or args.refresh or args.benchmark):
-        parser.error("--offline is for a saved report without --refresh or --benchmark")
+    if args.offline and (action != "report" or args.refresh):
+        parser.error("--offline is for a saved report without --refresh")
     if args.format and action != "report":
         parser.error("--format is only for mashup report")
     if action == "generate":

@@ -614,6 +614,9 @@ def parse_args(argv=None):
             command_parser("next").error(
                 f"unknown command {argv[0]!r}; choose from {', '.join(COMMANDS)}")
         command, argv = argv[0], argv[1:]
+    if command == "mashup" and mashup.wants_report_help(argv):
+        mashup.report_help().print_help()
+        sys.exit()
     ap = command_parser(command)
     ap.set_defaults(command=command)
     if command == "config":
@@ -901,6 +904,11 @@ def resubmit(args, history, record, report):
             browse(submit)
 
 
+def saved_only(method, params=None, verbose=False):
+    """Stands in for get_json with --offline: only what is already on disk can be used."""
+    raise RuntimeError("not saved on this computer")
+
+
 def run_mashup(args, history):
     """Local actions, including notes and recovery, don't even need a catalog refresh."""
     action, handle = args.action, args.handle.lower()
@@ -960,11 +968,19 @@ def run_mashup(args, history):
         later = mashup_report.upsolves(record, report, tracker)
         notebook = open_notebook(handle)[1]
         final = report["finished"] and not report["pending"]
-        data = virtual.ContestData(os.path.dirname(USER_CACHE), get_json, not args.no_progress)
+        data = virtual.ContestData(os.path.dirname(USER_CACHE), saved_only if args.offline else get_json,
+                                   not args.no_progress)
 
         def build(terminal):
-            comparison = mashup_report.benchmark(manifest, report, handle, args.benchmark_range, data, args.show_details,
-                                                 terminal, render.bar_style(args.bar_color)) if args.benchmark and final else ()
+            comparison = ()
+            if final and args.benchmark is not False:
+                comparison = mashup_report.benchmark(manifest, report, handle, args.benchmark_range, data,
+                                                     args.show_details, terminal, render.bar_style(args.bar_color),
+                                                     required=bool(args.benchmark),
+                                                     hidden=() if args.show_details
+                                                     else mashup_report.open_letters(record, report, tracker))
+                if not comparison:
+                    progress("no data from the original rounds, so there is no comparison", not args.no_progress)
             return mashup_report.document(record, report, notebook.mashup_notes(manifest["id"]), later,
                                           args.show_details, args.show_topics, terminal, comparison)
 

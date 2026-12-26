@@ -418,7 +418,7 @@ gitgud.main()
         for args in (["attach", "0"], ["report", "more"], ["--list", "note"], ["--benchmark"],
                      ["--handles", "a,,b"], ["--duration", "0"], ["--preset", "missing"],
                      ["--define-preset", "broken:1:2100-2000"], ["report", "--benchmark-range", "bad"],
-                     ["note", "B", "a", "b", "c"], ["report", "--benchmark", "--offline"],
+                     ["note", "B", "a", "b", "c"], ["status", "--no-benchmark"],
                      ["status", "--format", "markdown"], ["report", "--format", "html"]):
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 self.run_mashup(*args)
@@ -458,7 +458,7 @@ gitgud.main()
         self.assertEqual(self.user()["training"]["sessions"], [])
         self.assertIn("No", self.cli("notes"))
         self.now = START + 9000
-        output = self.run_mashup("report")
+        output = self.run_mashup("report", "--no-benchmark")
         self.assert_blind(output)
         self.assertEqual([c.args[0] for c in self.api.call_args_list],
                          ["contest.list", "contest.standings", "contest.status"])
@@ -492,8 +492,8 @@ gitgud.main()
         self.assertIn("| B | upsolved (mashup) | 1:45:00 | 0:00 | 1 |", output)
         self.assertIn("| 1:50:00 | 5:00 | D | mashup | AC |", output)
         self.api.reset_mock()
-        self.assertEqual(self.run_mashup("report", "--offline"), output)
-        self.assertEqual(self.run_mashup("report"), output)
+        self.assertEqual(self.run_mashup("report", "--no-benchmark", "--offline"), output)
+        self.assertEqual(self.run_mashup("report", "--no-benchmark"), output)
         self.assertIn("finished", self.run_mashup("status"))
         self.api.assert_not_called()
         self.assertNotIn("key-for-mock-api", self.path.read_text())
@@ -503,12 +503,12 @@ gitgud.main()
         self.prepare_native()
         self.gyms.append({**self.standings["contest"], "id": GYM + 1})
         with self.assertRaisesRegex(SystemExit, "attach CONTEST_ID"):
-            self.run_mashup("report")
+            self.run_mashup("report", "--no-benchmark")
         self.assertIsNone(self.latest()["contest_id"])
         self.api.reset_mock()
         self.run_mashup("attach", str(GYM))
         self.api.assert_not_called()
-        self.run_mashup("report")
+        self.run_mashup("report", "--no-benchmark")
         self.assertEqual(self.api.call_count, 2)
         with self.assertRaisesRegex(SystemExit, "can't change"):
             self.run_mashup("attach", str(GYM + 1))
@@ -554,13 +554,13 @@ gitgud.main()
     def test_pending_and_live_reports_refresh_only_until_final(self):
         self.prepare_native()
         self.now = START + 2000
-        self.run_mashup("report")
+        self.run_mashup("report", "--no-benchmark")
         self.assertFalse(self.saved_report()["finished"])
         with self.assertRaisesRegex(SystemExit, "wait for"):
             self.run_mashup("resubmit")
         self.now += 9000
         self.native[4]["verdict"] = "TESTING"
-        output = self.run_mashup("report")
+        output = self.run_mashup("report", "--no-benchmark")
         self.assertTrue(self.saved_report()["pending"])
         self.assertIn("provisional", output)
         self.assertIn("synced", output)
@@ -570,12 +570,12 @@ gitgud.main()
         self.native[4]["verdict"] = "OK"
         self.standings["rows"][0]["problemResults"][1] = result(1, 360)
         self.standings["rows"][0]["points"] = 3
-        self.assertIn("Solved 3/4", self.run_mashup("report"))
+        self.assertIn("Solved 3/4", self.run_mashup("report", "--no-benchmark"))
         self.assertFalse(self.saved_report()["pending"])
         self.api.reset_mock()
-        self.run_mashup("report")
+        self.run_mashup("report", "--no-benchmark")
         self.api.assert_not_called()
-        self.run_mashup("report", "--refresh")
+        self.run_mashup("report", "--no-benchmark", "--refresh")
         self.assertEqual(self.api.call_count, 2)
 
     def test_solving_everything_finishes_the_mashup_before_the_clock(self):
@@ -585,24 +585,24 @@ gitgud.main()
         self.native[:0] = [self.event(66, "D", 2600, "TESTING"), self.event(65, "B", 1800)]
         own = self.standings["rows"][0]
         own["points"], own["problemResults"][1] = 3, result(1, 1800, 1)
-        self.run_mashup("report")
+        self.run_mashup("report", "--no-benchmark")
         self.assertFalse(self.saved_report()["finished"], "D is still being judged")
         with self.assertRaisesRegex(SystemExit, "solve every problem"):
             self.run_mashup("resubmit")
 
         self.native[0]["verdict"] = "OK"
         own["points"], own["problemResults"][3] = 4, result(1, 2600)
-        output = self.run_mashup("report")
+        output = self.run_mashup("report", "--no-benchmark")
         self.assertTrue(self.saved_report()["finished"])
         self.assertIn("finished, all solved with 1:01:40 left", output)
         self.assertIn("Solved 4/4", output)
         self.assertNotIn("Upsolves", output)
         self.assert_blind(output)
         self.assertIn("finished", self.run_mashup("status"))
-        self.assertIn("solvers 998877", self.run_mashup("report", "--show-details"))
+        self.assertIn("solvers 998877", self.run_mashup("report", "--no-benchmark", "--show-details"))
         self.assertIn("Accepted solution", self.run_mashup("resubmit"))
         self.api.reset_mock()
-        self.assertEqual(self.run_mashup("report"), output)
+        self.assertEqual(self.run_mashup("report", "--no-benchmark"), output)
         self.api.assert_not_called()
 
     def test_official_start_fallback_native_duration_and_paginated_submissions(self):
@@ -771,7 +771,7 @@ gitgud.main()
         division_two = problem(888, "E", name=d["name"])
         self.problems.append(division_two)
         self.save_catalog()
-        output = self.run_mashup("report")
+        output = self.run_mashup("report", "--no-benchmark")
         # A report that contacts Codeforces also syncs public history while letters are open.
         self.assertEqual([c.args[0] for c in self.api.call_args_list],
                          ["contest.list", "contest.standings", "contest.status", "user.status"])
@@ -784,14 +784,14 @@ gitgud.main()
         self.native.insert(0, self.event(90, "B", 7200, mode="PRACTICE"))
         self.histories["tester"] = [submission(95, division_two, at=START + 2 * 86400 + 600)]
         self.api.reset_mock()
-        self.assertEqual(self.run_mashup("report"), output, "a final report is reused without --refresh")
+        self.assertEqual(self.run_mashup("report", "--no-benchmark"), output, "a final report is reused without --refresh")
         self.api.assert_not_called()
         self.cli("stats")  # any online command brings the public history up to date
-        output = self.run_mashup("report")
+        output = self.run_mashup("report", "--no-benchmark")
         self.assertIn("| D | upsolved (original) | 2d 0h | 1d 22h | 2 (1 rejected) |", output)
         self.assertIn("| B | not yet |", output)
         self.api.reset_mock()
-        output = self.run_mashup("report", "--refresh")
+        output = self.run_mashup("report", "--no-benchmark", "--refresh")
         self.assertEqual([c.args[0] for c in self.api.call_args_list], ["contest.standings", "contest.status"])
         self.assertIn("| B | upsolved (mashup) | 2:00:00 | 15:00 | 2 (1 rejected) |", output)
         self.assertIn("| 1:45:00 | 0:00 | B | mashup | WA |  |", output)
@@ -803,8 +803,8 @@ gitgud.main()
         self.assertEqual({field: self.saved_report()[field] for field in fields}, contest_result)
         self.assert_blind(output)
         self.api.reset_mock()
-        self.assertEqual(self.run_mashup("report", "--offline"), output)
-        self.assertEqual(self.run_mashup("report"), output)
+        self.assertEqual(self.run_mashup("report", "--no-benchmark", "--offline"), output)
+        self.assertEqual(self.run_mashup("report", "--no-benchmark"), output)
         self.api.assert_not_called()
 
     def test_upsolves_count_as_solves_and_resubmissions_but_not_as_contest_successes(self):
@@ -919,12 +919,12 @@ gitgud.main()
                                       "problems": [{"index": "Z"}, p], "rows": rows},
                 "contest.ratingChanges": changes}
 
-    def test_no_historical_traffic_until_requested_then_both_methods_cached(self):
+    def test_final_reports_compare_by_default_and_cache_both_methods(self):
         record = self.prepare_native()
         self.save_catalog()
         self.run_mashup("note", "A", "offline")
         self.run_mashup("status")
-        self.run_mashup("report")
+        self.run_mashup("report", "--no-benchmark")
         self.run_mashup("resubmit")
         self.cli("stats")
         self.cli("solved")
@@ -934,7 +934,10 @@ gitgud.main()
         for p in record["manifest"]["problems"]:
             self.rounds[p["contestId"]] = self.history_for(p)
         self.api.reset_mock()
-        output = self.run_mashup("report", "--benchmark")
+        plain = self.run_mashup("report", "--no-benchmark")
+        self.assertEqual(self.run_mashup("report", "--offline"), plain, "nothing is saved yet")
+        self.api.assert_not_called()
+        output = self.run_mashup("report")
         self.assertEqual(self.api.call_count, 2 * len(self.rounds))
         slower, faster, missed = "▓" * 16, "█" * 16, "░" * 8
         self.assertIn(f"| A | 5:00 | 15:00 | 100% | 100% | {slower}{missed} | 2/3 (67%) |", output)
@@ -947,10 +950,11 @@ gitgud.main()
         self.assertNotIn(TAG, output)
         self.assertEqual(len(list((self.root / "contest_analysis").glob("*.json"))), 2 * len(self.rounds))
         self.api.reset_mock()
-        self.assertEqual(self.run_mashup("report", "--benchmark"), output)
+        for args in ([], ["--benchmark"], ["--offline"]):
+            self.assertEqual(self.run_mashup("report", *args), output)
         self.assertIn("| A | — | 1/2 | 0.5 | 1 | 0 |", self.run_mashup("report", "--benchmark", "--show-details"))
         self.assertIn("1/1 (100%)", self.run_mashup("report", "--benchmark", "--benchmark-range", "2500-2600"))
-        self.assertNotIn("original rounds", self.run_mashup("report"))
+        self.assertNotIn("original rounds", self.run_mashup("report", "--no-benchmark"))
         self.api.assert_not_called()
 
     def test_benchmark_gaps_count_from_the_latest_earlier_ac_of_another_task(self):
@@ -979,7 +983,7 @@ gitgud.main()
         self.assertIn("| B | 17:30–32:30 | 5/5 | 0.0 | 0 | 0 |", details)
         # The comparison sits right under the result; the long timeline moves to the end.
         for report, order in ((output, ("AC at", "Compared with", "by rating", "Native standings", "Timeline")),
-                              (self.run_mashup("report"), ("AC at", "Timeline", "Native standings"))):
+                              (self.run_mashup("report", "--no-benchmark"), ("AC at", "Timeline", "Native standings"))):
             self.assertEqual(sorted(order, key=report.index), list(order))
             self.assertEqual(report.count("## Timeline"), 1)
         with patch.dict(os.environ, {"COLUMNS": "80", "TERM": "xterm"}):
@@ -1002,14 +1006,14 @@ gitgud.main()
 
     def test_missing_historical_results_do_not_damage_or_disclose_the_report(self):
         record = self.prepare_native()
-        original = self.run_mashup("report")
+        original = self.run_mashup("report", "--no-benchmark")
         saved = self.path.read_bytes()
         for p in list(record["manifest"]["problems"])[1:]:
             self.rounds[p["contestId"]] = self.history_for(p)
         output = self.run_mashup("report", "--benchmark")
         self.assertIn("| A | 5:00 | — | — | — |  | unavailable |", output)
         self.assertRegex(output, r"\| B \| unsolved .* 2/3 \(67%\) \|")
-        self.assertEqual(self.run_mashup("report"), original)
+        self.assertEqual(self.run_mashup("report", "--no-benchmark"), original)
         self.assertEqual(self.path.read_bytes(), saved)
 
     def test_benchmark_falls_back_below_a_rating_ceiling_and_names_unrated_rounds(self):
@@ -1035,6 +1039,64 @@ gitgud.main()
         self.assertIn("| Problem | 1900–2099 | 2100–2299 | 2300–2499 | 2500–2699 |", output)
         self.assertIn("| A | 83% | — | — | — |", output)
         self.assertIn("| A | 5:30–8:30 | 4/4 | 0.0 | 1 | 1 |", output)
+
+    def test_comparison_hides_problems_still_to_be_solved_until_an_upsolve_or_show_details(self):
+        record = self.prepare_native()
+        self.no_upsolves()
+        problems = {p["letter"]: p for p in record["manifest"]["problems"]}
+        for p in problems.values():
+            self.rounds[p["contestId"]] = self.history_for(p)
+        output = self.run_mashup("report", "--benchmark")
+        self.assertIn("2/3 (67%)", output)
+        for letter in "BD":
+            self.assertIn(f"| {letter} | unsolved | — | — | — |  | hidden |", output)
+        self.assertIn("B, D: hidden until you solve them, or use --show-details.", output)
+        self.assertEqual(output.count("2/3 (67%)"), 2, "only A and C")
+        read = {c.args[1]["contestId"] for c in self.api.call_args_list if c.args[0] == "contest.ratingChanges"}
+        self.assertEqual(read, {problems[letter]["contestId"] for letter in "AC"})
+
+        details = self.run_mashup("report", "--show-details")
+        self.assertEqual(details.count("2/3 (67%)"), 4)
+        self.assertNotIn("hidden", details)
+
+        self.native.insert(0, self.event(90, "B", 7200, mode="PRACTICE"))
+        output = self.run_mashup("report", "--refresh")
+        self.assertRegex(output, r"\| B \| unsolved \| 15:00 .* 2/3 \(67%\) \|")
+        self.assertIn("D: hidden until you solve it, or", output)
+
+    def test_missing_rating_changes_are_saved_only_once_they_can_no_longer_come(self):
+        record = self.prepare_native()
+        recent, old = record["manifest"]["problems"][:2]
+        for p, days in ((recent, 2), (old, 60)):
+            data = self.history_for(p)
+            data["contest.standings"]["contest"].update(startTimeSeconds=START - days * 86400, durationSeconds=7200)
+            self.rounds[p["contestId"]] = {**data, "contest.ratingChanges": []}
+        for p in record["manifest"]["problems"][2:]:
+            self.rounds[p["contestId"]] = self.history_for(p)
+        output = self.run_mashup("report")
+        self.assertEqual(output.count("unrated round"), 2)
+        self.api.reset_mock()
+        self.assertEqual(self.run_mashup("report"), output)
+        self.assertEqual([c.args for c in self.api.call_args_list],
+                         [("contest.ratingChanges", {"contestId": recent["contestId"]})])
+
+    def test_report_help_lists_only_what_changes_the_report(self):
+        def shown(*args):
+            with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as done:
+                gitgud.main(["mashup", *args])
+            self.assertFalse(done.exception.code)
+            return out.getvalue()
+        output = shown("report", "--help")
+        self.assertEqual(shown("--id", "abc", "report", "-h"), output)
+        flags = [action.option_strings[0] for action in mashup.report_help()._actions]
+        self.assertEqual(len(flags), 10)
+        everything = shown("--help")
+        for flag in flags:
+            self.assertIn(flag, output)
+            self.assertIn(flag, everything, "the real parser accepts it")
+        for other in ("--min-rating", "--preset", "--note-reminder"):
+            self.assertNotIn(other, output)
+            self.assertIn(other, everything)
 
     def test_diversity_and_preservation_are_preferences(self):
         candidates = [{**problem(510, "A"), "contest": "Div. 1"}, {**problem(510, "B"), "contest": "Div. 1"},

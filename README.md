@@ -453,7 +453,9 @@ gitgud mashup report > review.md           # Markdown when redirected or piped
 gitgud mashup report --format markdown     # Markdown in the terminal too
 gitgud mashup report --offline             # last saved snapshot
 gitgud mashup report --refresh             # after a rejudge, or to look for upsolves in the Gym
-gitgud mashup report --benchmark --id LOCAL_ID
+gitgud mashup report --no-benchmark        # without the comparison with the original rounds
+gitgud mashup report --id LOCAL_ID         # an older mashup
+gitgud mashup report --help                # only the options that change the report
 gitgud mashup resubmit                     # links only
 gitgud mashup resubmit --open              # open each pair of pages
 ```
@@ -472,7 +474,7 @@ stayed unsolved, the report says how long you had left for it. Dates use your lo
 timestamps can't tell how long you spent thinking.
 Practice and manager submissions stay out of the result; work after the end goes to
 [Upsolves](#upsolves). A live or pending report refreshes next time. A final one is saved and
-reused without contacting Codeforces until you pass `--refresh`. Review any private notes before
+reused without asking Codeforces for your results again until you pass `--refresh`. Review any private notes before
 sharing the Markdown. The contest counts as finished when the clock ends, or as soon as you have
 solved every problem and judging is done: run `gitgud mashup report` right away, without waiting
 for the remaining time. Once it is finished, `report --show-details` adds original problem codes
@@ -527,9 +529,12 @@ each first accepted Gym submission (in the contest or an upsolve) and the origin
 form. Copy and submit the code yourself. A later public AC counts once, keeping the original
 mashup solve time and report.
 
-Only `report --benchmark` requests historical data. It compares each problem with official
-solo participants whose published **pre-contest** rating was 2300–2499 by default. The comparison
-goes right under your result, and the timeline moves to the end of the report:
+Once the mashup is finished, the report compares each problem with official solo participants whose
+published **pre-contest** rating was 2300–2499 by default. The comparison goes right under your
+result, and the timeline moves to the end of the report. The first time, gitgud downloads the
+original rounds, which takes a little longer; after that they are saved, also for `--offline`.
+Problems you haven't solved yet stay hidden, since the solve counts hint at how hard they are. They
+appear once you upsolve them, or with `--show-details`, as D does here:
 
 ```text
            You   Median  Faster  Ahead                            Solved by
@@ -554,7 +559,7 @@ goes right under your result, and the timeline moves to the end of the report:
   uses the closest range below that did. Unrated rounds have no ratings to compare with.
 - **Ahead of everyone, by rating** repeats that share for nearby ranges (at least 4 people each).
   For a problem you didn't solve, it shows how many of them did.
-- `--show-details` adds the middle half of the solvers' times, first-try solves, average rejections,
+- `--show-details` shows the problems you haven't solved and adds the middle half of the solvers' times, first-try solves, average rejections,
   and how many tried and failed or never submitted.
 
 Times include any work on other problems in between, and only entrants who solved the problem have
@@ -569,9 +574,9 @@ left unsolved, either in the Gym (practice, manager mode or a later virtual) or 
 problem in either division. The report lists upsolves in their own section with the time since
 the native start and since the end. A second table shows every submission after the end up to
 the upsolve, plus any notes you wrote after the end. The section appears once there is something in it. The score, penalty, results and contest
-timeline never change, and `--benchmark` compares only your contest times.
+timeline never change, and the comparison uses only your contest times.
 
-- A final report doesn't contact Codeforces. Public upsolves appear after any online gitgud
+- A final report doesn't check for new submissions. Public upsolves appear after any online gitgud
   command, since every command syncs your submissions. For upsolves in the Gym, run
   `gitgud mashup report --refresh`. `--offline` shows what was last saved.
 - Upsolves count in `gitgud solved`, and `gitgud start` refuses them like any solved problem.
@@ -693,7 +698,7 @@ Every command except `gitgud config` accepts these options. You can save any of 
 | `--preset NAME` | trio | Mashup preset (`trio`, `four` or a custom name) |
 | `--duration MIN` | preset | Mashup duration in minutes |
 | `--define-preset NAME:MIN:LOW-HIGH,...` | none | Define an ordered mashup preset, repeatable |
-| `--benchmark-range LOW-HIGH` | 2300–2499 | Pre-contest participant ratings for an explicit mashup benchmark |
+| `--benchmark-range LOW-HIGH` | 2300–2499 | Pre-contest ratings the mashup report compares you with |
 | `--show-details` | off | Show ratings and solve counts |
 | `--show-topics` | off | Show tags and topic analysis |
 | `--notes` | off | Note reminders and postmortems |
@@ -716,7 +721,7 @@ These only work with the commands listed, so they can't go in the config file:
 | `--handles H1,H2`, `--no-open` | `mashup` | Include other handles when generating, or skip the browser launch |
 | `--id LOCAL_ID` | `mashup` actions | Select an older local mashup |
 | `--refresh` | `mashup status`, `report`, `resubmit` | Refresh the native results, including upsolves in the Gym |
-| `--offline`, `--benchmark` | `mashup report` | Read the saved snapshot or request historical comparisons |
+| `--offline`, `--no-benchmark` | `mashup report` | Use only saved data, or leave out the comparison with the original rounds |
 | `--open` | `mashup resubmit` | Open the accepted sources and original submission forms |
 
 Older versions used flags for everything (`--give-up`, `--training-stats`, `--spent`, ...).

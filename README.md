@@ -6,7 +6,7 @@ Ratings, tags, and solver counts stay hidden by default so you train like in a r
 - [Blind solo practice & smart picks](#blind-solo-practice) — one unseen problem at a time, biased toward weak topics
 - [Blind Codeforces mashups](#blind-codeforces-mashups) — native Gym contests with speed benchmarks against rated participants
 - [Thought-process notes](#thought-process-notes) — timestamped ideas, confidence calibration, and postmortems
-- [Virtual contests & progress](#virtual-contests--progress) — reconstructed VC scores with Elo performance estimates
+- [Contests & progress](#contests--progress) — live rounds and virtual contests, reported apart and compared
 - [AI coaching](#ai-coaching) — spoiler-safe context, persistent reviews, hint tracking, and statement capture for local agents
 
 ## Quick start
@@ -208,7 +208,7 @@ Run `gitgud notes` to see your timeline alongside confidence calibration:
 
 Export with `gitgud notes --days 30 > review.md` or `gitgud notes --format csv > notes.csv`. Notes never affect `--smart`.
 
-## Virtual contests & progress
+## Contests & progress
 
 After a virtual contest on Codeforces, run `gitgud vc 1975` (or `gitgud vc` for your last 5):
 
@@ -223,12 +223,25 @@ Solved 4/8 · reconstructed score 4820 · penalty 0
   This VC         near your recent level (+60 points)
 ```
 
-Performance estimates appear only when scoring validates against official standings and the field has at least 20 rated opponents. Upsolves after the VC don't affect the score.
+**Live rounds are a separate category**, because they have stakes that a virtual contest lacks. `gitgud live 1984` (or `gitgud live` for your last 5) shows the official score, rank and rating change:
+
+```text
+Live contest 1984 · Global Round 26
+Started 2026-11-09 14:35 · finished
+Solved 5/9 · official score 5230 · rank 640
+
+  Performance    ~2250 (Elo expected-rank model; rank 640 in a field of 9800 rated opponents)
+  Rating change  2200 → 2217 (+17)
+```
+
+`gitgud live --list` ends with your median performance in rated live rounds next to that of your virtual contests on unseen problems, from the saved reports of the last year (at least 3 of each). Agents see the same comparison and can review live rounds apart from virtual ones. Rounds you entered out of competition are listed as unofficial, with a reconstructed score, and stay out of the comparison. Results are re-read for 3 days after a round, since hacks and rating updates can still change them.
+
+Performance estimates appear only when scoring validates against official standings and the field has at least 20 rated opponents. Upsolves don't affect the score. Team contests are left out.
 
 - `gitgud stats` — practice sessions, completion rate (skips excluded), difficulty feelings, and reported work vs. time open including breaks.
 - `gitgud solved` — all your Codeforces solves by year, month, and rating (shared Div. 1/2 tasks counted once).
 
-Every report (`stats`, `solved`, `topics`, `vc`, `notes`, `mashup report`) renders aligned and colored in a terminal (`--bar-color`, `NO_COLOR`) and automatically switches to clean Markdown when piped or redirected. Override with `--format terminal|markdown`.
+Every report (`stats`, `solved`, `topics`, `vc`, `live`, `notes`, `mashup report`) renders aligned and colored in a terminal (`--bar-color`, `NO_COLOR`) and automatically switches to clean Markdown when piped or redirected. Override with `--format terminal|markdown`.
 
 ## AI coaching
 
@@ -277,6 +290,7 @@ The command always comes first (e.g. `gitgud done 40m --no-progress`). Run `gitg
 | `gitgud solved` | All Codeforces solves by year, month, and rating |
 | `gitgud topics` | Weak-topic profile used by `--smart` |
 | `gitgud vc [CONTEST_ID]` | Virtual contest reports and Elo performance estimates |
+| `gitgud live [CONTEST_ID]` | Live contest reports: official result, rating change, comparison with your VCs |
 | `gitgud mashup [ACTION]` | Generate, recover, note, or report blind mashups |
 | `gitgud notes` | Timeline, confidence calibration, and postmortem report |
 | `gitgud digest [options]` | Read-only spoiler-safe context for review or AI agents |
@@ -320,7 +334,7 @@ Defaults can be saved in `~/.config/gitgud/config`; CLI flags override them.
 | `--code-file PATH` | none | Default active solution file (e.g. `~/cp/sol.cpp`) |
 | `--statement-inbox DIR` | none | Auto-import `gitgud-statement-*.json` downloads |
 
-Command-specific flags (CLI only): `--show`/`--path` (`config`), `--days N` (`stats`, `solved`, `notes`), `--format terminal|markdown` (all reports; `notes` also accepts `csv`), `--max-break MIN` (`notes`), `--limit N` (`vc`), `--list` (`vc`, `mashup`), `--handles H1,H2` and `--no-open` (`mashup`), `--id LOCAL_ID` (`mashup` actions), `--refresh` (`mashup status`/`report`/`resubmit`, `digest`), `--offline` and `--no-benchmark` (`mashup report`), `--open` (`mashup resubmit`).
+Command-specific flags (CLI only): `--show`/`--path` (`config`), `--days N` (`stats`, `solved`, `notes`), `--format terminal|markdown` (all reports; `notes` also accepts `csv`), `--max-break MIN` (`notes`), `--limit N` (`vc`, `live`), `--list` (`vc`, `live`, `mashup`), `--handles H1,H2` and `--no-open` (`mashup`), `--id LOCAL_ID` (`mashup` actions), `--refresh` (`mashup status`/`report`/`resubmit`, `digest`), `--offline` and `--no-benchmark` (`mashup report`), `--open` (`mashup resubmit`).
 
 </details>
 

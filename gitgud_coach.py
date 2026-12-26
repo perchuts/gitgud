@@ -32,14 +32,14 @@ from gitgud_render import Span, fields, heading, items, para, table, title
 from gitgud_training import (DAY, GitgudError, NotFoundError, ValidationError, date_label, update_json_file)
 
 STORE_VERSION = 1
-REVIEW_SCOPES = ("problem", "session", "mashup", "vc", "period", "general")
+REVIEW_SCOPES = ("problem", "session", "mashup", "vc", "live", "period", "general")
 INTERPRETATION_KINDS = ("strength", "weakness", "pattern", "hypothesis", "note")
 CONFIDENCE_LEVELS = ("low", "medium", "high")
 # What an interpretation says about the hypothesis it names: "refuted" was never right, "outdated" was but no
 # longer is (a weakness since corrected). "revised" is never stored: every review stating it was revised.
 HYPOTHESIS_STATUSES = ("open", "refuted", "outdated")
 EVIDENCE_FIELDS = {"supporting": "supporting_refs", "contradicting": "contradicting_refs", "inconclusive": "inconclusive_refs"}
-EVENT_KINDS = ("mashup", "session", "vc", "problem")
+EVENT_KINDS = ("mashup", "session", "vc", "live", "problem")
 MIN_ID_PREFIX = 6               # a shorter prefix of a mashup or session ID isn't taken for it
 OBJECTIVE_STATUSES = ("proposed", "active", "completed", "abandoned", "superseded")
 CLOSED_STATUSES = ("completed", "abandoned", "superseded")
@@ -446,13 +446,13 @@ def finished_mashups(records, handle):
     return sorted(done, key=lambda m: m["at"])
 
 
-def played_contests(virtual_reports):
-    """The virtual contests with a saved report, by start time."""
-    return sorted(({"id": str(r["contestId"]), "at": r["started_at"]} for r in virtual_reports), key=lambda c: c["at"])
+def played_contests(reports):
+    """The virtual (or live) contests with a saved report, by start time."""
+    return sorted(({"id": str(r["contestId"]), "at": r["started_at"]} for r in reports), key=lambda c: c["at"])
 
 
 class Events:
-    """Which training event a reference means: a mashup, a practice session, a virtual contest, else a
+    """Which training event a reference means: a mashup, a practice session, a virtual or a live contest, else a
     problem. Several reviews of one contest, or evidence from two of its problems, are one event, so counting
     events (and not reviews) is what tells repeated observation from repeated discussion.
 
@@ -460,9 +460,9 @@ class Events:
     dates and complete short IDs: an event they don't have (a cleared cache) still counts, undated.
     """
 
-    def __init__(self, sessions=(), mashups=(), contests=()):
+    def __init__(self, sessions=(), mashups=(), contests=(), live=()):
         self.dates = {(kind, e["id"]): e["at"] for kind, found in
-                      (("mashup", mashups), ("session", sessions), ("vc", contests)) for e in found}
+                      (("mashup", mashups), ("session", sessions), ("vc", contests), ("live", live)) for e in found}
         self.problems = {s["id"]: s["problem"] for s in sessions}
 
     def named(self, ref):
@@ -474,7 +474,8 @@ class Events:
                 identifier = str(identifier)
                 full = [i for k, i in self.dates if k == owner and i.startswith(identifier)]
                 return owner, full[0] if len(full) == 1 and len(identifier) >= MIN_ID_PREFIX else identifier
-        names = {"vc": ("contest_id", "contestId", "id"), "problem": ("problem", "id")}.get(kind, ())
+        contest = ("contest_id", "contestId", "id")
+        names = {"vc": contest, "live": contest, "problem": ("problem", "id")}.get(kind, ())
         identifier = next((str(ref[name]) for name in names if ref.get(name)), None)
         return (kind, identifier) if identifier else None
 
@@ -596,9 +597,9 @@ def evidence_refs(record):
     return [ref for i in record.get("interpretations", []) for field in EVIDENCE_FIELDS.values() for ref in i.get(field) or []]
 
 
-def mentions(review, theme=None, problem=None, mashup_id=None, session_id=None, vc_id=None):
+def mentions(review, theme=None, problem=None, mashup_id=None, session_id=None, vc_id=None, live_id=None):
     """Whether a review is about a theme (a tag, or a word of its text), a problem, a mashup, a session or a virtual
-    contest (also when only its text has the contest's number)."""
+    or live contest (also when only its text has the contest's number, unless it says it means the other kind)."""
     haystack = json.dumps([review["summary"], review["facts"], review["interpretations"]], ensure_ascii=False).casefold()
     scope = review["scope"]
     refs = [r for r in [*review["refs"], *evidence_refs(review)] if isinstance(r, dict)]
@@ -613,8 +614,10 @@ def mentions(review, theme=None, problem=None, mashup_id=None, session_id=None, 
     if session_id and not (scope.get("session_id") == session_id
                            or any(r.get("kind") == "session" and r.get("id") == session_id for r in refs)):
         return False
-    if vc_id and str(vc_id) not in haystack and ("vc", str(vc_id)) not in map(Events().named, [scope, *refs]):
-        return False
+    named = [Events().named(ref) for ref in [scope, *refs]]
+    for kind, other, contest in (("vc", "live", vc_id), ("live", "vc", live_id)):
+        if contest and (kind, str(contest)) not in named and (str(contest) not in haystack or (other, str(contest)) in named):
+            return False
     return True
 
 
@@ -711,7 +714,7 @@ def recurring_patterns(store, handle, limit=20, events=None):
     return patterns[:limit] if limit else patterns
 
 
-def coaching_summary(store, handle, sessions, mashups, now, log_since=None, contests=()):
+def coaching_summary(store, handle, sessions, mashups, now, log_since=None, contests=(), live=()):
     """A compact view of the coaching context. An agent reviewing new practice looks at the practice first."""
     objectives = list_objectives(store, handle, sessions, mashups, now, log_since=log_since)
     return {"active_objectives": [o for o in objectives if o["status"] == "active"],
@@ -720,7 +723,7 @@ def coaching_summary(store, handle, sessions, mashups, now, log_since=None, cont
             "due_unknown_objective_ids": [o["id"] for o in objectives if o["progress"]["is_due"] is None],
             "recent_reviews": [brief_review(r) for r in list_reviews(store, handle, limit=SUMMARY_REVIEWS, now=now)],
             "recurring_patterns": [{**p, "hypotheses": p["hypotheses"][:SUMMARY_HYPOTHESES]} for p in recurring_patterns(
-                store, handle, SUMMARY_PATTERNS, Events(sessions, mashups, contests))],
+                store, handle, SUMMARY_PATTERNS, Events(sessions, mashups, contests, live))],
             "review_count": len(mine(store, handle)["reviews"])}
 
 

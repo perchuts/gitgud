@@ -45,7 +45,7 @@ Look for counterexamples as hard as for confirmation, and record what the eviden
 | something different is going on in the same theme | a new interpretation with the same tag and no `hypothesis` |
 | nothing about it | nothing |
 
-- **Give the event, not only the detail:** refs of kind `mashup` or `session` (local ID) or `vc` (contest ID) identify the training event. Two problems of one contest are one event.
+- **Give the event, not only the detail:** refs of kind `mashup` or `session` (local ID), `vc` or `live` (contest ID) identify the training event. The virtual and the live participation in one contest are different events. Two problems of one contest are one event.
 - **Classify only what you checked.** An event where the behavior had no chance to occur belongs in none of the lists; one where it did but you can't tell is `inconclusive`.
 - **One counterexample doesn't refute a tendency**, just as one failure doesn't establish it. Refute or retire it when the balance over the opportunities says so, and say why in `text`.
 - **Success is evidence too.** If an ordinary session contradicts an open hypothesis, that is worth one short review even if nothing else is. Failures get written up by themselves; without this, the memory only ever accumulates weaknesses.
@@ -64,7 +64,7 @@ Look for counterexamples as hard as for confirmation, and record what the eviden
 ## 6. When to Save a Review
 
 Save a review (`gitgud coach review add --json-stdin`) when:
-- Finishing a substantive mashup, virtual contest, or multi-week training review with clear evidence, OR
+- Finishing a substantive mashup, virtual contest, live round, or multi-week training review with clear evidence, OR
 - The user asks to remember a conclusion, lesson, or pattern, OR
 - Evaluating a due objective, OR
 - The evidence changes how far an open hypothesis should be believed, in either direction (a short review is enough).

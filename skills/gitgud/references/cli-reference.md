@@ -33,11 +33,12 @@ gitgud digest --mashup latest-finished --refresh --format json
 # Single mashup letter during contest or upsolving
 gitgud digest --mashup upsolving --problem D --refresh --include-statement --include-code --format json
 
-# Specific mashup, session, problem, or virtual contest
+# Specific mashup, session, problem, virtual contest or live round
 gitgud digest --mashup a1b2c3d4e5f60708 --format json
 gitgud digest --session 1234567890ab --format json
 gitgud digest --problem 1817C --include-statement --include-code --format json
 gitgud digest --vc 1975 --format json
+gitgud digest --live 1984 --format json
 ```
 
 ### Mashup Selectors
@@ -102,7 +103,7 @@ EOF
 Optional fields of an interpretation, to say what new evidence means for an earlier one (its ID is the review's plus its position, `rev_1234567890ab#1`; `coach patterns` lists them):
 
 - `hypothesis`: the ID of the earlier interpretation. An unknown one exits `3`.
-- `supporting_refs`, `contradicting_refs`, `inconclusive_refs`: lists of `{"kind", "id"}`, with kind `mashup`, `session` or `vc` for the training event.
+- `supporting_refs`, `contradicting_refs`, `inconclusive_refs`: lists of `{"kind", "id"}`, with kind `mashup`, `session`, `vc` or `live` for the training event.
 - `status`: `open`, `refuted` or `outdated`. The last two need `hypothesis` (else exit `2`).
 
 ```bash

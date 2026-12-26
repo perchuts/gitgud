@@ -291,7 +291,7 @@ class RatingAverage:
 class Tracker:
     """The practice log for one handle, stored in solved_cache.json under "training".
 
-    `data` is the mutable cache dict (submissions, sessions, virtual_reports, baseline);
+    `data` is the mutable cache dict (submissions, sessions, virtual_reports, live_reports, baseline);
     `identify` maps a problem to its identity (Div.1/Div.2 copies compare equal);
     `now` is the reference time for "active" sessions and recency weighting.
     """
@@ -303,7 +303,7 @@ class Tracker:
         self.now = now
         self.by_code = {key(p): p for p in problems if "contestId" in p and "index" in p}
         self.catalog = {identify(p): p for p in self.by_code.values()}
-        for field, default in (("submissions", {}), ("sessions", []), ("virtual_reports", {})):
+        for field, default in (("submissions", {}), ("sessions", []), ("virtual_reports", {}), ("live_reports", {})):
             data.setdefault(field, default)
         # The raw cache stays in Codeforces coordinates. After sync a mashup can supply an
         # in-memory view in original problem coordinates, including private submissions.
@@ -605,9 +605,11 @@ class Tracker:
                    *([("Rating", ">")] if show_details else []), ("Picked", "<")]
         return doc + [heading("Recent sessions"), table(columns, recent)]
 
-    def contest_groups(self):
+    def contest_groups(self, unofficial=False):
         """Solo submissions made during a live or virtual participation, grouped by
-        (contestId, participation start, participantType)."""
+        (contestId, participation start, participantType). `unofficial`: also live rounds entered out of
+        competition, which contest reports show but --smart doesn't learn from."""
+        modes = ("CONTESTANT", "VIRTUAL", "MASHUP") + (("OUT_OF_COMPETITION",) if unofficial else ())
         groups = defaultdict(list)
         for s in self.submissions.values():
             if not solo(s):
@@ -619,7 +621,7 @@ class Tracker:
             if "mashupId" in s:
                 # Keep these attempts in --smart, but out of the public VC rating model.
                 mode = "MASHUP" if mode in ("VIRTUAL", "CONTESTANT", "OUT_OF_COMPETITION") else None
-            if mode not in ("CONTESTANT", "VIRTUAL", "MASHUP") or not contest.get("durationSeconds"):
+            if mode not in modes or not contest.get("durationSeconds"):
                 continue
             if mode in ("VIRTUAL", "MASHUP"):
                 start = author.get("startTimeSeconds")

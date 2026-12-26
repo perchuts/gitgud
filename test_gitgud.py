@@ -382,7 +382,7 @@ class GitgudTests(unittest.TestCase):
     def test_invalid_arguments_and_unknown_commands_are_rejected(self):
         for args in (("--divs", "5"), ("--divs", "x"), ("--divs", "div1"), ("--divs", ","), ("--count", "0"), ("bogus",), ("stats", "--days", "-1"),
                      ("done", "1h", "2h"), ("done", "hard", "easy"), ("done", "banana"), ("give-up", "hard"),
-                     ("vc", "--list", "1975"), ("show", "1h"), ("log",), ("log", "hard"),
+                     ("vc", "--list", "1975"), ("live", "--list", "1975"), ("live", "0"), ("show", "1h"), ("log",), ("log", "hard"),
                      ("log", "1700A", "1h", "2h")):
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 with redirect_stderr(io.StringIO()):
@@ -595,8 +595,8 @@ class GitgudTests(unittest.TestCase):
         self.run_cli("note", "maybe greedy", "60")
         markup = ("# ", "| ", "**", "`", "https://")
         with patch.dict(os.environ, {"COLUMNS": "80", "NO_COLOR": "1"}):
-            for command in ("stats", "solved", "topics", "notes", "vc"):
-                args = (command, "--list") if command == "vc" else (command,)
+            for command in ("stats", "solved", "topics", "notes", "vc", "live"):
+                args = (command, "--list") if command in ("vc", "live") else (command,)
                 with self.subTest(command=command):
                     shown = self.run_cli(*args, terminal=True)
                     self.assertFalse([m for m in markup if m in shown], shown)

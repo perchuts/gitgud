@@ -490,10 +490,112 @@ class VirtualTests(unittest.TestCase):
         api = Mock(side_effect=response)
         with tempfile.TemporaryDirectory() as directory:
             for _ in range(2):
-                reports = virtual.sync_virtuals(tracker, "tester", api, directory, contest_id=100)
+                reports = virtual.sync_contests(tracker, "tester", api, directory, "virtual", contest_id=100)
                 self.assertEqual(len(reports), 1)
         self.assertEqual(len(tracker.data["virtual_reports"]), 1)
         self.assertEqual(sum(c.args[0] == "contest.standings" for c in api.call_args_list), 1)
+
+    # --- live rounds ---
+
+    def live(self, mode="CONTESTANT", own=True, rated=True, phase="FINISHED", ended_ago=10 ** 8, directory=None):
+        """(reports, API calls, tracker) of two runs of `gitgud live` after a round where the user solved A at 10:00, as everyone
+        did, and hacked twice. Another start than the VC's shows that the round's own is used."""
+        tracker = make_tracker()
+        start = tracker.contests[100]["startTimeSeconds"]
+        tracker.observe([make_submission(1, 600, mode=mode, start=start), make_submission(2, 8000, p=make_problem("B"), mode="PRACTICE", start=start)])
+        standings, changes = make_standings()
+        standings["contest"]["phase"] = phase
+        changes = [{**c, "newRating": 2000, "ratingUpdateTimeSeconds": start + 9000} for c in changes]
+        if own:
+            standings["rows"].insert(0, {
+                "party": {"participantType": "CONTESTANT", "members": [{"handle": "Tester"}]}, "rank": 1, "points": 1160, "penalty": 0,
+                "problemResults": [{"points": 960, "bestSubmissionTimeSeconds": 600, "rejectedAttemptCount": 0}, {"points": 0}, {"points": 0}]})
+            if rated:
+                changes.insert(0, {"handle": "Tester", "oldRating": 2100, "newRating": 2175, "rank": 1, "ratingUpdateTimeSeconds": start + 9000})
+        def response(method, params=None, verbose=False):
+            if method == "user.rating":
+                return [{"contestId": 100, "oldRating": 2100, "newRating": 2175, "ratingUpdateTimeSeconds": start + 9000}] if rated and own else []
+            return {"contest.standings": standings, "contest.ratingChanges": changes}[method]
+        api = Mock(side_effect=response)
+        with tempfile.TemporaryDirectory() as temporary, patch.object(virtual.time, "time", return_value=start + 9000 + ended_ago):
+            reports = [virtual.sync_contests(tracker, "tester", api, directory or temporary, "live")[0] for _ in range(2)]
+        return reports, [c.args[0] for c in api.call_args_list], tracker
+
+    def test_a_live_round_reports_the_official_result(self):
+        (report, _), calls, tracker = self.live()
+        self.assertEqual((report["mode"], report["official"], report["score"], report["official_rank"]), ("CONTESTANT", True, 1160, 1), "hacks count")
+        self.assertEqual([p["status"] for p in report["problems"]], ["solved", "unattempted", "unattempted"], "an upsolve stays out")
+        self.assertEqual(report["rating_change"], {"old": 2100, "new": 2175})
+        self.assertEqual((report["rank"], report["field_size"], report["performance"]["bound"]), (1, 40, ">="))
+        text = render.markdown(virtual.report_document(report, tracker.data["baseline"]))
+        self.assertIn("Live contest 100", text)
+        self.assertIn("official score 1160 · rank 1", text)
+        self.assertIn("2100 → 2175 (+75)", text)
+        self.assertNotIn("Recent level", text, "the round isn't compared with itself")
+        for absent in ("reconstructed", "Virtual", "VC", "2300", "graphs"):
+            self.assertNotIn(absent, text)
+        self.assertIn("2100 → 2175 (+75)", render.markdown(virtual.history_document(tracker.data, "live", tracker.now)))
+        self.assertEqual((len(tracker.data["live_reports"]), tracker.data["virtual_reports"]), (1, {}), "a category of its own")
+        self.assertEqual(calls.count("contest.standings"), 1, "an old round is read once")
+
+    def test_a_live_round_out_of_competition_is_reconstructed_and_stays_out_of_smart(self):
+        (report, _), _, tracker = self.live("OUT_OF_COMPETITION", own=False)
+        self.assertEqual((report["official"], report["score"], report["rank"], report["performance"]), (False, 960, 21, {"rating": 2000, "bound": "~"}))
+        text = render.markdown(virtual.report_document(report, {}))
+        self.assertIn("Live contest (unofficial) 100", text)
+        self.assertIn("reconstructed score 960", text)
+        self.assertEqual(dict(tracker.contest_groups()), {}, "--smart learns from what it did before")
+        self.assertIn("| unofficial |", render.markdown(virtual.history_document(tracker.data, "live", tracker.now)))
+
+    def test_a_live_round_without_final_results_claims_nothing(self):
+        (report, _), _, _ = self.live(phase="SYSTEM_TEST")
+        self.assertEqual((report["finished"], report["official"], report["performance"]), (False, False, None))
+        self.assertIn("being judged", " ".join(report["notes"]))
+        (report, _), _, _ = self.live(own=False)
+        self.assertFalse(report["official"])
+        self.assertIn("aren't in the official standings", " ".join(report["notes"]))
+        (report, _), _, _ = self.live(rated=False)
+        self.assertEqual((report["official"], "rating_change" in report, report["official_rank"]), (True, False, 1))
+
+    def test_results_that_can_still_change_are_asked_for_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, calls, _ = self.live(ended_ago=3600, directory=directory)
+            self.assertEqual(calls.count("contest.standings"), 2, "once per run")
+            self.assertEqual(calls.count("contest.ratingChanges"), 2, "the baseline and the report share one answer")
+            self.assertEqual(list(Path(directory).rglob("*.json")), [])
+            self.live(directory=directory)
+            self.assertEqual(len(list(Path(directory).rglob("*.json"))), 2)
+
+    def test_reports_saved_before_live_rounds_are_virtual(self):
+        report = self.report([make_submission(1, 600)])
+        for field in ("mode", "official"):
+            del report[field]
+        self.assertIn("Virtual contest 100", render.markdown(virtual.report_document(report, {})))
+        self.assertIn("| 100 |", render.markdown(virtual.history_document({"virtual_reports": {"x": report}})))
+
+    def test_each_command_points_to_the_other_for_a_contest_of_the_other_kind(self):
+        tracker = make_tracker()
+        tracker.observe([make_submission(1, 600)])
+        with patch("builtins.print") as shown:
+            self.assertEqual(virtual.sync_contests(tracker, "tester", Mock(), "/nowhere", "live", contest_id=100), [])
+        self.assertIn("run `gitgud vc 100`", shown.call_args.args[0])
+
+    def test_live_and_virtual_are_compared_only_on_rated_rounds_and_unseen_problems(self):
+        now = START + 400 * training.DAY
+        def report(rating, days_ago=10, bound="~", **fields):
+            return {"contestId": 1, "name": "R", "started_at": now - days_ago * training.DAY, "performance": {"rating": rating, "bound": bound}, **fields}
+        rated = {"mode": "CONTESTANT", "rating_change": {"old": 1, "new": 2}}
+        data = {"live_reports": dict(enumerate([
+                    report(2000, **rated), report(2100, **rated), report(440, mode="OUT_OF_COMPETITION"),
+                    report(100, mode="CONTESTANT"), report(100, days_ago=390, **rated), report(4000, bound=">=", **rated)])),
+                "virtual_reports": dict(enumerate([report(2300), report(2200), report(2250), report(3500, prior_exposure=["A"])]))}
+        found = virtual.live_vs_virtual(data, now)
+        self.assertEqual((found["live_rated"], found["virtual_fresh"], found["difference"]),
+                         ({"contests": 2, "median_performance": 2050}, {"contests": 3, "median_performance": 2250}, None), "two rounds are too few")
+        self.assertIn("needs 3 saved reports", render.markdown(virtual.history_document(data, "live", now)))
+        data["live_reports"]["more"] = report(2060, **rated)
+        self.assertEqual(virtual.live_vs_virtual(data, now)["difference"], -190)
+        self.assertIn("-190 live", render.markdown(virtual.history_document(data, "live", now)))
 
 class MergeTests(unittest.TestCase):
     """merge_changes: what a run saves when another gitgud saved the same file meanwhile."""

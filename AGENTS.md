@@ -3,13 +3,13 @@
 CLI training buddy for Codeforces: keeps one **active problem** (unsolved, matching the user's
 filters) until it's Accepted, logs practice sessions, can bias picks toward weak topics
 (`--smart`), keeps opt-in practice notes with postmortems (`--notes`, `gitgud note` / `notes`)
-and rebuilds virtual contests into a score + estimated performance. `gitgud mashup` separately
+and reports virtual (`gitgud vc`) and live (`gitgud live`) contests with a score + estimated performance. `gitgud mashup` separately
 builds blind practice contests for the native Codeforces Gym editor.
 User docs: README.md. Only dependency: `requests`.
 
 ## Run / test
 - Run: `python3 gitgud.py [COMMAND] --handle H [options]` (commands in `COMMANDS`: next (default),
-  start, done, give-up, skip, log, note, show, stats, solved, topics, vc, mashup, notes, digest,
+  start, done, give-up, skip, log, note, show, stats, solved, topics, vc, live, mashup, notes, digest,
   coach, hint, statement, code, skill, receiver, config).
   The command must come first. Defaults come
   from `~/.config/gitgud/config` (options written as on the command line; CLI options override them).
@@ -45,7 +45,7 @@ gitgud_training.py   Tracker: the stored submission log, practice sessions (acti
 gitgud_notes.py      Practice notes: Notebook (notes per session, reminder, storing postmortem
                      answers), the postmortem / note prompts, the `notes` report (document, CSV)
                      with calibration and timing statistics. Its defaults are at the top of the file.
-gitgud_virtual.py    Virtual contest reports: score reconstruction (CF / ICPC), scoring
+gitgud_virtual.py    Contest reports, virtual and live: score reconstruction (CF / ICPC), official results, scoring
                      validation, Elo expected-rank inversion for performance, report documents.
 gitgud_mashup.py     Mashup defaults, selection and exposure, wire format, history, native ID mapping,
                      status line and `list` table.
@@ -107,8 +107,9 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   `sessions` (optional `profile` = the config profile that picked it, also on `active` and
   `suggestions`; optional `chosen: true` = set with `gitgud start`, also on `active`; optional `spent_seconds` = user-reported working time and `felt` = easy/ok/hard,
   both from `gitgud done` / `gitgud give-up TIME` / `gitgud log`),
-  `virtual_reports`, `baseline`.
-- `contest_analysis/`: standings / rating changes of finished contests (immutable, cached forever).
+  `virtual_reports`, `live_reports` (`mode`: a participantType; missing in older reports = virtual), `baseline`.
+- `contest_analysis/`: standings / rating changes of finished contests, cached forever once `SETTLE_SECONDS` passed since
+  the end (hacks, removed cheaters and rating updates still change them before).
 - `statements/`: locally captured Codeforces / Gym problem statements (`cf_<cid>_<idx>.json`, `gym_<gid>_<letter>.json`, `mashup_<id>_<letter>.json`).
 - `receiver.json` (next to the config file, private): port and secret key of the statement receiver. Not a cache.
 - Schema changes: old fields are dropped in `load_user` (`OBSOLETE_*_FIELDS`); add to those
@@ -225,6 +226,14 @@ passed into gitgud_virtual (not imported) so tests can mock it.
 - Scoring rules measured on official standings (`gitgud_virtual.py`): failures on test 1 are free; CF
   points in a 2h15m round decay as in a 2h one (`SCORE_DECAY_STEP`); a rejection costs 10 minutes in
   Educational / Div. 3 / Div. 4 rounds and 20 in ICPC mirrors (whichever the results confirm).
+- **Live rounds are a category apart from virtual contests** (`virtual.KINDS`), because they have stakes: own command,
+  store, digest scope and coaching event kind (`live` / `vc`), also for the same contest number. Never merge the lists. A
+  live report has the official score, rank and rating change (`official_row`), never a reconstruction, unless entered
+  out of competition. Nothing is final before the phase is FINISHED. Unofficial live rounds are only in these reports
+  (`contest_groups(unofficial=True)`): --smart doesn't count them. A live round is never compared with a "recent
+  level" that includes itself.
+- `live_vs_virtual` compares medians of rated live rounds and of virtual contests on unseen problems, says how many of each
+  it counted, and gives no difference below `COMPARISON_MIN`. It is a gap, not a diagnosis: no output calls it anxiety.
 - Performance estimates are shown only when trustworthy (solo, standard CF/ICPC scoring
   validated against official results, >= 20 rated opponents, finished, nothing pending).
   Otherwise say "unavailable" and why. Prior exposure to a problem is always flagged.

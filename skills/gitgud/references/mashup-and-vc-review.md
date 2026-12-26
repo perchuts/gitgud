@@ -1,4 +1,4 @@
-# Reviewing a Mashup or Virtual Contest
+# Reviewing a Mashup, Virtual Contest or Live Round
 
 ## 1. Identify the Right Contest & Refresh First
 
@@ -8,6 +8,7 @@
   ```
 - If `latest_generated != latest_finished`, check `mashups.pointers` (from `gitgud digest --format json`) so you don't accidentally review an older mashup while a newer one is unattached or still awaiting sync.
 - For a virtual contest: `gitgud digest --vc CONTEST_ID --no-coaching --format json` (if missing, run `gitgud vc CONTEST_ID` first).
+- For a live round: `gitgud live CONTEST_ID` (reads the official results), then `gitgud digest --live CONTEST_ID --no-coaching --format json`. See section 6: live rounds are a category of their own.
 - For a single mashup letter (e.g., upsolving D):
   ```bash
   gitgud digest --mashup upsolving --problem D --refresh --include-statement --include-code --format json
@@ -21,7 +22,7 @@
 - **With them** you can review the solving: whether the idea was right, which observation was missing, why a submission failed.
 - Never explain a mistake, or name a missing idea, on a problem whose statement you haven't read, even if you recognize its title. Say what you can't judge.
 - Ask for a statement only for the one or two letters where the reasoning matters, not for all of them, and only after the process review shows which ones. The same goes for code.
-- In a virtual contest, load them per problem: `gitgud digest --problem 1975D --include-statement --include-code --no-coaching --format json`.
+- In a virtual or live contest, load them per problem: `gitgud digest --problem 1975D --include-statement --include-code --no-coaching --format json`.
 
 ## 2. Preserve Spoilers on Unsolved Problems
 
@@ -63,3 +64,14 @@ Only now read `gitgud coach --format json` and `gitgud coach history --mashup ID
 - Give one integrated assessment. Mention an earlier hypothesis only if this contest changes or tests it.
 - Propose at most **1–2 concrete, actionable interventions** grounded in the contest's evidence, and none if the contest went well. Don't repeat one that was already tried without success.
 - Save a concise review via `gitgud coach review add --json-stdin` when the debrief produced durable findings, keeping `facts` strictly separate from `interpretations`. Contradicting an open hypothesis is a durable finding.
+
+## 6. Live Rounds: Performing Under Pressure
+
+A live round has a rating at stake, so it also tests how the user handles nerves and doubts about their own level. Review it like any contest (sections 2-5), and keep it apart from virtual contests: scope `{"kind": "live", "contest_id": ID}`, refs of kind `live`, never `vc`.
+
+- **What the data shows:** `live_contest` (score, `official_rank`, `rating_change`, timing per problem) and `live_vs_virtual` (median performance in rated live rounds and in virtual contests on unseen problems; `difference` is `null` with too few of either). `unofficial: true` had no rating at stake and is often only one problem: don't read pressure into it.
+- **What it can't show:** how the user felt. A bad result, a rejection or a slow start is not evidence of anxiety, and a gap to virtual contests also comes from the division, the time of day, tiredness or the choice of contests. Never diagnose it from results.
+- **Ask, once and optionally:** e.g. "How did you feel during the round, and did it change any decision?" Take the answer as it is, and don't press if they'd rather not say.
+- **Save what they said as a fact, in their words** (`facts`: "The user said they froze after the WA on C"), and your reading as an interpretation with a stable tag such as `pressure`. Cite the round as evidence, also a round where they stayed calm: that is what lets a later agent see change.
+- **Look for behavior that can be compared** between live and virtual: time to the first submission, submitting without testing, tunnel vision on one problem, no submissions after a rejection. An intervention should target one of those (objective rules in [coaching.md](coaching.md)), not "be less nervous".
+- One bad round isn't a trend, and a rating change isn't a verdict on the user. If the distress goes beyond contests, say plainly that a person they trust or a professional helps more than a training tool.

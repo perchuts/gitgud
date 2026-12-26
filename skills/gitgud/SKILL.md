@@ -2,7 +2,7 @@
 name: gitgud
 description: >-
   Use when the user asks about their competitive programming training tracked in gitgud:
-  reviewing a Codeforces mashup or virtual contest, inspecting an active or past problem,
+  reviewing a Codeforces mashup, live round or virtual contest, inspecting an active or past problem,
   requesting subtle incremental hints or counterexamples while solving or upsolving,
   debugging an approach or solution file, running a postmortem, evaluating or updating
   longitudinal training objectives, or planning next training sessions. Triggers in both
@@ -67,6 +67,7 @@ Load only the reference document needed for the current request:
 | User intent | First command(s) | Load reference |
 |---|---|---|
 | Review a just-finished mashup or VC | `gitgud digest --mashup latest-finished --refresh --no-coaching --include-statement --include-code --format json` (or `gitgud digest --vc CONTEST_ID --no-coaching --format json`), then `gitgud coach --format json` | [references/mashup-and-vc-review.md](references/mashup-and-vc-review.md) |
+| Review a live (rated) round, or performing under pressure | `gitgud live CONTEST_ID`, then `gitgud digest --live CONTEST_ID --no-coaching --format json` | [references/mashup-and-vc-review.md](references/mashup-and-vc-review.md), section 6 |
 | Check a specific mashup problem / upsolve | `gitgud digest --mashup upsolving --problem D --refresh --include-statement --include-code --format json` | [references/mashup-and-vc-review.md](references/mashup-and-vc-review.md) |
 | Stuck on active problem / wants a hint | `gitgud digest --current --include-statement --include-code --format json` | [references/hints-and-debugging.md](references/hints-and-debugging.md) |
 | Validate approach / find counterexample / debug | `gitgud digest --current --include-statement --include-code --format json` (or `--mashup ... --problem L`) | [references/hints-and-debugging.md](references/hints-and-debugging.md) |

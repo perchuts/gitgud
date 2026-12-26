@@ -80,6 +80,15 @@ class DigestTests(unittest.TestCase):
                                                  "failed_attempts": 0, "first_submission_at": self.now - 5 * 86400 + 600,
                                                  "solved_elapsed_seconds": 600, "points": 1500}]},
                     },
+                    "live_reports": {
+                        "1975:2": {"contestId": 1975, "name": self.contests[1]["name"], "started_at": self.now - 8 * 86400, "mode": "CONTESTANT",
+                                   "duration_seconds": 7200, "finished": True, "score": 1000, "penalty": 0, "scoring_validated": True,
+                                   "official": True, "official_rank": 77, "rating_change": {"old": 2200, "new": 2150},
+                                   "rank": 70, "field_size": 1000, "performance": {"rating": 2050, "bound": "~"}, "prior_exposure": [],
+                                   "notes": [], "problems": [{"problem": self.problems[1], "status": "attempted, unsolved", "attempts": 2,
+                                                              "failed_attempts": 2, "first_submission_at": self.now - 8 * 86400 + 600,
+                                                              "solved_elapsed_seconds": None, "points": 0}]},
+                    },
                     "baseline": {"current_rating": 2200},
                 },
             }
@@ -541,15 +550,40 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(len(self.json_cli("digest", "--mashup", self.m_fin_id)["coaching"]["related_reviews"]), 1)
         self.assertIn("1975E", self.text_cli("coach", "patterns", "--show-details", fmt="json"))
 
+    # --- live rounds, apart from virtual contests ---
+
+    def test_live_rounds_are_a_category_of_their_own(self):
+        overview = self.json_cli("digest")
+        self.assertEqual([c["score"] for c in overview["virtual_contests"]], [1500])
+        self.assertEqual([(c["score"], c["rating_change"], c["unofficial"]) for c in overview["live_contests"]],
+                         [(1000, {"old": 2200, "new": 2150}, False)])
+        self.assertIsNone(overview["live_vs_virtual"]["difference"], "one of each is no comparison")
+        live = self.json_cli("digest", "--live", "1975")
+        self.assertEqual((live["scope"]["kind"], live["live_contest"]["official_rank"], live["live_vs_virtual"]["live_rated"]["contests"]), ("live", 77, 1))
+        self.assertNotIn("virtual_contest", live)
+        self.assertNotIn("rating", live["live_contest"]["problems"][0]["problem"], "unsolved: no spoilers")
+        self.assertIn("2200 → 2150 (-50)", self.text_cli("digest", "--live", "1975"))
+        self.assertIn("Recent live contests", self.text_cli("digest"))
+
+    def test_a_review_of_the_live_round_is_not_evidence_from_the_virtual_one(self):
+        for kind in ("live", "vc"):
+            coach.add_review(gitgud.coaching_file(), "tester", {
+                "scope": {"kind": kind, "contest_id": 1975}, "summary": f"about the {kind}", "facts": ["The user said they felt nervous."],
+                "interpretations": [{"text": "x", "tags": ["pressure"], "supporting_refs": [{"kind": kind, "id": 1975}]}]}, self.now - 60)
+        pattern = self.json_cli("coach", "patterns")["patterns"][0]
+        self.assertEqual((pattern["theme"], pattern["events"]), ("pressure", 2))
+        self.assertEqual([r["summary"] for r in self.json_cli("digest", "--live", "1975")["coaching"]["related_reviews"]], ["about the live"])
+
     # --- evidence without earlier coaching ---
 
     SCOPES = ([], ["--current"], ["--session", "sess_active_001"], ["--mashup", "latest-finished"],
-              ["--mashup", "upsolving", "--problem", "B"], ["--problem", "1817C"], ["--vc", "1975"])
+              ["--mashup", "upsolving", "--problem", "B"], ["--problem", "1817C"], ["--vc", "1975"], ["--live", "1975"])
 
     def coached(self):
         """A review and an objective that every scope would show, and practice evidence that must stay."""
         for scope in ({"kind": "session", "session_id": self.active_sid}, {"kind": "problem", "problem": "1817C"},
-                      {"kind": "mashup", "mashup_id": self.m_fin_id}, {"kind": "vc", "contest_id": 1975}):
+                      {"kind": "mashup", "mashup_id": self.m_fin_id}, {"kind": "vc", "contest_id": 1975},
+                      {"kind": "live", "contest_id": 1975}):
             coach.add_review(gitgud.coaching_file(), "tester", {
                 "scope": scope, "summary": "DIAGNOSIS", "recommendations": ["DIAGNOSIS"],
                 "interpretations": [{"text": "DIAGNOSIS", "tags": ["triage"]}]}, self.now - 60)

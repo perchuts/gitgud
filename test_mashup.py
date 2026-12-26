@@ -656,7 +656,7 @@ gitgud.main()
         topics = self.cli("topics", "--min-rating", "1000", "--max-rating", "3500")
         self.assertIn("| secret topic | 0.50 | 3 |", topics)
         self.assertIn("No tracked sessions yet", self.cli("stats"))
-        self.assertIn("No solo virtual sessions", self.cli("vc"))
+        self.assertIn("No solo virtual contests", self.cli("vc"))
         native_problem = self.user()["training"]["submissions"]["30"]["problem"]
         self.assertEqual(native_problem["contestId"], GYM)
         source = record["originals"]["A"]

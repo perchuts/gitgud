@@ -444,7 +444,7 @@ def mashup_benchmark_data(record, report, handle, interval, contest_data, show_d
 # --- Main digest builder --------------------------------------------------------
 
 def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAULT_LIMIT,
-                 mashup_selector=None, problem_ref=None, session_id=None, vc_contest_id=None,
+                 mashup_selector=None, problem_ref=None, session_id=None, contest_id=None,
                  include_code=False, include_statement=False, include_benchmark=True, include_coaching=True,
                  show_details=False, show_topics=False, mode="cached", unavailable=None):
     """Assemble the complete structured context dict (`schema_version: 1`).
@@ -753,12 +753,12 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
             "coaching": coaching(problem=code_str),
         }
 
-    # --- Scope: single virtual contest ---
-    if scope == "vc":
-        vc_reports = [r for r in tracker.data.get("virtual_reports", {}).values() if r.get("contestId") == vc_contest_id]
-        if not vc_reports:
-            raise NotFoundError(f"no saved virtual contest report for contest {vc_contest_id}; run `gitgud vc {vc_contest_id}` first")
-        rep = max(vc_reports, key=lambda r: r.get("started_at", 0))
+    # --- Scope: single contest, virtual or live ---
+    if scope in ("vc", "live"):
+        kind = "live" if scope == "live" else "virtual"
+        rep = next((r for r in virtual.saved_reports(tracker.data, kind) if r["contestId"] == contest_id), None)
+        if rep is None:
+            raise NotFoundError(f"no saved {kind} contest report for contest {contest_id}; run `gitgud {scope} {contest_id}` first")
         probs = []
         for pr in rep.get("problems", []):
             probs.append({
@@ -771,18 +771,20 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
                 "points": pr.get("points"),
             })
         return {
-            **make_header({"kind": "vc", "contest_id": vc_contest_id}),
-            "virtual_contest": {
+            **make_header({"kind": scope, "contest_id": contest_id}),
+            f"{kind}_contest": {
                 "contest_id": rep["contestId"], "name": rep["name"],
                 "started_at": rep["started_at"], "started_at_iso": iso_utc(rep["started_at"]),
                 "duration_seconds": rep["duration_seconds"], "finished": rep["finished"],
                 "score": rep["score"], "penalty": rep["penalty"], "scoring_validated": rep.get("scoring_validated"),
+                **(virtual.live_fields(rep) if scope == "live" else {}),
                 "rank": rep.get("rank"), "field_size": rep.get("field_size"),
                 "performance": rep.get("performance"), "prior_exposure": rep.get("prior_exposure", []),
                 "notes": rep.get("notes", []), "problems": probs,
             },
             "baseline": tracker.data.get("baseline", {}),
-            "coaching": coaching(vc_id=vc_contest_id),
+            **({"live_vs_virtual": virtual.live_vs_virtual(tracker.data, now)} if scope == "live" else {}),
+            "coaching": coaching(**{f"{scope}_id": contest_id}),
         }
 
     # --- Default Scope: compact longitudinal overview ---
@@ -831,16 +833,16 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
     mashup_info = classify_mashups(records, handle, tracker)
     recent_mashups = [m for m in mashup_info["summaries"] if cutoff is None or m["created_at"] >= cutoff][:limit]
 
-    # Recent VCs
-    vc_list = sorted(tracker.data.get("virtual_reports", {}).values(), key=lambda r: r.get("started_at", 0), reverse=True)
-    recent_vcs = [
+    # Recent contests: virtual and live are separate lists, because only a live one has stakes
+    recent_contests = {kind: [
         {"contest_id": r["contestId"], "name": r["name"], "started_at": r["started_at"],
          "started_at_iso": iso_utc(r["started_at"]), "finished": r.get("finished"),
          "solved": sum(1 for p in r.get("problems", []) if p.get("status") == "solved"),
          "total_problems": len(r.get("problems", [])), "score": r.get("score"), "penalty": r.get("penalty"),
-         "performance": r.get("performance"), "prior_exposure": r.get("prior_exposure", [])}
-        for r in vc_list if cutoff is None or r.get("started_at", 0) >= cutoff
-    ][:limit]
+         "performance": r.get("performance"), "prior_exposure": r.get("prior_exposure", []),
+         **(virtual.live_fields(r) if kind == "live" else {})}
+        for r in virtual.saved_reports(tracker.data, kind) if cutoff is None or r["started_at"] >= cutoff
+    ][:limit] for kind in virtual.KINDS}
 
     # --smart topic priorities, only with show_topics: attempts on a letter that is still open count in
     # them, and with a small sample the list is that problem's tags. None says that they were left out.
@@ -870,10 +872,13 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
             "confidence_calibration": cal_rows,
             "recent_sessions": recent_sessions,
         },
-        "virtual_contests": recent_vcs,
+        "virtual_contests": recent_contests["virtual"],
+        "live_contests": recent_contests["live"],
+        "live_vs_virtual": virtual.live_vs_virtual(tracker.data, now),
         "smart_topics": topics_out,
         "coaching": coach.coaching_summary(coach_store, handle, fin_sessions, fin_mashups, now, env["user"].get("created_at"),
-                                           coach.played_contests(tracker.data.get("virtual_reports", {}).values()))
+                                           coach.played_contests(virtual.saved_reports(tracker.data, "virtual")),
+                                           coach.played_contests(virtual.saved_reports(tracker.data, "live")))
                     if include_coaching else None,
     }
 
@@ -944,6 +949,13 @@ def digest_document(data, terminal=False):
                              [[s["session_id"][:8], f"{s['problem']['contestId']}{s['problem']['index']}",
                                s["status"], duration_label(s["spent_seconds"]) if s["spent_seconds"] is not None else "—",
                                s["assistance"]["status"]] for s in pr["recent_sessions"]]))
+        if data["live_contests"]:
+            doc += [heading("Recent live contests"),
+                    table([("Contest", ">"), ("Solved", ">"), ("Perf", ">"), ("Rating", "<"), ("Name", "<")],
+                          [[str(v["contest_id"]), f"{v['solved']}/{v['total_problems']}",
+                            f"{v['performance']['bound']}{v['performance']['rating']}" if v.get("performance") else "—",
+                            virtual.rating_label(v), v["name"]] for v in data["live_contests"]]),
+                    *virtual.comparison_blocks(data["live_vs_virtual"])]
         if data["virtual_contests"]:
             doc += [heading("Recent virtual contests"),
                     table([("Contest", ">"), ("Solved", ">"), ("Perf", ">"), ("Prior exposure", "<"), ("Name", "<")],
@@ -1007,13 +1019,15 @@ def digest_document(data, terminal=False):
                         ("Hints", str(len(data["hints"])))])]
         return doc + attachment_blocks(data)
 
-    if kind == "vc":
-        vc = data["virtual_contest"]
+    if kind in ("vc", "live"):
+        vc = data["live_contest" if kind == "live" else "virtual_contest"]
         perf = vc.get("performance")
-        doc += [heading(f"Virtual contest {vc['contest_id']} · {vc['name']}"),
+        doc += [heading(f"{'Live' if kind == 'live' else 'Virtual'} contest {vc['contest_id']} · {vc['name']}"),
                 fields([("Performance", f"{perf['bound']}{perf['rating']}" if perf else "unavailable"),
                         ("Score / Penalty", f"{vc['score']} / {vc['penalty']}"),
+                        *([("Rating", virtual.rating_label(vc))] if kind == "live" else []),
                         ("Prior exposure", exposure_label(vc))])]
+        doc += virtual.comparison_blocks(data["live_vs_virtual"]) if kind == "live" else []
         return doc + ([items(vc["notes"], style="dim")] if vc["notes"] else [])
 
     return doc

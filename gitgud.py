@@ -550,6 +550,7 @@ COMMANDS = {
     "solved": "all your Codeforces solves by year, month and rating",
     "topics": "what --smart has learned about your weak topics",
     "vc": "virtual contest reports",
+    "live": "live contest reports: official result, rating change, and how you do compared with virtual contests",
     "mashup": "generate a blind native Codeforces mashup or review its results",
     "notes": "your practice notes and postmortems, to read or to save as Markdown or CSV (e.g. for an LLM)",
     "digest": "export structured training context for review or external AI agents (Markdown or JSON)",
@@ -565,7 +566,8 @@ COMMANDS = {
 PICKING_COMMANDS = ("next", "start")
 # Reports are gitgud_render documents: a terminal layout when printing to one, Markdown when piped
 # (`--format` overrides; `mashup report` has its own). Other output is always the terminal layout.
-REPORT_COMMANDS = ("stats", "solved", "topics", "vc", "notes")
+REPORT_COMMANDS = ("stats", "solved", "topics", "vc", "live", "notes")
+CONTEST_COMMANDS = {"vc": "virtual", "live": "live"}  # -> gitgud_virtual.KINDS
 REPORT_FORMATS = ("terminal", "markdown")
 AGENT_FORMATS = ("terminal", "markdown", "json")
 # Commands that only use the local files and never contact Codeforces (see run_offline; `digest --refresh` syncs read-only).
@@ -696,6 +698,8 @@ def command_parser(command):
         ap.add_argument("--session", dest="session_id", metavar="ID", help="focused context for one session ID")
         ap.add_argument("--vc", dest="vc_contest_id", type=int, metavar="CONTEST_ID",
                         help="focused context for a saved virtual contest report")
+        ap.add_argument("--live", dest="live_contest_id", type=int, metavar="CONTEST_ID",
+                        help="focused context for a saved live contest report")
         ap.add_argument("--include-code", action="store_true", help="include linked/snapshotted local source code")
         ap.add_argument("--include-statement", action="store_true", help="include locally captured problem statement")
         ap.add_argument("--benchmark", action=argparse.BooleanOptionalAction, default=True,
@@ -830,10 +834,10 @@ def command_parser(command):
         ap.add_argument("--max-break", type=int, default=notes.DEFAULT_MAX_BREAK_MINUTES, metavar="MIN",
                         help="leave solves whose time open exceeds your reported working time by more than MIN "
                              f"minutes out of the timing statistics (default: {notes.DEFAULT_MAX_BREAK_MINUTES})")
-    if command == "vc":
+    if command in CONTEST_COMMANDS:
         ap.add_argument("contest_id", nargs="?", type=int, metavar="CONTEST_ID",
-                        help="analyze your latest virtual contest in this contest (default: your recent ones)")
-        ap.add_argument("--limit", type=int, default=5, help="recent virtual contests to analyze (default: 5)")
+                        help=f"analyze your latest {CONTEST_COMMANDS[command]} participation in this contest (default: your recent ones)")
+        ap.add_argument("--limit", type=int, default=5, help=f"recent {CONTEST_COMMANDS[command]} contests to analyze (default: 5)")
         ap.add_argument("--list", action="store_true", help="list saved reports instead")
     add_common_options(ap)
     return ap
@@ -870,13 +874,14 @@ def parse_args(argv=None):
         if args.refresh and args.offline:
             ap.error("--refresh and --offline can't be used together")
         scopes = sum(bool(x) for x in (args.current, args.mashup_selector, args.session_id, args.vc_contest_id is not None,
+                                        args.live_contest_id is not None,
                                         args.problem is not None and not args.mashup_selector))
         if scopes > 1:
-            ap.error("choose at most one scope: --current, --mashup, --problem, --session, or --vc")
+            ap.error("choose at most one scope: --current, --mashup, --problem, --session, --vc, or --live")
         if args.limit < 1:
             ap.error("--limit must be at least 1")
-        if args.vc_contest_id is not None and args.vc_contest_id < 1:
-            ap.error("--vc CONTEST_ID must be positive")
+        if any(i is not None and i < 1 for i in (args.vc_contest_id, args.live_contest_id)):
+            ap.error("--vc and --live need a positive CONTEST_ID")
     elif command == "coach":
         if args.json_stdin and args.json_file:
             ap.error("use either --json-stdin or --json-file, not both")
@@ -896,9 +901,9 @@ def parse_args(argv=None):
         ap.error("--count must be at least 1")
     if args.training_window < 0 or getattr(args, "days", 0) < 0:
         ap.error("--training-window and --days must be nonnegative")
-    if command == "vc" and (args.limit < 1 or (args.contest_id is not None and args.contest_id < 1)):
+    if command in CONTEST_COMMANDS and (args.limit < 1 or (args.contest_id is not None and args.contest_id < 1)):
         ap.error("--limit and CONTEST_ID must be positive")
-    if command == "vc" and args.list and args.contest_id is not None:
+    if command in CONTEST_COMMANDS and args.list and args.contest_id is not None:
         ap.error("--list shows saved reports; it doesn't take a CONTEST_ID")
     if args.note_reminder < 0 or getattr(args, "max_break", 0) < 0:
         ap.error("--note-reminder and --max-break must be nonnegative")
@@ -1391,17 +1396,18 @@ def run(args):
         show_report(args, lambda terminal: tracker.stats_document(args.days, args.show_details, terminal, assistance=assist))
     elif command == "topics":
         show_report(args, lambda terminal: training.topics_document(profile, terminal))
-    elif command == "vc" and args.list:
-        show_report(args, lambda terminal: virtual.history_document(tracker.data))
-    elif command == "vc":
-        progress("analyzing virtual contests; the first sync can take tens of seconds", verbose)
-        reports = virtual.sync_virtuals(tracker, args.handle, get_json, os.path.dirname(USER_CACHE),
+    elif command in CONTEST_COMMANDS and args.list:
+        show_report(args, lambda terminal: virtual.history_document(tracker.data, CONTEST_COMMANDS[command], tracker.now))
+    elif command in CONTEST_COMMANDS:
+        progress("analyzing contests; the first sync can take tens of seconds", verbose)
+        reports = virtual.sync_contests(tracker, args.handle, get_json, os.path.dirname(USER_CACHE), CONTEST_COMMANDS[command],
                                          contest_id=args.contest_id, limit=args.limit, verbose=verbose)
         for i, report in enumerate(reports):
             if i:
                 print()
             show_report(args, lambda terminal: virtual.report_document(
-                report, tracker.data.get("baseline", {}), args.show_topics, args.show_details, terminal))
+                report, tracker.data.get("baseline", {}), args.show_topics, args.show_details, terminal,
+                virtual.live_vs_virtual(tracker.data, tracker.now)))
 
     user["active"] = active
     save_cache(cache, read)
@@ -1782,6 +1788,8 @@ def run_digest(args):
         scope, problem_ref = "session", None
     elif args.vc_contest_id is not None:
         scope, problem_ref = "vc", None
+    elif args.live_contest_id is not None:
+        scope, problem_ref = "live", None
     elif args.problem:
         try:
             problem_ref = parse_problem_ref(args.problem)
@@ -1793,7 +1801,7 @@ def run_digest(args):
     payload = digest.build_digest(
         env, scope=scope, days=args.days, limit=args.limit,
         mashup_selector=args.mashup_selector, problem_ref=problem_ref,
-        session_id=args.session_id, vc_contest_id=args.vc_contest_id,
+        session_id=args.session_id, contest_id=args.vc_contest_id if scope == "vc" else args.live_contest_id,
         include_code=args.include_code, include_statement=args.include_statement,
         include_benchmark=bool(args.benchmark), include_coaching=args.coaching, show_details=args.show_details,
         show_topics=args.show_topics, mode=mode, unavailable=unavailable,
@@ -1958,10 +1966,11 @@ def run_coach(args):
     store = shown.store(coach.load_store(cpath), handle)
     fin_s = coach.finished_sessions(tracker.practice_sessions())
     fin_m = coach.finished_mashups(records, handle)
-    fin_vc = coach.played_contests(tracker.data.get("virtual_reports", {}).values())
+    played = {"contests": coach.played_contests(tracker.data["virtual_reports"].values()),
+              "live": coach.played_contests(tracker.data["live_reports"].values())}
 
     if head == "summary":
-        data = coach.coaching_summary(store, handle, fin_s, fin_m, now, user.get("created_at"), fin_vc)
+        data = coach.coaching_summary(store, handle, fin_s, fin_m, now, user.get("created_at"), **played)
         emit_agent(args, data, lambda _: coach.summary_document(data))
     elif head == "history":
         reviews = coach.list_reviews(store, handle, days=args.days, limit=args.limit, now=now,
@@ -1980,7 +1989,7 @@ def run_coach(args):
                                      log_since=user.get("created_at"))
         emit_agent(args, {"objectives": objs}, lambda _: coach.objectives_document(objs))
     elif head == "patterns":
-        pats = coach.recurring_patterns(store, handle, limit=args.limit, events=coach.Events(fin_s, fin_m, fin_vc))
+        pats = coach.recurring_patterns(store, handle, limit=args.limit, events=coach.Events(fin_s, fin_m, **played))
         emit_agent(args, {"patterns": pats}, lambda _: coach.patterns_document(pats))
     else:
         raise training.ValidationError(f"unknown coach action {head!r}")

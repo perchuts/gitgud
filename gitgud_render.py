@@ -18,6 +18,10 @@ from collections import namedtuple
 # Styles a span can carry. Markdown renders "bold" and "code" (a command or flag, in backticks);
 # the terminal maps the others to an ANSI code and shows code as plain text.
 COLORS = {"bold": "1", "dim": "2", "good": "32", "bad": "31", "warn": "33", "note": "36", "upsolve": "35"}
+# The user can color the bars (--bar-color): a style "ansi:CODE" carries its own code. Names are the
+# bright variants, since the plain blue is hard to read on many dark themes.
+BAR_COLORS = {"red": "91", "green": "92", "yellow": "93", "blue": "94", "magenta": "95", "cyan": "96", "white": "97"}
+CUSTOM = "ansi:"
 MAX_WIDTH = 120        # wider terminals still get lines short enough to read
 FALLBACK_WIDTH = 100   # a terminal whose width can't be read
 MIN_WIDTH = 40
@@ -31,6 +35,15 @@ HEADING_STYLES = {1: "bold", 2: "bold", 3: "bold"}  # deeper headings are dim la
 # A piece of text with an optional style (see COLORS) and link. Markdown shows the link;
 # the terminal shows only the text.
 Span = namedtuple("Span", "text style url", defaults=(None, None))
+
+
+def bar_style(color):
+    """The style of a --bar-color value: a name in BAR_COLORS, RRGGBB (24-bit) or "none"."""
+    if color == "none":
+        return None
+    if color in BAR_COLORS:
+        return CUSTOM + BAR_COLORS[color]
+    return CUSTOM + "38;2;" + ";".join(str(channel) for channel in bytes.fromhex(color))
 
 
 def heading(line, level=2):
@@ -125,7 +138,9 @@ def terminal(doc, width=None, color=None):
     color = use_color() if color is None else color
 
     def paint(text, style):
-        code = COLORS.get(style) if color else None
+        code = None
+        if color and style:
+            code = style.removeprefix(CUSTOM) if style.startswith(CUSTOM) else COLORS.get(style)
         return f"\x1b[{code}m{text}\x1b[0m" if code and text else text
 
     def wrap(text, room, long_words=False):

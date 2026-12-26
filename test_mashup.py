@@ -977,6 +977,24 @@ gitgud.main()
         self.assertIn("| B | — | — | 100% solved | — |", output)
         details = self.run_mashup("report", "--benchmark", "--show-details")
         self.assertIn("| B | 17:30–32:30 | 5/5 | 0.0 | 0 | 0 |", details)
+        # The comparison sits right under the result; the long timeline moves to the end.
+        for report, order in ((output, ("AC at", "Compared with", "by rating", "Native standings", "Timeline")),
+                              (self.run_mashup("report"), ("AC at", "Timeline", "Native standings"))):
+            self.assertEqual(sorted(order, key=report.index), list(order))
+            self.assertEqual(report.count("## Timeline"), 1)
+        with patch.dict(os.environ, {"COLUMNS": "80", "TERM": "xterm"}):
+            os.environ.pop("NO_COLOR", None)
+            for args, code in (([], "94"), (["--bar-color", "magenta"], "95"), (["--bar-color", "#FF8800"], "38;2;255;136;0")):
+                colored = self.cli("mashup", "report", "--benchmark", *args, terminal=True)
+                self.assertIn(f"\x1b[{code}m{'▓' * 24}\x1b[0m", colored)
+                self.assertIn(f"\x1b[{code}m█\x1b[0m\x1b[2m faster than you", colored, "the legend matches")
+            self.assertIn(f"  {'▓' * 24}  5/5", self.cli("mashup", "report", "--benchmark", "--bar-color", "none", terminal=True))
+            self.save_catalog()
+            gitgud.CONFIG_FILE.write_text("--handle Tester --no-progress\n--bar-color ff8800\n")
+            self.assertRegex(self.cli("solved", terminal=True), r"\x1b\[38;2;255;136;0m█+\x1b\[0m")
+        for wrong in ("blurple", "ff88", "ff88zz"):
+            with self.subTest(wrong=wrong), self.assertRaises(SystemExit):
+                self.run_mashup("report", "--bar-color", wrong)
         with patch.dict(os.environ, {"COLUMNS": "80", "NO_COLOR": "1"}):
             shown = self.cli("mashup", "report", "--benchmark", terminal=True)
         self.assertRegex(shown, r"\n  C +10:00 +25:00 +75% +75% +▓{24} +5/5 \(100%\)\n")
@@ -1010,8 +1028,8 @@ gitgud.main()
             "contest.ratingChanges": [{"handle": name, "oldRating": 2098 - 10 * i} for i, name in enumerate(names)]}
         self.rounds[second["contestId"]] = {**self.history_for(second), "contest.ratingChanges": []}
         output = self.run_mashup("report", "--benchmark", "--show-details")
-        # 4:00 was faster than A's 5:00; 6:00, 8:00 and 10:00 were slower; two didn't solve it.
-        self.assertIn(f"| A* | 5:00 | 7:00 | 75% | 83% | {'█' * 4}{'▓' * 12}{'░' * 8} | 4/6 (67%) |", output)
+        # 4:00 was faster than A's 5:00; 6:00, 8:00 and 10:00 were slower; one failed, one never submitted.
+        self.assertIn(f"| A* | 5:00 | 7:00 | 75% | 83% | {'█' * 4}{'▓' * 12}{'░' * 4}{'·' * 4} | 4/6 (67%) |", output)
         self.assertIn("A*: nobody rated 2300–2499 entered officially, compared with 1900–2099.", output)
         self.assertIn("| B | unsolved | — | — | — |  | unrated round |", output)
         self.assertIn("| Problem | 1900–2099 | 2100–2299 | 2300–2499 | 2500–2699 |", output)

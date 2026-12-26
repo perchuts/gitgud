@@ -528,13 +528,14 @@ form. Copy and submit the code yourself. A later public AC counts once, keeping 
 mashup solve time and report.
 
 Only `report --benchmark` requests historical data. It compares each problem with official
-solo participants whose published **pre-contest** rating was 2300–2499 by default:
+solo participants whose published **pre-contest** rating was 2300–2499 by default. The comparison
+goes right under your result, and the timeline moves to the end of the report:
 
 ```text
            You   Median  Faster  Ahead                            Solved by
-  A*      8:00    11:48     78%    79%  █████▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓░  327/341 (96%)
-  C      51:29    38:03     26%    72%  ███████▓▓░░░░░░░░░░░░░░░  47/126 (37%)
-  D   unsolved  1:02:27       —      —  ████░░░░░░░░░░░░░░░░░░░░  28/174 (16%)
+  A*      8:00    11:48     78%    79%  █████▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓·  327/341 (96%)
+  C      51:29    38:03     26%    72%  ███████▓▓░░░░░··········  47/126 (37%)
+  D   unsolved  1:02:27       —      —  ████░░░░░░··············  28/174 (16%)
 ```
 
 - **You** and **Median** count from the latest earlier AC on any problem, or from the start for the
@@ -543,9 +544,12 @@ solo participants whose published **pre-contest** rating was 2300–2499 by defa
   after F1 doesn't count as a fast F2.
 - **Faster** is the share of *solvers* who took longer than you. **Ahead** is the share of
   *everyone* in the range, with those who didn't solve it behind you. Read them together: slower
-  than most solvers is still a good result when few solved it. Some non-solvers only ran out of time.
-- The **bar** is the whole range: `█` faster than you, `▓` slower, `░` didn't solve it. If you didn't
-  solve the problem, every solver counts as faster.
+  than most solvers is still a good result when few solved it. A long row of dots in the bar
+  means that **Ahead** comes mostly from people who never submitted: stuck, or only out of time.
+- The **bar** is the whole range: `█` faster than you, `▓` slower, `░` tried and failed, `·`
+  never submitted. If you didn't
+  solve the problem, every solver counts as faster. Change its color with `--bar-color`, for example
+  `--bar-color ff8800` in your config.
 - **\*** marks a round nobody in your range entered officially, such as a Div. 2 round for 2300+. It
   uses the closest range below that did. Unrated rounds have no ratings to compare with.
 - **Ahead of everyone, by rating** repeats that share for nearby ranges (at least 4 people each).
@@ -694,6 +698,7 @@ Every command except `gitgud config` accepts these options. You can save any of 
 | `--show-topics` | off | Show tags and topic analysis |
 | `--notes` | off | Note reminders and postmortems |
 | `--note-reminder MIN` | 15 | Remind you to take notes after MIN minutes (`0` = never) |
+| `--bar-color COLOR` | blue | Color of the bars in `solved` and the mashup benchmark: `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `none` or a hex `RRGGBB` like `ff8800` |
 | `--no-progress` | off | Hide the `[gitgud] ...` progress messages |
 | `--refresh-catalog` | off | Re-download the problem list now (normally refreshed daily) |
 | `--refresh-solved-cache` | off | Re-read your full submission history (e.g. after rejudges) |

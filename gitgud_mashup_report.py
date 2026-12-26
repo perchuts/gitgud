@@ -381,9 +381,11 @@ def joined(parts, separator=" · "):
     return line
 
 
-def document(record, report, entries, later, show_details=False, show_topics=False, terminal=False):
+def document(record, report, entries, later, show_details=False, show_topics=False, terminal=False, comparison=()):
     """The report as a gitgud_render document: `entries` are the mashup notes, `later` is the
-    upsolves() view. Only a few headers are shorter in the terminal; the content is the same."""
+    upsolves() view. Only a few headers are shorter in the terminal; the content is the same.
+    `comparison` holds the benchmark() blocks: they go right under the result, and the timeline, the
+    longest section, moves to the end so that it doesn't separate the two."""
     start, duration = report["started_at"], report["duration_seconds"]
     end = start + duration
     problems = report["problems"]
@@ -413,16 +415,17 @@ def document(record, report, entries, later, show_details=False, show_topics=Fal
                   for letter, p in problems.items()]),
            *time_left(report)]
 
-    doc.append(heading("Timeline"))
+    timeline_blocks = [heading("Timeline")]
     rows = [(s["at"], [s["letter"], verdict_span(s["verdict"]), ""]) for s in report["submissions"]]
     rows += [(n["at"], [n["letter"], *note_cells(n)]) for n in entries if n["at"] < end]
     rows.sort(key=lambda row: row[0])  # stable: a submission stays before a note in the same second
     if rows:
-        doc.append(table([("Elapsed", ">"), ("Problem", "<"), ("Event", "<"), ("Note", "<")],
-                         [[elapsed(at - start) if at >= start else local_label(at), *cells]
-                          for at, cells in rows]))
+        timeline_blocks.append(table([("Elapsed", ">"), ("Problem", "<"), ("Event", "<"), ("Note", "<")],
+                                     [[elapsed(at - start) if at >= start else local_label(at), *cells]
+                                      for at, cells in rows]))
     else:
-        doc.append(para("No submissions or notes."))
+        timeline_blocks.append(para("No submissions or notes."))
+    doc += comparison or timeline_blocks
     doc += upsolve_blocks(report, [n for n in entries if n["at"] >= end], later)
 
     if len(report["participants"]) > 1:
@@ -442,7 +445,7 @@ def document(record, report, entries, later, show_details=False, show_topics=Fal
                 details.append(", ".join(p.get("tags", [])) or "topics unknown")
             lines.append(joined(details))
         doc += [heading("Original problems"), items(lines)]
-    return doc
+    return doc + timeline_blocks if comparison else doc
 
 
 def upsolve_blocks(report, notes_after, later):
@@ -573,7 +576,7 @@ def range_label(interval):
     return f"{interval[0]}–{interval[1]}"
 
 
-def benchmark(manifest, report, handle, interval, data, show_details=False, terminal=False):
+def benchmark(manifest, report, handle, interval, data, show_details=False, terminal=False, bar_style=None):
     """The only mashup code path reading historical data. Reuse the public VC disk cache.
 
     Speed among solvers flatters or punishes on its own: being slower than most of the few who
@@ -595,12 +598,14 @@ def benchmark(manifest, report, handle, interval, data, show_details=False, term
         rows.append([letter + ("*" if target["interval"] != tuple(interval) else ""), you,
                      elapsed(statistics.median(target["gaps"])) if target["gaps"] else "—",
                      *(("—" if share is None else f"{share:.0%}") for share in shares(target, gap)),
-                     bar(target, gap), f"{target['solved']}/{target['n']} ({target['solved'] / target['n']:.0%})"])
+                     Span(bar(target, gap), bar_style), f"{target['solved']}/{target['n']} ({target['solved'] / target['n']:.0%})"])
     doc = [heading(f"Compared with {range_label(interval)} in the original rounds"),
            table([problem, ("You", ">"), ("Median", ">"), ("Faster", ">"), ("Ahead", ">"),
                   ("" if terminal else "Everyone", "<"), ("Solved by", "<")], rows),
-           para("█ faster than you  ▓ slower  ░ didn't solve it · times since the previous AC",
-                "Faster: than solvers. Ahead: of everyone, counting non-solvers as behind you.",
+           para([Span("█", bar_style), " faster than you  ", Span("▓", bar_style), " slower  ",
+                 Span("░", bar_style), " tried and failed  ", Span("·", bar_style), " never submitted"],
+                "Faster: than solvers. Ahead: of everyone, counting ░ and · as behind you.",
+                "You and Median: time since the previous AC.",
                 *moved, style="dim")]
     doc += band_blocks(rounds, report, interval, problem)
     if show_details:
@@ -619,13 +624,16 @@ def shares(reference, own):
 
 
 def bar(reference, own):
-    """The whole range as one bar. Every solver is ahead of a user who didn't solve the problem."""
-    missed = reference["n"] - reference["solved"]
+    """The whole range as one bar. Every solver is ahead of a user who didn't solve the problem.
+    Those who never submitted are kept apart: they may have been stuck or out of time, so when they
+    are most of the range, "ahead of everyone" says little."""
+    solved, failed = reference["solved"], reference["failed"]
+    never = reference["n"] - solved - failed
     timed = len(reference["gaps"])
-    parts = ([reference["solved"], 0, missed] if own is None
-             else [ahead := sum(gap < own for gap in reference["gaps"]), timed - ahead, missed])
+    parts = ([solved, 0, failed, never] if own is None
+             else [ahead := sum(gap < own for gap in reference["gaps"]), timed - ahead, failed, never])
     text, done, total = "", 0, sum(parts)
-    for mark, part in zip("█▓░", parts):  # round the running total, so the widths always add up
+    for mark, part in zip("█▓░·", parts):  # round the running total, so the widths always add up
         done += part
         text += mark * (round(BAR_WIDTH * done / total) - len(text)) if total else ""
     return text

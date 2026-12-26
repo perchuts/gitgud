@@ -107,10 +107,12 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   Only `mashup report --benchmark` reads original standings and rating changes for mashups. It compares
   times only as time since the solver's own previous AC (`since_previous_ac`, same rule for the user and
   the entrants), never as accumulated contest time. Speed among solvers is never shown alone: the
-  share of everyone (non-solvers count as behind), the bar and the solve count go with it. If nobody in
+  share of everyone (non-solvers count as behind), the bar and the solve count go with it. The
+  bar keeps those who never submitted apart, since they can inflate that share. If nobody in
   the target range entered officially, `reachable_interval` moves down and the report says so (`*`).
 - `mashup report` stays short: no explanations beyond the benchmark's legend (they live in README.md),
-  empty sections are left out, and secondary benchmark numbers need `--show-details`.
+  empty sections are left out, and secondary benchmark numbers need `--show-details`. With
+  `--benchmark`, the comparison follows the result and the timeline is always the last section.
 - Upsolves (`upsolves()`): after the participation ends, on a letter it left unsolved, in the Gym
   or on the original (either division). They never change the saved result, score or contest
   timeline; they count in `solved` and resubmission; `apply_history` gives them a practice author
@@ -122,7 +124,8 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   stdout is a terminal, Markdown otherwise (`--format` overrides); other output (the problem
   block, `mashup list`) is always the terminal layout. Builders take `terminal` only to shorten
   headers or leave out links: the terminal shows no URLs (except the problem link) and no Markdown
-  syntax. Colors only on a terminal without NO_COLOR; piped text wraps only to an explicit COLUMNS.
+  syntax. Colors only on a terminal without NO_COLOR; bars use
+  `render.bar_style(args.bar_color)`; piped text wraps only to an explicit COLUMNS.
 - No solution submission, login, sharing or automatic creation from the browser script. Its only
   save click needs a trusted confirmation after verifying the native draft. On the contest just
   created (`openStart`) it also clicks "Disable manager mode" once and opens

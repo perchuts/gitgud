@@ -279,17 +279,18 @@ def print_active(active, args):
     print_problem(active, args)
 
 
-def counts_table(header, counts, order, terminal):
+def counts_table(header, counts, order, terminal, bar_style=None):
     """Counts as a table; the terminal adds a bar scaled to the largest count instead of headers."""
     if not terminal:
         return render.table([(header, "<"), ("Solved", ">")], [[str(label), str(counts[label])] for label in order])
     peak = max(counts.values())
     return render.table([("", ">"), ("", ">"), ("", "<")],
-                        [[str(label), str(counts[label]), "█" * max(1, round(BAR_WIDTH * counts[label] / peak))]
+                        [[str(label), str(counts[label]),
+                          render.Span("█" * max(1, round(BAR_WIDTH * counts[label] / peak)), bar_style)]
                          for label in order])
 
 
-def solved_document(tracker, window_days, terminal=False):
+def solved_document(tracker, window_days, terminal=False, bar_style=None):
     """`gitgud solved`: every first solo AC, by year, recent month and rating (rating isn't a
     spoiler here: these problems are solved)."""
     cutoff = tracker.now - window_days * training.DAY if window_days else None
@@ -310,13 +311,23 @@ def solved_document(tracker, window_days, terminal=False):
                                         ("Last 12 active months", "Month", by_month, sorted(by_month)[-12:]),
                                         ("By rating", "Rating", by_rating, sorted(by_rating))):
         if counts:
-            doc += [render.heading(name), counts_table(header, counts, order, terminal)]
+            doc += [render.heading(name), counts_table(header, counts, order, terminal, bar_style)]
     if unrated:
         doc.append(render.para(f"Unrated (gym, new or special problems): {unrated}"))
     return doc
 
 
 # --- CLI --------------------------------------------------------------------
+
+def parse_bar_color(value):
+    """A name, "none" or RRGGBB. An optional "#" works on the command line, but starts a comment in
+    the config file, so the help shows the form without it."""
+    color = value.lower().removeprefix("#")
+    if color in render.BAR_COLORS or color == "none" or re.fullmatch("[0-9a-f]{6}", color):
+        return color
+    raise argparse.ArgumentTypeError(f"unknown color {value!r}, use {', '.join(render.BAR_COLORS)}, none "
+                                     "or a hex RRGGBB like ff8800")
+
 
 def parse_divs(raw):
     divs = {v.strip().lower() for v in raw.split(",") if v.strip()}
@@ -512,6 +523,9 @@ def add_common_options(ap):
     display = ap.add_argument_group("display")
     display.add_argument("--show-details", action="store_true", help="show problem ratings and solve counts")
     display.add_argument("--show-topics", action="store_true", help="show problem tags and topic analysis")
+    display.add_argument("--bar-color", type=parse_bar_color, default="blue", metavar="COLOR",
+                         help=f"color of the bars in reports: {', '.join(render.BAR_COLORS)}, none or a hex "
+                              "RRGGBB like ff8800 (default: blue)")
     display.add_argument("--no-progress", action="store_true", help="hide progress messages")
 
     practice_notes = ap.add_argument_group("practice notes (`gitgud note` and `gitgud notes` work without these)")
@@ -945,15 +959,18 @@ def run_mashup(args, history):
                                   and mashup_report.open_letters(record, report, tracker))
         later = mashup_report.upsolves(record, report, tracker)
         notebook = open_notebook(handle)[1]
-        show_report(args, lambda terminal: mashup_report.document(
-            record, report, notebook.mashup_notes(manifest["id"]), later, args.show_details, args.show_topics, terminal))
-        if args.benchmark:
-            if not report["finished"] or report["pending"]:
-                raise RuntimeError("benchmarking is available once the contest finishes (or every problem is solved) and judging ends")
-            data = virtual.ContestData(os.path.dirname(USER_CACHE), get_json, not args.no_progress)
-            print()
-            show_report(args, lambda terminal: mashup_report.benchmark(manifest, report, handle, args.benchmark_range,
-                                                                       data, args.show_details, terminal))
+        final = report["finished"] and not report["pending"]
+        data = virtual.ContestData(os.path.dirname(USER_CACHE), get_json, not args.no_progress)
+
+        def build(terminal):
+            comparison = mashup_report.benchmark(manifest, report, handle, args.benchmark_range, data, args.show_details,
+                                                 terminal, render.bar_style(args.bar_color)) if args.benchmark and final else ()
+            return mashup_report.document(record, report, notebook.mashup_notes(manifest["id"]), later,
+                                          args.show_details, args.show_topics, terminal, comparison)
+
+        show_report(args, build)
+        if args.benchmark and not final:
+            raise RuntimeError("benchmarking is available once the contest finishes (or every problem is solved) and judging ends")
 
 
 def run(args):
@@ -1062,7 +1079,8 @@ def run(args):
     elif command == "log":
         print(tracker.log_solve(*args.problem, args.spent, args.felt))
     elif command == "solved":
-        show_report(args, lambda terminal: solved_document(tracker, args.days, terminal))
+        show_report(args, lambda terminal: solved_document(tracker, args.days, terminal,
+                                                           render.bar_style(args.bar_color)))
     elif command == "stats":
         show_report(args, lambda terminal: tracker.stats_document(args.days, args.show_details, terminal))
     elif command == "topics":

@@ -6,9 +6,10 @@ saved result. Reports are built once as gitgud_render documents (terminal or Mar
 Only an explicit benchmark reads original-round standings and prior ratings.
 """
 
-import itertools
+import math
 import statistics
 from collections import defaultdict
+from datetime import datetime
 
 import requests
 
@@ -18,7 +19,9 @@ from gitgud_mashup import source_problems
 from gitgud_render import Span, heading, items, para, table, title
 
 MODES = ("CONTESTANT", "VIRTUAL", "OUT_OF_COMPETITION")
-MIN_QUARTILE_SAMPLE = 4  # fewer benchmark solvers than this say nothing about quartiles
+MIN_SAMPLE = 4  # fewer people than this say nothing about quartiles or a whole rating range
+BAR_WIDTH = 24  # benchmark bars: the widest that keeps the table within 80 columns
+BANDS = (-2, -1, 0, 1)  # rating ranges --benchmark also shows, in steps of the target range's size
 
 
 def discover(manifest, api):
@@ -290,15 +293,16 @@ def resubmission_links(record, tracker):
 # --- Report documents -----------------------------------------------------------
 
 def elapsed(seconds):
-    """Second resolution matters for the submission timeline and gaps between ACs."""
+    """1:33:04, or 8:00 under an hour. Seconds matter for the timeline and gaps between ACs."""
     if seconds is None:
         return "—"
-    seconds = round(seconds)
-    return f"{seconds // 3600}:{seconds // 60 % 60:02}:{seconds % 60:02}"
+    hours, rest = divmod(round(seconds), 3600)
+    return f"{hours}:{rest // 60:02}:{rest % 60:02}" if hours else f"{rest // 60}:{rest % 60:02}"
 
 
-def signed(seconds):
-    return ("-" if seconds < 0 else "+") + elapsed(abs(seconds))
+def local_label(timestamp):
+    """A contest is remembered by the local clock, unlike the UTC dates of the training log."""
+    return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
 
 
 def span(seconds):
@@ -322,17 +326,51 @@ def note_cells(note):
     return Span(label, "note"), note["text"]
 
 
-RESULT_STYLES = {"solved": "good", "attempted, unsolved": "bad", "no submissions": "dim"}
-
-
-def result_span(p):
-    first, ac = p["first_submission_at"], p["solved_at"]
-    status = "solved" if ac is not None else ("attempted, unsolved" if first is not None else "no submissions")
+def ac_cell(p, start):
+    """The time of the first AC, or why there is none."""
     if p["incomplete"]:
-        status = "solved, incomplete timeline" if p["solved"] else "results pending"
-    elif p["pending"]:
-        status = "judging" if ac is None else "solved, judging"
-    return Span(status, RESULT_STYLES.get(status, "warn"))
+        return Span("solved, no time yet" if p["solved"] else "results pending", "warn")
+    if p["solved_at"] is None:
+        if p["pending"]:
+            return Span("judging", "warn")
+        return Span("unsolved", "bad") if p["first_submission_at"] is not None else Span("no submissions", "dim")
+    at = elapsed(p["solved_at"] - start)
+    return Span(f"{at}, judging", "warn") if p["pending"] else Span(at, "good")
+
+
+def rejected_cell(report, letter):
+    """Native rejections, with what they cost: from the first one to the AC."""
+    p = report["problems"][letter]
+    if p["incomplete"]:
+        return "—"
+    first = min((s["at"] for s in report["submissions"] if s["letter"] == letter
+                 and s["verdict"] not in training.NON_PENALIZED | {"OK"}), default=None)
+    count = str(p["rejected"])
+    if not p["rejected"] or first is None:
+        return count
+    if p["solved_at"] is None:
+        return f"{count} (first at {elapsed(first - report['started_at'])})"
+    return f"{count} ({elapsed(p['solved_at'] - first)} to fix)" if first < p["solved_at"] else count
+
+
+def own_gap(report, letter):
+    """The user's since_previous_ac() for one letter; None if it or an earlier AC has no time."""
+    problems = report["problems"]
+    at = problems[letter]["solved_at"]
+    others = [p["solved_at"] for other, p in problems.items()
+              if other != letter and (p["solved"] or p["solved_at"] is not None)]
+    return None if at is None or None in others else since_previous_ac(at, others, report["started_at"])
+
+
+def time_left(report):
+    """What was left for the unsolved letters after the last AC, once the result is final."""
+    problems = report["problems"]
+    unsolved = [letter for letter, p in problems.items() if not p["solved"]]
+    times = [p["solved_at"] for p in problems.values() if p["solved"]]
+    if not report["finished"] or report["pending"] or not unsolved or not times or None in times:
+        return []
+    left = report["started_at"] + report["duration_seconds"] - max(times)
+    return [para(f"{elapsed(left)} left for {', '.join(unsolved)} after the last AC.")]
 
 
 def joined(parts, separator=" · "):
@@ -358,27 +396,22 @@ def document(record, report, entries, later, show_details=False, show_topics=Fal
     if report["pending"]:
         state += ", provisional (judging or standings pending, run the report again)"
     gym = record["contest_id"]
-    penalty = f" · penalty {report['penalty']}" if report.get("penalty") else ""
-    doc = [title(f"{record['manifest']['name']} · {report['handle']}"),
-           para([Span(f"Codeforces Gym {gym}", url=f"https://codeforces.com/gym/{gym}"),
-                 f" · {report['mode'].lower()} · {state}"],
-                f"Started {training.date_label(start)} · duration {elapsed(duration)} "
-                f"· synced {training.date_label(report['synced_at'])}",
-                [Span(f"Solved {count}/{len(problems)}", "bold"), " · Codeforces score ",
-                 Span(f"{report['score']:g}", "bold"), penalty]),
-           para("Times are h:mm:ss from the native start. Gaps between submissions include time on other problems.",
-                style="dim")]
-
-    def since_start(at):
-        return elapsed(at - start) if at is not None else "—"
-
-    doc.append(table([("Problem", "<"), ("Result", "<"), ("First sub." if terminal else "First submission", ">"),
-                      ("First AC", ">"), ("Unsuccessful", ">")],
-                     [[letter, result_span(p), since_start(p["first_submission_at"]), since_start(p["solved_at"]),
-                       "—" if p["incomplete"] else str(p["unsuccessful"])] for letter, p in problems.items()]))
-    if count == len(solves) and count >= 2:
-        doc += [para("Time between first ACs"),
-                items([f"{a} → {b} in {elapsed(t2 - t1)}" for (t1, a), (t2, b) in itertools.pairwise(solves)])]
+    who = [report["handle"]] if len(record["handles"]) > 1 else []
+    who += [report["mode"].lower().replace("_", " ")] if report["mode"] != "VIRTUAL" else []
+    totals = [Span(f"Solved {count}/{len(problems)}", "bold")]
+    if report["score"] != count:  # an ICPC score is just the number of solves
+        totals.append(f"Codeforces score {report['score']:g}")
+    if report.get("penalty"):
+        totals.append(f"penalty {report['penalty']}")
+    totals.append(f"{local_label(start)}, {elapsed(duration)} long")
+    if not report["finished"] or report["pending"]:
+        totals.append(f"synced {local_label(report['synced_at'])}")
+    doc = [title(joined([Span(f"Mashup {gym}", url=f"https://codeforces.com/gym/{gym}"), *who, state])),
+           para(joined(totals)),
+           table([("" if terminal else "Problem", "<"), ("AC at", ">"), ("Took", ">"), ("Rejected", "<")],
+                 [[letter, ac_cell(p, start), elapsed(own_gap(report, letter)), rejected_cell(report, letter)]
+                  for letter, p in problems.items()]),
+           *time_left(report)]
 
     doc.append(heading("Timeline"))
     rows = [(s["at"], [s["letter"], verdict_span(s["verdict"]), ""]) for s in report["submissions"]]
@@ -386,7 +419,7 @@ def document(record, report, entries, later, show_details=False, show_topics=Fal
     rows.sort(key=lambda row: row[0])  # stable: a submission stays before a note in the same second
     if rows:
         doc.append(table([("Elapsed", ">"), ("Problem", "<"), ("Event", "<"), ("Note", "<")],
-                         [[elapsed(at - start) if at >= start else training.date_label(at), *cells]
+                         [[elapsed(at - start) if at >= start else local_label(at), *cells]
                           for at, cells in rows]))
     else:
         doc.append(para("No submissions or notes."))
@@ -413,16 +446,16 @@ def document(record, report, entries, later, show_details=False, show_topics=Fal
 
 
 def upsolve_blocks(report, notes_after, later):
-    """Upsolves and notes after the end, kept apart from the result. Each row gives the time since
-    the native start and since the end; a timeline row is a submission up to the upsolve or a note."""
-    letters = later["letters"]
+    """Upsolves and notes after the end, kept apart from the result; nothing until there is one. Each
+    row gives the time since the native start and since the end; a timeline row is a submission up
+    to the upsolve or a note."""
+    letters = later["letters"] if later["events"] else {}
     if not letters and not notes_after:
         return []
     start = report["started_at"]
     end = start + report["duration_seconds"]
     blocks = [heading("Upsolves" if letters else "After the contest"),
-              para("After the participation ended, so the result above doesn't change. "
-                   "Times count from the native start and from its end.", style="dim")]
+              para("After the end, so the result above doesn't change.", style="dim")]
     if letters:
         rows = []
         for letter, info in letters.items():
@@ -495,80 +528,150 @@ def historical_result(standings, changes, index, handle, interval):
     if not group:
         return None
     solvers = [results for results in group.values() if results[column]["points"] > 0]
+    failed = sum(r[column]["points"] <= 0 and r[column].get("rejectedAttemptCount", 0) > 0 for r in group.values())
     gaps = [gap for results in solvers if (gap := entrant_gap(problems, results, column)) is not None]
     rejections = [r[column]["rejectedAttemptCount"] for r in solvers if "rejectedAttemptCount" in r[column]]
-    return {"n": len(group), "solved": len(solvers), "gaps": sorted(gaps), "rejection_counts": len(rejections),
+    return {"interval": (low, high), "n": len(group), "solved": len(solvers), "failed": failed,
+            "gaps": sorted(gaps), "rejection_counts": len(rejections),
             "first_try": sum(count == 0 for count in rejections),
             "mean_rejections": statistics.mean(rejections) if rejections else None}
 
 
-def benchmark(manifest, report, handle, interval, data, terminal=False):
-    """The only mashup code path reading historical data. Reuse the public VC disk cache."""
-    gaps, results = [], []
-    for p in manifest["problems"]:
-        letter, cid = p["letter"], p["contestId"]
-        try:
-            standings = data.load(cid, "standings")
-            changes = data.load(cid, "ratingChanges")
-            reference = historical_result(standings, changes, p["index"], handle, interval)
-        except (requests.RequestException, RuntimeError, OSError, ValueError, KeyError, TypeError):
-            reference = None
-        gaps.append(gap_row(letter, reference, report))
-        results.append(result_row(letter, reference, report))
+def reachable_interval(changes, interval):
+    """The target range, or the closest one of its size below it that the round's best rating
+    reaches: nobody rated 2300 enters a Div. 2 round officially, but its top entrants still tell a lot."""
+    low, high = interval
+    size = high - low + 1
+    top = max((c.get("oldRating", 0) for c in changes), default=0)
+    shift = max(0, math.ceil((low - top) / size)) * size
+    return low - shift, high - shift
+
+
+def round_references(p, handle, interval, data):
+    """What one original round says about problem `p`: {"target": result, "bands": [result or None]},
+    or {"missing": why} when it says nothing."""
+    try:
+        standings = data.load(p["contestId"], "standings")
+        changes = data.load(p["contestId"], "ratingChanges")
+        if not changes:
+            return {"missing": "unrated round"}
+        target = historical_result(standings, changes, p["index"], handle, reachable_interval(changes, interval))
+        if target is None:
+            return {"missing": "unavailable"}
+        return {"target": target, "bands": [historical_result(standings, changes, p["index"], handle, band)
+                                            for band in rating_bands(interval)]}
+    except (requests.RequestException, RuntimeError, OSError, ValueError, KeyError, TypeError):
+        return {"missing": "unavailable"}
+
+
+def rating_bands(interval):
+    low, high = interval
+    return [(low + step * (high - low + 1), high + step * (high - low + 1)) for step in BANDS]
+
+
+def range_label(interval):
+    return f"{interval[0]}–{interval[1]}"
+
+
+def benchmark(manifest, report, handle, interval, data, show_details=False, terminal=False):
+    """The only mashup code path reading historical data. Reuse the public VC disk cache.
+
+    Speed among solvers flatters or punishes on its own: being slower than most of the few who
+    solved a hard problem still beats everyone who didn't. So each row shows both shares and a bar
+    of the whole range."""
+    rounds = {p["letter"]: round_references(p, handle, interval, data) for p in manifest["problems"]}
     problem = ("" if terminal else "Problem", "<")
-    return [heading(f"Original rounds · pre-contest rating {interval[0]}–{interval[1]}"),
-            para("Official solo entrants with a published prior rating, excluding you.", style="dim"),
-            para([Span("Time since the previous AC", "bold")]),
-            table([problem, ("Solvers", ">"), ("25%", ">"), ("Median", ">"), ("75%", ">"), ("You", ">"),
-                   ("vs median", ">"), ("Faster than", ">")], gaps),
-            para("From a solver's latest earlier AC on any problem, or from the start for their first, to this AC. "
-                 "Yours is measured the same way in the mashup. Another version of the same task (F1 for F2) doesn't "
-                 "count as the previous AC.",
-                 "25% / 75%: a quarter / three quarters of the solvers took at most this long "
-                 f"(needs {MIN_QUARTILE_SAMPLE} solvers). Faster than: the solvers who took longer than you. "
-                 "Entrants who didn't solve the problem have no time and aren't counted.", style="dim"),
-            para([Span("Solves and rejections", "bold")]),
-            table([problem, ("Solved", ">"), ("First try", ">"), ("Avg. rejections", ">"), ("You", "<")], results),
-            para("First try: solvers without a rejected attempt. Avg. rejections: rejected attempts per solver. "
-                 "Yours come from the native results.",
-                 "Time spent on other problems in between is included, and round length, problem order and other "
-                 "tasks vary, so none of this measures isolated work or gives a performance rating.", style="dim")]
+    rows, moved = [], []
+    for letter, found in rounds.items():
+        gap = own_gap(report, letter)
+        you = elapsed(gap) if gap is not None else "solved" if report["problems"][letter]["solved"] else "unsolved"
+        if "missing" in found:
+            rows.append([letter, you, "—", "—", "—", "", Span(found["missing"], "dim")])
+            continue
+        target = found["target"]
+        if target["interval"] != tuple(interval):
+            moved.append(f"{letter}*: nobody rated {range_label(interval)} entered officially, "
+                         f"compared with {range_label(target['interval'])}.")
+        rows.append([letter + ("*" if target["interval"] != tuple(interval) else ""), you,
+                     elapsed(statistics.median(target["gaps"])) if target["gaps"] else "—",
+                     *(("—" if share is None else f"{share:.0%}") for share in shares(target, gap)),
+                     bar(target, gap), f"{target['solved']}/{target['n']} ({target['solved'] / target['n']:.0%})"])
+    doc = [heading(f"Compared with {range_label(interval)} in the original rounds"),
+           table([problem, ("You", ">"), ("Median", ">"), ("Faster", ">"), ("Ahead", ">"),
+                  ("" if terminal else "Everyone", "<"), ("Solved by", "<")], rows),
+           para("█ faster than you  ▓ slower  ░ didn't solve it · times since the previous AC",
+                "Faster: than solvers. Ahead: of everyone, counting non-solvers as behind you.",
+                *moved, style="dim")]
+    doc += band_blocks(rounds, report, interval, problem)
+    if show_details:
+        doc += detail_blocks(rounds, problem)
+    return doc
 
 
-def own_status(mine):
-    if mine["solved_at"] is not None:
-        return "solved"
-    return "unsolved" if mine["attempts"] else "no submissions"
+def shares(reference, own):
+    """(share of the solvers, share of everyone) the user was faster than, or (None, None) without
+    a time. Someone who didn't solve it is behind; solvers without a time are left out."""
+    if own is None or not reference["gaps"]:
+        return None, None
+    slower, timed = sum(gap > own for gap in reference["gaps"]), len(reference["gaps"])
+    missed = reference["n"] - reference["solved"]
+    return slower / timed, (slower + missed) / (timed + missed)
 
 
-def gap_row(letter, reference, report):
-    problems = report["problems"]
-    at = problems[letter]["solved_at"]
-    own = None if at is None else since_previous_ac(
-        at, [p["solved_at"] for other, p in problems.items() if other != letter and p["solved_at"] is not None],
-        report["started_at"])
-    you = own_status(problems[letter]) if own is None else elapsed(own)
-    if not reference:
-        return [letter, "unavailable", "—", "—", "—", you, "—", "—"]
-    gaps = reference["gaps"]
-    if not gaps:
-        return [letter, "0", "—", "—", "—", you, "—", "—"]
-    median = statistics.median(gaps)
-    low = high = None
-    if len(gaps) >= MIN_QUARTILE_SAMPLE:
-        low, _, high = statistics.quantiles(gaps, n=4, method="inclusive")
-    row = [letter, str(len(gaps)), elapsed(low), elapsed(median), elapsed(high), you]
-    if own is None:
-        return row + ["—", "—"]
-    return row + [signed(own - median), f"{sum(gap > own for gap in gaps) / len(gaps):.0%}"]
+def bar(reference, own):
+    """The whole range as one bar. Every solver is ahead of a user who didn't solve the problem."""
+    missed = reference["n"] - reference["solved"]
+    timed = len(reference["gaps"])
+    parts = ([reference["solved"], 0, missed] if own is None
+             else [ahead := sum(gap < own for gap in reference["gaps"]), timed - ahead, missed])
+    text, done, total = "", 0, sum(parts)
+    for mark, part in zip("█▓░", parts):  # round the running total, so the widths always add up
+        done += part
+        text += mark * (round(BAR_WIDTH * done / total) - len(text)) if total else ""
+    return text
 
 
-def result_row(letter, reference, report):
-    mine = report["problems"][letter]
-    you = f"{own_status(mine)}, {mine['rejected']} rejected"
-    if not reference:
-        return [letter, "unavailable", "—", "—", you]
-    n, solved, mean = reference["n"], reference["solved"], reference["mean_rejections"]
-    counted = reference["rejection_counts"]
-    return [letter, f"{solved}/{n} ({solved / n:.1%})", f"{reference['first_try']}/{counted}" if counted else "—",
-            "—" if mean is None else f"{mean:.1f}", you]
+def band_blocks(rounds, report, interval, problem):
+    """The same "ahead of everyone" share for nearby rating ranges, from the same cached rounds. An
+    unsolved problem shows how many solved it instead."""
+    rows = []
+    for letter, found in rounds.items():
+        gap = own_gap(report, letter)
+        cells = []
+        for reference in found.get("bands", []):
+            if reference is None or reference["n"] < MIN_SAMPLE:
+                cells.append("—")
+            elif not report["problems"][letter]["solved"]:
+                cells.append(f"{reference['solved'] / reference['n']:.0%} solved")
+            else:
+                share = shares(reference, gap)[1]
+                cells.append("—" if share is None else f"{share:.0%}")
+        if set(cells) - {"—"}:
+            rows.append([letter, *cells])
+    if not rows:
+        return []
+    return [heading("Ahead of everyone, by rating", 3),
+            table([problem, *((range_label(band), ">") for band in rating_bands(interval))], rows)]
+
+
+def detail_blocks(rounds, problem):
+    """--show-details: how the compared range got there."""
+    rows = []
+    for letter, found in rounds.items():
+        if "missing" in found:
+            continue
+        r = found["target"]
+        middle = "—"
+        if len(r["gaps"]) >= MIN_SAMPLE:
+            low, _, high = statistics.quantiles(r["gaps"], n=4, method="inclusive")
+            middle = f"{elapsed(low)}–{elapsed(high)}"
+        rows.append([letter, middle, f"{r['first_try']}/{r['rejection_counts']}" if r["rejection_counts"] else "—",
+                     "—" if r["mean_rejections"] is None else f"{r['mean_rejections']:.1f}",
+                     str(r["failed"]), str(r["n"] - r["solved"] - r["failed"])])
+    if not rows:
+        return []
+    return [heading("Attempts in the compared range", 3),
+            table([problem, ("Middle half", ">"), ("First try", ">"), ("Avg. rejected", ">"),
+                   ("Tried, failed", ">"), ("Never tried", ">")], rows),
+            para("Middle half: the times of the solvers from 25% to 75%. First try and average: solvers only.",
+                 style="dim")]

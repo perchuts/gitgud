@@ -466,8 +466,10 @@ no key. It doesn't grant access to private standings.
 
 Reports use the latest timed solo participation, native score and visible solo standings.
 The timeline combines timestamped notes, with their confidence, and submissions, including
-failed attempts. It shows first submissions, first ACs, gaps between solves, attempted problems
-left unsolved and untouched letters. These timestamps can't tell how long you spent thinking.
+failed attempts. The table at the top gives each first AC (**AC at**), the time since your previous
+AC or the start (**Took**), and rejections with the time from the first one to the AC. If something
+stayed unsolved, the report says how long you had left for it. Dates use your local time. These
+timestamps can't tell how long you spent thinking.
 Practice and manager submissions stay out of the result; work after the end goes to
 [Upsolves](#upsolves). A live or pending report refreshes next time. A final one is saved and
 reused without contacting Codeforces until you pass `--refresh`. Review any private notes before
@@ -486,31 +488,33 @@ with `--format terminal` or `--format markdown`.
 <summary>Example terminal report (excerpt)</summary>
 
 ```text
-Solved 2/4 · Codeforces score 2 · penalty 14
+Mashup 789123 · finished
+Solved 2/4 · penalty 14 · 2026-01-01 09:00, 1:45:00 long
 
-  Problem  Result               First sub.  First AC  Unsuccessful
-  A        solved                  0:01:00   0:05:00             2
-  B        attempted, unsolved     0:06:00         —             1
-  C        solved                  0:15:00   0:15:00             0
-  D        no submissions                —         —             0
+              AC at   Took  Rejected
+  A            5:00   5:00  1 (3:00 to fix)
+  B        unsolved      —  1 (first at 6:00)
+  C           15:00  10:00  0
+  D  no submissions      —  0
+
+1:30:00 left for B, D after the last AC.
 
 Timeline
   Elapsed  Problem  Event       Note
-  0:01:00  A        CE
-  0:02:00  A        WA
-  0:03:20  B        Note (60%)  maybe a greedy over the sorted deadlines works,
+     1:00  A        CE
+     2:00  A        WA
+     3:20  B        Note (60%)  maybe a greedy over the sorted deadlines works,
                                 but I worry about ties when two jobs share a
                                 deadline and the same penalty
-  0:05:00  A        AC
-  0:06:00  B        TLE
-  0:15:00  C        AC
+     5:00  A        AC
+     6:00  B        TLE
+    15:00  C        AC
 
 Upsolves
-After the participation ended, so the result above doesn't change. Times count
-from the native start and from its end.
+After the end, so the result above doesn't change.
 
   Problem  Upsolve              Since start  Since end  Submissions
-  B        upsolved (mashup)        2:00:00    0:15:00  2 (1 rejected)
+  B        upsolved (mashup)        2:00:00      15:00  2 (1 rejected)
   D        upsolved (original)        2d 0h     1d 22h  1
 ```
 
@@ -524,16 +528,30 @@ form. Copy and submit the code yourself. A later public AC counts once, keeping 
 mashup solve time and report.
 
 Only `report --benchmark` requests historical data. It compares each problem with official
-solo participants whose published **pre-contest** rating was 2300–2499 by default, in two tables:
+solo participants whose published **pre-contest** rating was 2300–2499 by default:
 
-- **Time since the previous AC** counts from a solver's latest earlier AC on any problem, or from
-  the start for their first. Yours is measured the same way in the mashup, so a problem late in
-  its round doesn't carry the time of everything before it. The table shows the number of solvers
-  with a time, their 25%, median and 75% times (quartiles need at least 4 solvers), your time, its
-  difference from the median and the share of solvers you were faster than. Another version of the
-  same task isn't a previous AC: solving F2 right after F1 doesn't count as a fast F2.
-- **Solves and rejections** shows the solve fraction, how many solvers got it on the first try,
-  their average rejections and your own result.
+```text
+           You   Median  Faster  Ahead                            Solved by
+  A*      8:00    11:48     78%    79%  █████▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓░  327/341 (96%)
+  C      51:29    38:03     26%    72%  ███████▓▓░░░░░░░░░░░░░░░  47/126 (37%)
+  D   unsolved  1:02:27       —      —  ████░░░░░░░░░░░░░░░░░░░░  28/174 (16%)
+```
+
+- **You** and **Median** count from the latest earlier AC on any problem, or from the start for the
+  first. Both are measured the same way, so a problem late in its round doesn't carry the time of
+  everything before it. Another version of the same task isn't a previous AC: solving F2 right
+  after F1 doesn't count as a fast F2.
+- **Faster** is the share of *solvers* who took longer than you. **Ahead** is the share of
+  *everyone* in the range, with those who didn't solve it behind you. Read them together: slower
+  than most solvers is still a good result when few solved it. Some non-solvers only ran out of time.
+- The **bar** is the whole range: `█` faster than you, `▓` slower, `░` didn't solve it. If you didn't
+  solve the problem, every solver counts as faster.
+- **\*** marks a round nobody in your range entered officially, such as a Div. 2 round for 2300+. It
+  uses the closest range below that did. Unrated rounds have no ratings to compare with.
+- **Ahead of everyone, by rating** repeats that share for nearby ranges (at least 4 people each).
+  For a problem you didn't solve, it shows how many of them did.
+- `--show-details` adds the middle half of the solvers' times, first-try solves, average rejections,
+  and how many tried and failed or never submitted.
 
 Times include any work on other problems in between, and only entrants who solved the problem have
 one. The original standings and rating changes share the virtual-contest cache. Some rounds have
@@ -546,7 +564,7 @@ An upsolve is the first accepted submission after your participation ends on a p
 left unsolved, either in the Gym (practice, manager mode or a later virtual) or on the original
 problem in either division. The report lists upsolves in their own section with the time since
 the native start and since the end. A second table shows every submission after the end up to
-the upsolve, plus any notes you wrote after the end. The score, penalty, results and contest
+the upsolve, plus any notes you wrote after the end. The section appears once there is something in it. The score, penalty, results and contest
 timeline never change, and `--benchmark` compares only your contest times.
 
 - A final report doesn't contact Codeforces. Public upsolves appear after any online gitgud

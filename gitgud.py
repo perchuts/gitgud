@@ -952,8 +952,8 @@ def run_mashup(args, history):
                 raise RuntimeError("benchmarking is available once the contest finishes (or every problem is solved) and judging ends")
             data = virtual.ContestData(os.path.dirname(USER_CACHE), get_json, not args.no_progress)
             print()
-            show_report(args, lambda terminal: mashup_report.benchmark(manifest, report, handle,
-                                                                       args.benchmark_range, data, terminal))
+            show_report(args, lambda terminal: mashup_report.benchmark(manifest, report, handle, args.benchmark_range,
+                                                                       data, args.show_details, terminal))
 
 
 def run(args):

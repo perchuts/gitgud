@@ -106,7 +106,11 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   nothing pending (`analyze`); use that flag, not the clock, to unlock final-only features.
   Only `mashup report --benchmark` reads original standings and rating changes for mashups. It compares
   times only as time since the solver's own previous AC (`since_previous_ac`, same rule for the user and
-  the entrants), never as accumulated contest time.
+  the entrants), never as accumulated contest time. Speed among solvers is never shown alone: the
+  share of everyone (non-solvers count as behind), the bar and the solve count go with it. If nobody in
+  the target range entered officially, `reachable_interval` moves down and the report says so (`*`).
+- `mashup report` stays short: no explanations beyond the benchmark's legend (they live in README.md),
+  empty sections are left out, and secondary benchmark numbers need `--show-details`.
 - Upsolves (`upsolves()`): after the participation ends, on a letter it left unsolved, in the Gym
   or on the original (either division). They never change the saved result, score or contest
   timeline; they count in `solved` and resubmission; `apply_history` gives them a practice author

@@ -9,16 +9,18 @@ User docs: README.md. Only dependency: `requests`.
 
 ## Run / test
 - Run: `python3 gitgud.py [COMMAND] --handle H [options]` (commands in `COMMANDS`: next (default),
-  start, done, give-up, skip, log, note, show, stats, solved, topics, vc, mashup, notes, config).
+  start, done, give-up, skip, log, note, show, stats, solved, topics, vc, mashup, notes, digest,
+  coach, hint, statement, code, skill, config).
   The command must come first. Defaults come
   from `~/.config/gitgud/config` (options written as on the command line; CLI options override them).
   `[name]` lines start profiles: their options are appended after the top part only with
   `--profile name` (from the CLI, else from the top part; `read_config` / `config_args`).
   Only `next` ever picks a problem and only `start PROBLEM` sets one the user chose
-  (`PICKING_COMMANDS`). Offline commands (`OFFLINE_COMMANDS`) never contact Codeforces.
-  `note` and `notes` read the caches as the last run saved them. `config` opens the file in
-  an editor or prints it (`--show`) or its path (`--path`). It bypasses config parsing and
-  handle validation so it works for initial setup and repairs.
+  (`PICKING_COMMANDS`). Offline commands (`OFFLINE_COMMANDS`) never contact Codeforces by default
+  (`digest --refresh` performs an explicit read-only sync without closing sessions or picking).
+  `config` and `skill` bypass config parsing and handle validation so they work before any handle
+  is set. Exit codes for typed `GitgudError` failures: `1` general/corrupt store, `2` validation /
+  agreement-gate / skill conflict, `3` target or local data unavailable, `4` Codeforces API/auth.
 - Tests: `python3 -m unittest` — mocked API, temp caches, no network. Keep it that way.
 - Don't touch the user's real caches in `~/.cache/gitgud/` or notes in `~/.local/share/gitgud/`
   while experimenting; tests patch those paths (`USER_CACHE`, `CATALOG_CACHE`, `CONFIG_FILE`,
@@ -49,25 +51,48 @@ gitgud_mashup.py     Mashup defaults, selection and exposure, wire format, histo
                      status line and `list` table.
 gitgud_mashup_report.py   Signed native results, upsolves, report documents, public AC links and opt-in
                      historical comparison (time since the previous AC).
-gitgud_render.py     Documents (heading / para / fields / items / table with styled, linked spans)
+gitgud_coach.py      Durable longitudinal coaching memory (`coaching.json`): reviews separating facts
+                     from interpretations, objectives with explicit user-agreement activation gate,
+                     horizon progress/due calculation, recurring themes.
+gitgud_hints.py      Durable assistance tracking (`hints.json`): levels 1-5, categories, phases
+                     (solving/upsolve/post_solve), 4-state assistance stats (unknown,
+                     no_recorded_assistance, independent, assisted), optional independent confirmation.
+gitgud_artifacts.py  Cached statement management (`statements/`, blind mashup isolation, inbox ingest)
+                     and durable source-code links + content-addressed SHA-256 snapshots (`code.json`,
+                     `code_snapshots/`) with honest provenance and shared-file (`sol.cpp`) reuse warnings.
+gitgud_digest.py     Pure-Python structured context builder (`gitgud digest`, schema_version 1) shared
+                     by JSON and Markdown/terminal output, strict spoiler filtering, explicit freshness
+                     and 4-state mashup selectors.
+gitgud_skill.py      Idempotent symlink-first (with copy fallback + drift hash) installer for the
+                     canonical Agent Skill in `skills/gitgud/`.
+gitgud_render.py     Documents (heading / para / fields / items / table / verbatim code, with styled, linked spans)
                      rendered as Markdown or as aligned, width-aware, sparingly colored terminal text.
-userscripts/gitgud-mashup.user.js   Tampermonkey companion for the native new mashup editor.
+skills/gitgud/       Canonical portable Agent Skill (`SKILL.md` + `references/*.md`) for external AI agents.
+userscripts/gitgud-mashup.user.js      Tampermonkey companion for the native new mashup editor.
+userscripts/gitgud-statement.user.js   Tampermonkey companion for local problem statement capture.
+userscripts/test-mashup.cjs            Optional offline Chrome fixture tests (see README).
+userscripts/test-statement.cjs         Offline Node tests of the statement extractor.
 test_mashup.py       End-to-end CLI tests with temporary files and mocked public/private APIs.
-userscripts/test-mashup.cjs   Optional offline Chrome fixture tests (see README).
 test_gitgud.py       CLI-level behaviour (picking, filters, identity, config, caches, notes commands).
 test_training.py     Tracker sessions, --smart profile, virtual reports.
 test_notes.py        Notes, postmortems and the notes report, on sessions played through Tracker.
 test_render.py       The renderer: wrapping, alignment, colors, Markdown, when to wrap and color.
+test_coach.py        Coaching reviews, objectives, agreement gate, due horizons, locks, corruption checks.
+test_hints.py        Hint tracking, 4-state assistance stats, timeline interleaving, calibration isolation.
+test_artifacts.py    Statement inbox/isolation, code snapshots, honest provenance, sol.cpp reuse, security.
+test_digest.py       Structured digest scopes, mashup pointers, spoiler filtering, read-only refresh.
+test_skill.py        Skill installer, documented CLI command validation, 11-step cross-process workflow.
 ```
 Dependency direction: gitgud.py -> gitgud_notes.py -> gitgud_training.py <- gitgud_virtual.py; every
 module that builds output imports gitgud_render.py, which imports nothing of gitgud. The API function is
 passed into gitgud_virtual (not imported) so tests can mock it.
 
-## Data (JSON caches in ~/.cache/gitgud/)
+## Data (JSON caches in $XDG_CACHE_HOME/gitgud/, default ~/.cache/gitgud/)
 - `catalog_cache.json`: problemset + contest list, refreshed every 24 h; a failed refresh
   falls back to the stale copy.
-- `solved_cache.json`: per handle (lowercased): `last_checked` (newest submission time seen,
-  drives incremental sync), `active` (current problem + `picked_at`, `session_id`),
+- `solved_cache.json`: per handle (lowercased): `created_at` (when this log began: older practice may be
+  missing), `last_checked` (newest submission time seen, drives incremental sync),
+  `submissions_synced_at` (when gitgud last asked Codeforces; the one to use for freshness), `active` (current problem + `picked_at`, `session_id`),
   `suggestions` (recent picks), `submission_format` (see `SUBMISSION_FORMAT`: raise it when
   `Tracker.observe` stores a new field, and the next sync reads the full history once),
   `training` = Tracker data: `submissions` (by id, trimmed fields),
@@ -76,20 +101,25 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   both from `gitgud done` / `gitgud give-up TIME` / `gitgud log`),
   `virtual_reports`, `baseline`.
 - `contest_analysis/`: standings / rating changes of finished contests (immutable, cached forever).
+- `statements/`: locally captured Codeforces / Gym problem statements (`cf_<cid>_<idx>.json`, `gym_<gid>_<letter>.json`, `mashup_<id>_<letter>.json`).
 - Schema changes: old fields are dropped in `load_user` (`OBSOLETE_*_FIELDS`); add to those
-  lists instead of breaking existing caches. Always write through `save_json` (atomic).
-- `~/.local/share/gitgud/notes.json` (`NOTES_FILE`, `$XDG_DATA_HOME`) is **not a cache**: it holds
-  the user's own words. Per handle: `sessions` = {session id: entry}; an entry has a copy of the
-  problem + `started_at` + optional `profile` (readable even if the caches are deleted), `notes` (text, confidence or
-  null, `at`, `elapsed_seconds` since the suggestion, `correct` true / false / null = ungraded) and
-  postmortem answers (`core_note` = 1-based note number, `lesson` after a solve, `blocker` after a
-  give-up). `load_store` raises on an unreadable file instead of starting over; keep it that way.
-- `mashups.json` next to `NOTES_FILE` is also durable. A record holds a minimal v1 manifest,
-  original problems, parameters, handles, native contest ID and saved reports per handle. A
-  report keeps the contest result plus `later_submissions` (native submissions after the end, any
-  mode; missing in older reports). Mashup notes in `notes.json` use a separate `mashups` map
-  keyed by local ID (`at`, `letter`, `text`, `confidence`, the last missing in older notes). Their
-  clock comes from native results, never the generation time.
+  lists instead of breaking existing caches. Always write through `save_json` (atomic) and
+  `update_json_file` / `file_lock` for durable stores so concurrent writers never lose records.
+- **Nobody's changes are undone**: `solved_cache.json` and `mashups.json` stay in memory while a run waits on
+  the network or the user, so they are saved with `save_cache(cache, read)` / `History.save()`, which apply
+  only this run's changes to what the file says by then (`training.merge_changes`). Never `save_json` them
+  directly, and never hold a lock during a request or a question.
+- `XDG_CACHE_HOME` was ignored before `OLDER_USER_CACHE`: the log in `~/.cache` is read until the
+  configured folder has one, and never written.
+- Durable files under `$XDG_DATA_HOME/gitgud/` (default `~/.local/share/gitgud/`) are **not caches**
+  and raise on unreadable/corrupted data instead of starting over:
+  - `notes.json` (`NOTES_FILE`): practice notes, postmortems, and mashup notes.
+  - `mashups.json`: mashup manifests, originals, parameters, native IDs, and saved reports.
+  - `coaching.json`: versioned per-handle coaching reviews (`facts` vs `interpretations`) and
+    training objectives (`proposed` -> user-agreed `active` -> closed, append-only history & evaluations).
+  - `hints.json`: versioned per-handle assistance records (levels 1-5, categories, phases; `phase_inferred`
+    when nobody stated the phase), `tracking_since`, and explicit independent confirmations.
+  - `code.json` + `code_snapshots/`: solution file links and content-addressed SHA-256 snapshots.
 
 ## Invariants (decided behaviour — tests guard most of them)
 - **No spoilers by default**: rating, solve count and tags appear only with `--show-details` /
@@ -199,19 +229,47 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   spread over the timeline, and every attempt stays in the detailed list. Notes don't feed --smart.
 - Progress messages go to stderr (`progress()`), results to stdout; API errors exit with a
   readable message, not a traceback.
+- **Agent-friendly CLI & spoiler safety in JSON**: `gitgud digest` builds one structured dict
+  (`schema_version: 1`) used for both JSON and Markdown/terminal output. It is strictly read-only
+  (even with `--refresh`, never closes sessions or picks problems) and strips ratings, tags, solve
+  counts, original problem codes/URLs/filenames from every nested object for unsolved/blind problems
+  unless `--show-details`/`--show-topics` are explicitly passed. That includes what other agents saved
+  (`digest.SpoilerFilter`, for every coaching record any command prints), file names of blind letters
+  (`public_link` / `public_snapshot`, also in error messages), `smart_topics` (null without
+  `--show-topics`) and the fact that a problem is an open mashup letter. `--refresh` keeps going past mashups
+  that can't be synced; saved results are shown with the reason in `freshness.unavailable`.
+- **Coaching, hints & code provenance**: Coaching objectives start `proposed` and require explicit
+  user agreement (`agreed_by_user` / `--agree`) for every activation, also of a closed one; evidence counts from
+  the last one. When the log began after that, a horizon on sessions is unknown (`is_due: null`), not false.
+  `hints.of_session` is the only answer to which hints a session has, and `resolve_cli_target` /
+  `code_owner` to which target and files a command means. Only a target with an AC can be confirmed
+  independent. Assistance tracks four states
+  (`unknown`, `no_recorded_assistance`, `independent`, `assisted`), never mixes into conjecture
+  confidence calibration, and preserves `--smart` untouched. Code snapshots always set
+  `submission_content_verified: false` (`unassociated` or `user_claimed_unverified`) and warn on
+  shared/reused files such as `sol.cpp`; `another_problem` decides both whether to show a file's
+  current contents and whether to snapshot it automatically.
+- **The skill installer never destroys what it didn't make**: a copy the user edited (`copied_modified`) needs
+  `--force`, an unrelated skill is never uninstalled, and a destination that is, contains or lies in the
+  canonical source is refused even with `--force`.
 
 ## Keep it maintainable (standing request from the user)
 The user wants this codebase easy for the next agent to navigate. With every change:
 - Every module starts with a docstring saying what it is for; non-obvious functions get one
   explaining *why*, not just what (see `problem_identity`, `estimate_performance`).
 - Keep the layering above: API/caching/CLI in gitgud.py, tracking/smart logic in
-  gitgud_training.py, contest maths in gitgud_virtual.py. Don't duplicate helpers — reuse
-  `attempt_summary`, `identify`, `save_json`, `duration_label`, etc.
+  gitgud_training.py, contest maths in gitgud_virtual.py, structured context in gitgud_digest.py,
+  coaching in gitgud_coach.py, hints in gitgud_hints.py, artifacts in gitgud_artifacts.py. Don't
+  duplicate helpers — reuse `attempt_summary`, `identify`, `save_json`, `update_json_file`,
+  `duration_label`, etc.
 - Name constants instead of burying magic numbers. The --smart tuning knobs (losses, recency
   half-life, similar rating range, re-suggestion cooldown, boost) live at the top of
   gitgud_training.py, each with a comment saying what it does; change behaviour there. The notes
   defaults (reminder minutes, max break, confidence buckets) live at the top of gitgud_notes.py.
-- Update this file and README.md in the same change that makes them stale.
+- Update this file (`AGENTS.md`), `README.md`, and the canonical Agent Skill (`skills/gitgud/SKILL.md`
+  and `skills/gitgud/references/`) in the same change that changes CLI commands, flags, schemas, or
+  behavior. `test_skill.py` checks that documented CLI commands in `skills/gitgud/` remain valid
+  against `gitgud.parse_args()`.
 - Add a test for every behaviour change or bug fix; tests must stay offline.
 
 ## Adding an option or command

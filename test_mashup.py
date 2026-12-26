@@ -381,7 +381,7 @@ class MashupTests(unittest.TestCase):
         data.mkdir(parents=True)
         home = self.root / "home"
         env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(self.root / "separate"),
-               "XDG_DATA_HOME": str(self.root / "separate")}
+               "XDG_DATA_HOME": str(self.root / "separate"), "XDG_CACHE_HOME": str(home / ".cache")}
         (data / "config").write_text("--handle Tester --no-progress\n")
         cache = home / ".cache/gitgud"
         cache.mkdir(parents=True)

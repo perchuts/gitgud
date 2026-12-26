@@ -1,7 +1,7 @@
 """Render gitgud's reports as Markdown or as compact terminal text.
 
 Every command that prints more than a sentence builds a document once, as a list of blocks
-(heading, para, fields, items, table), and this module lays it out. Markdown keeps links and bold
+(heading, para, fields, items, table, code), and this module lays it out. Markdown keeps links and bold
 text: `gitgud notes` and `gitgud mashup report` print it when redirected or piped, for saving or
 pasting. The terminal layout drops URLs (in links) and Markdown syntax, aligns columns and
 key/value fields, wraps long text to the terminal width and colors a few styles, only when
@@ -10,6 +10,7 @@ explicit COLUMNS, so piped text otherwise keeps one logical line per line.
 """
 
 import os
+import re
 import shutil
 import sys
 import textwrap
@@ -29,6 +30,7 @@ UNWRAPPED = 10 ** 6    # the width used when the output isn't a terminal
 INDENT, GAP = 2, 2     # indent of tables, fields and items; space between columns
 MIN_WRAP = 16          # the wrapped last column of a table never gets narrower than this
 HANGING = 2            # extra indent of the wrapped lines of a list item
+TAB_SIZE = 4           # spaces a tab in running text becomes in the terminal (code keeps its tabs)
 NO_BREAK = "\xa0"      # stands in for the spaces of a code span while wrapping
 HEADING_STYLES = {1: "bold", 2: "bold", 3: "bold"}  # deeper headings are dim labels
 
@@ -74,11 +76,29 @@ def table(columns, rows):
     return ("table", columns, rows)
 
 
+def code(text, language=""):
+    """Source code or an example, printed exactly as it is: never wrapped, and fenced in Markdown."""
+    return ("code", text, language)
+
+
 def spans(line, style=None):
     """A line as a list of Spans: a str, a Span or a list of both."""
     if isinstance(line, (str, Span)):
         line = [line]
     return [s._replace(style=s.style or style) if isinstance(s, Span) else Span(str(s), style) for s in line]
+
+
+def split_lines(line, style=None):
+    """The lines of a text that has line breaks in it, as lists of Spans, for the terminal layout. Tabs and
+    other odd whitespace become plain spaces: wrapping would turn them into spaces anyway, and the
+    styles are placed by looking for the wrapped text in the original."""
+    lines = [[]]
+    for s in spans(line, style):
+        for i, text in enumerate(s.text.replace("\r\n", "\n").replace("\t", " " * TAB_SIZE).split("\n")):
+            if i:
+                lines.append([])
+            lines[-1].append(s._replace(text=re.sub(r"[\r\v\f]", " ", text)))
+    return lines
 
 
 def plain(line):
@@ -89,7 +109,7 @@ def markdown(doc):
     def inline(line, cell=False):
         out = []
         for s in spans(line):
-            text = s.text.replace("|", "\\|") if cell else s.text  # a "|" would end the cell
+            text = " ".join(s.text.replace("|", "\\|").splitlines()) if cell else s.text  # both would end the cell
             if s.style == "code" and text:
                 text = f"`{text}`"
             if s.url:
@@ -110,6 +130,11 @@ def markdown(doc):
             blocks.append("\n".join(f"- {key}: {inline(value)}" for key, value in rest[0]))
         elif kind == "items":
             blocks.append("\n".join("- " + inline(line) for line in rest[0]))
+        elif kind == "code":
+            text, language = rest
+            longest = max((len(run) for run in re.findall("`+", text)), default=0)
+            fence = "`" * max(3, longest + 1)  # code can have fences of its own
+            blocks.append(f"{fence}{language}\n{text.rstrip(chr(10))}\n{fence}")
         else:
             columns, rows = rest
             lines = ["| " + " | ".join(header for header, _ in columns) + " |", "|---" * len(columns) + "|"]
@@ -147,10 +172,14 @@ def terminal(doc, width=None, color=None):
         return textwrap.wrap(text, max(room, 1), break_on_hyphens=False, break_long_words=long_words) or [""]
 
     def lines_of(line, style=None, first="", rest=None):
+        """The lines of a text, each wrapped by wrapped_line."""
+        rest = first if rest is None else rest
+        return [chunk for i, part in enumerate(split_lines(line, style))
+                for chunk in wrapped_line(part, rest if i else first, rest)]
+
+    def wrapped_line(parts, first, rest):
         """Word-wrap a line behind the `first` prefix (and `rest` on later lines), keeping the
         style of every character. Long words (URLs) never break."""
-        rest = first if rest is None else rest
-        parts = spans(line, style)
         # A command stays on one line: its spaces don't break while wrapping.
         text = "".join(s.text.replace(" ", NO_BREAK) if s.style == "code" else s.text for s in parts)
         styles = [s.style for s in parts for _ in s.text]
@@ -173,7 +202,7 @@ def terminal(doc, width=None, color=None):
         return out
 
     def grid(columns, rows):
-        texts = [[plain(c) for c in row] for row in rows]
+        texts = [[" ".join(plain(c).splitlines()).replace("\t", " ") for c in row] for row in rows]
         headers = [header for header, _ in columns]
         widths = [max([len(header)] + [len(t[i]) for t in texts]) for i, header in enumerate(headers)]
         last = len(columns) - 1
@@ -225,6 +254,8 @@ def terminal(doc, width=None, color=None):
             pad = " " * INDENT
             blocks.append((kind, [chunk for line in lines
                                   for chunk in lines_of(line, style, pad, pad + " " * HANGING)]))
+        elif kind == "code":
+            blocks.append((kind, rest[0].rstrip("\n").split("\n")))
         else:
             blocks.append((kind, grid(*rest)))
     out = []

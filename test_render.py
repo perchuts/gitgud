@@ -76,6 +76,21 @@ class RenderTests(unittest.TestCase):
                 del os.environ["COLUMNS"]
                 self.assertEqual(len(render.terminal(long_line).splitlines()), 1, "otherwise piped text isn't wrapped")
 
+    def test_line_breaks_tabs_and_code_keep_their_text(self):
+        source = "int main() {\n\tint n;\n\n    cin >> n;  // " + "long " * 20 + "\n}\n"
+        plain = render.terminal([render.code(source, "cpp")], width=40, color=False)
+        self.assertEqual(plain, source.rstrip("\n"), "code is never wrapped or reindented")
+        self.assertEqual(render.markdown([render.code(source, "cpp")]), f"```cpp\n{source}```")
+        self.assertEqual(render.markdown([render.code("a\n```\nb")]), "````\na\n```\nb\n````")
+        doc = [render.para("first line\nsecond\tline", render.Span("third\nfourth", "good")),
+               render.items(["one\ntwo"]), render.fields([("Key", "up\ndown")]),
+               render.table([("A", "<"), ("B", "<")], [["x\ny", "p\nq"]])]
+        text = render.terminal(doc, width=60, color=False)
+        self.assertEqual(text.splitlines(), ["first line", "second    line", "third", "fourth", "", "  one", "    two", "",
+                                             "  Key  up", "       down", "", "  A    B", "  x y  p q"])
+        self.assertEqual(ANSI.sub("", render.terminal(doc, width=60, color=True)), text)
+        self.assertIn("| x y | p q |", render.markdown(doc), "a line break would end the row")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,166 @@
+# gitgud CLI Reference for Agents
+
+Run `gitgud <command> --help` if a flag is unclear. All commands below assume `--handle` is configured in `~/.config/gitgud/config` (otherwise pass `--handle HANDLE`).
+
+## Exit Codes & Streams
+
+- `stdout`: structured output (`--format json`, `--format markdown`, or terminal text).
+- `stderr`: `[gitgud] ...` progress lines (suppress with `--no-progress`) and error messages.
+- Exit codes:
+  - `0`: success
+  - `1`: unexpected runtime or corrupted durable file error
+  - `2`: invalid CLI arguments, schema validation error, agreement-gate refusal, or skill conflict
+  - `3`: target not found or local data unavailable (no active problem, unknown ID, no cached statement/code)
+  - `4`: Codeforces API or network failure while syncing submissions (a mashup that can't be synced is reported in `freshness.unavailable` instead, with exit `0` if there are saved results)
+
+## Structured Context (`gitgud digest`)
+
+`gitgud digest` is read-only and never picks problems or closes sessions.
+
+```bash
+# Compact longitudinal overview (last 30 days, cached)
+gitgud digest --days 30 --format json
+
+# Active individual problem with statement & code
+gitgud digest --current --include-statement --include-code --format json
+
+# Freshly finished mashup (always pass --refresh if the user just finished it)
+gitgud digest --mashup latest-finished --refresh --format json
+
+# Single mashup letter during contest or upsolving
+gitgud digest --mashup upsolving --problem D --refresh --include-statement --include-code --format json
+
+# Specific mashup, session, problem, or virtual contest
+gitgud digest --mashup a1b2c3d4e5f60708 --format json
+gitgud digest --session 1234567890ab --format json
+gitgud digest --problem 1817C --include-statement --include-code --format json
+gitgud digest --vc 1975 --format json
+```
+
+### Mashup Selectors
+`gitgud digest` distinguishes four states explicitly (also listed under `mashups.pointers` in the overview digest):
+- `latest` / `latest-generated`: newest created mashup record (may not be started yet).
+- `latest-started`: newest mashup with a synced participation start.
+- `latest-finished`: newest mashup with a finished report.
+- `upsolving` / `latest-upsolving`: newest finished mashup with open letters or post-contest upsolve activity.
+- `<LOCAL_ID>` (full or >=6-char unique prefix) or `gym:<CONTEST_ID>`.
+
+### Fields worth knowing
+- `freshness.submissions_last_checked`: when gitgud last synced; `newest_submission_at`: when the user last submitted.
+- `smart_topics` is `null` without `--show-topics` (left out, not empty).
+- `objective.progress.is_due` is `true`, `false` or `null` (unknown: the practice log was cleared after the objective began, `evidence_incomplete: true`). `coach` lists them in `due_objective_ids` and `due_unknown_objective_ids`.
+
+## Persistent Coaching Memory (`gitgud coach`)
+
+```bash
+# Inspect coaching state
+gitgud coach --format json
+gitgud coach history --days 60 --format json
+gitgud coach history --theme greedy --format json
+gitgud coach history --mashup a1b2c3d4e5f60708 --format json
+gitgud coach objectives --active --format json
+gitgud coach objectives --due --format json
+gitgud coach objectives --all --format json
+gitgud coach objective sessions obj_1234567890ab --format json
+gitgud coach patterns --format json
+gitgud coach show rev_1234567890ab --format json
+```
+
+### Structured Writes via `--json-stdin`
+
+Prefer `--json-stdin` for multiline text, LaTeX, or nested facts/interpretations:
+
+```bash
+gitgud coach review add --json-stdin --format json <<'EOF'
+{
+  "scope": {"kind": "mashup", "mashup_id": "a1b2c3d4e5f60708", "label": "Mashup a1b2c3d4"},
+  "summary": "Lost 28m debugging B after coding an unverified greedy transition.",
+  "refs": [{"kind": "mashup", "id": "a1b2c3d4e5f60708", "label": "trio 2/3"}],
+  "facts": [
+    {"text": "B had 2 WAs before AC (23m from first submission to AC).", "evidence": "timeline"}
+  ],
+  "interpretations": [
+    {
+      "text": "Committed to coding before testing small n<=5 counterexamples.",
+      "kind": "pattern",
+      "confidence": "medium",
+      "tags": ["greedy-verification", "pre-submit-testing"]
+    }
+  ],
+  "recommendations": ["Write a 10-line brute force before submitting any non-proved greedy in B/C."],
+  "source": {"agent": "claude", "model": "opus"},
+  "idempotency_key": "review-mashup-a1b2c3d4-v1"
+}
+EOF
+```
+
+```bash
+# Propose an objective (stays status=proposed until user agrees)
+gitgud coach objective add --json-stdin --format json <<'EOF'
+{
+  "title": "Verify greedy conjectures on small n before coding",
+  "description": "High-confidence unproved greedies cost repeated WAs in recent mashups.",
+  "intervention": "Before implementing a greedy in B/C, test n<=5 against brute force or write a 2-line exchange proof.",
+  "success_criteria": "Zero WAs caused by false greedy assumptions across the next 3 mashups.",
+  "horizon": {"kind": "mashups", "target_count": 3},
+  "idempotency_key": "obj-greedy-verify-2026-12"
+}
+EOF
+
+# Activate ONLY after explicit user agreement
+gitgud coach objective update obj_1234567890ab --status active --agree --reason "User agreed" --format json
+
+# Append an evaluation (verdicts: improving, mixed, no_change, regressed, inconclusive, achieved)
+gitgud coach objective evaluate obj_1234567890ab --json-stdin --format json <<'EOF'
+{
+  "verdict": "improving",
+  "summary": "Zero greedy WAs in 3 subsequent mashups; brute force caught one bad claim on B.",
+  "facts": ["0 greedy WAs across 3 mashups"],
+  "interpretation": "Pre-coding check prevented wasted implementation time.",
+  "mashup_refs": ["m1", "m2", "m3"],
+  "new_status": "completed",
+  "conclusion": "Habit internalized; retire objective.",
+  "idempotency_key": "eval-obj-123-m3"
+}
+EOF
+```
+
+## Hint Tracking (`gitgud hint`)
+
+Levels: `1` Socratic nudge, `2` directional hint, `3` structural observation, `4` key insight / partial solution, `5` full solution / editorial.
+Categories: `conceptual`, `debugging`, `counterexample`, `implementation`, `proof`, `editorial`.
+Phases: `solving`, `upsolve`, `post_solve`.
+
+```bash
+gitgud hint record --level 1 --type conceptual --text "Check what happens when two equal elements are adjacent." --idempotency-key h-s1-1 --format json
+gitgud hint record --mashup latest-finished --problem D --phase upsolve --level 2 --type counterexample --text "Fails on n=3, a=[2,2,1]." --format json
+gitgud hint list --format json
+gitgud hint evaluate h_1234567890ab --helpful --format json
+gitgud hint confirm-independent --session 1234567890ab --format json
+```
+
+`--problem 1817C` means the user's session on that problem when there is one. `confirm-independent` exits `2` when the target has no synced AC or has a solving-phase hint. Omit `--phase` to let gitgud infer it from the synced submissions.
+
+## Statements & Source Code (`gitgud statement`, `gitgud code`)
+
+```bash
+gitgud statement show --format json
+gitgud statement show --mashup latest-finished --problem D --format json
+gitgud statement import ~/Downloads --format json
+gitgud statement list --format json
+
+gitgud code link ~/cp/1817C.cpp --format json
+gitgud code snapshot --label rejected --submission-id 299001122 --format json
+gitgud code show --format json
+gitgud code list --format json
+```
+
+`statement import` reports `skipped` captures: older or less complete than the saved one.
+
+## Recovery Checklist When Data Is Missing
+
+1. **Stale results / missing recent contest:** rerun with `--refresh`.
+2. **Unattached mashup:** check `gitgud mashup status --refresh` or ask user for Gym ID (`gitgud mashup attach CONTEST_ID`).
+3. **Missing statement (exit 3):** run `gitgud statement import` if `--statement-inbox` is set; otherwise ask user to hit `Alt+G` on the problem page or run `gitgud statement save --clipboard`.
+4. **Missing code (exit 3):** ask which file holds the solution (`gitgud code link FILE`); if `current.may_belong_to_another_problem` is true, read `snapshots` instead of `current`.
+5. **Exit 4 (API/network/auth):** report the exact error and offer to continue on cached data (`--offline`).

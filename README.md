@@ -14,6 +14,7 @@ to review your attempt. Ratings, tags and solver counts stay hidden by default.
 | [Practice a blind contest](#native-codeforces-mashups) | [Install the userscript](#one-time-browser-setup), then run `gitgud mashup` |
 | [Review a mashup](#optional-api-setup-for-results) | Set up your API key, then run `gitgud mashup report` |
 | [Check progress](#stats) or [review a virtual contest](#virtual-contest-reports) | `gitgud stats` or `gitgud vc` |
+| [Use gitgud with external AI agents](#ai-agents-and-coaching) | `gitgud skill install` then ask your agent to review your training |
 
 [Commands](#commands) · [Options](#options) · [Mashup troubleshooting](#recovery-and-troubleshooting) · [Your data](#your-data)
 
@@ -658,6 +659,133 @@ only shown when the result can be trusted:
 If you had already submitted to one of the contest's problems before the virtual, the report
 says so.
 
+## AI agents and coaching
+
+gitgud acts as a durable, provider-independent source of truth for external AI agents that have
+local shell access (Codex CLI, Claude Code, Antigravity, Gemini CLI). It does not call LLMs, store
+AI API keys, or run an MCP server. Instead, it provides structured CLI commands and a canonical
+portable [Agent Skill](skills/gitgud/SKILL.md).
+
+### Installing the Agent Skill
+
+```bash
+gitgud skill install            # symlink into ~/.agents/skills/gitgud and ~/.claude/skills/gitgud
+gitgud skill status             # verify links, reload guidance and environment notes
+gitgud skill uninstall          # remove only gitgud-managed links/copies
+gitgud skill snippet            # print an optional snippet for global AGENTS.md / CLAUDE.md / GEMINI.md
+```
+
+- **Minimal non-redundant defaults:** `~/.agents/skills/gitgud` is shared by Codex CLI, Gemini CLI
+  and Antigravity; `~/.claude/skills/gitgud` serves Claude Code. Optional client-specific paths
+  (`--target antigravity`, `--target gemini`, `--target codex`) and `--copy` fallback are supported.
+- **Reloading:** start a new session in Codex/Claude Code/Antigravity, or run `/skills reload` in
+  Gemini CLI. If Antigravity does not list a symlinked skill directory, use
+  `gitgud skill install --target shared --copy` or add `<repo>/skills` to `~/.gemini/config/skills.json`.
+- **Your files are safe:** reinstalling updates a copy that is only older than the repository. A copy you
+  edited or added files to is reported as a conflict, and `uninstall` keeps it; `--force` discards your
+  edits. `--force` also replaces an unrelated skill in the way when installing, but never when
+  uninstalling, and nothing ever deletes the original in this repository. `uninstall --dir DIR` removes
+  only the installation in that folder.
+- **Local vs. cloud:** local CLI/desktop agents discover installed skills and call `gitgud` directly;
+  cloud-hosted ChatGPT/web sessions cannot read `~/.agents/skills/` or execute local `gitgud`.
+
+### Structured context (`gitgud digest`)
+
+```bash
+gitgud digest --days 30 --format json                           # compact overview (cached, read-only)
+gitgud digest --current --include-statement --include-code      # active problem context
+gitgud digest --mashup latest-finished --refresh --format json  # sync read-only & review latest finished mashup
+gitgud digest --mashup upsolving --problem D --refresh          # single letter during upsolving
+gitgud digest --problem 1817C --format json                     # single problem across history
+gitgud digest --session SESSION_ID --format json                # single practice session
+gitgud digest --vc 1975 --format json                           # saved virtual contest report
+```
+
+`gitgud digest` is strictly read-only (even with `--refresh`, it never closes sessions or picks new
+problems), reports data freshness explicitly, distinguishes `latest-generated`, `latest-started`,
+`latest-finished` and `upsolving` mashups, and enforces spoiler protection across JSON and Markdown.
+
+- `--mashup SELECTOR --refresh` always syncs the mashup it shows, also a finished one (for new upsolves).
+  If that fails, you get the saved results, and `freshness.unavailable` says why and from when they are.
+- `freshness.submissions_last_checked` is when gitgud last synced; `newest_submission_at` is when you last submitted.
+- Without `--show-topics`, `smart_topics` is `null`: the weak topics can include those of a letter you
+  haven't solved yet. `--problem CODE` doesn't say that the problem is an open letter of a mashup.
+- `--include-code` and `--include-statement` put the complete code, snapshots and statement in every format.
+
+### Persistent coaching memory (`gitgud coach`)
+
+Coaching reviews and training objectives live in `~/.local/share/gitgud/coaching.json` so any later
+conversation or model can inspect prior observations and evaluate agreed objectives:
+
+```bash
+gitgud coach                                            # active objectives, due evaluations, recent reviews
+gitgud coach history --days 60 --format json            # filter by --days, --theme, --problem, --mashup
+gitgud coach objectives --active                        # or --proposed, --due, --all
+gitgud coach objective sessions OBJ_ID                  # sessions & mashups since activation
+gitgud coach review add --json-stdin                    # save facts vs. interpretations (idempotent)
+gitgud coach objective add --json-stdin                 # defaults to proposed; requires --agree to activate
+gitgud coach objective update OBJ_ID --status active --agree
+gitgud coach objective evaluate OBJ_ID --json-stdin     # append an evaluation and optionally close
+gitgud coach patterns                                   # recurring themes across reviews
+```
+
+- An objective counts practice from the moment you agree to it. Reopening a closed one needs `--agree` again
+  and starts a new count.
+- Sessions live in the cache. If you delete it, an objective measured in sessions may be missing evidence:
+  its evaluation is then listed as *unknown* (`is_due: null`, also with `--due`) instead of not due.
+- Saved reviews follow the same spoiler rules as everything else: without `--show-details` /
+  `--show-topics`, ratings and tags are left out and the original of a mashup letter is shown as "B (mashup
+  1a2b3c4d)". Text that describes a problem in other words can't be recognized.
+
+### Hint tracking (`gitgud hint`)
+
+External agents register assistance they provide (levels `1`–`5`, independent categories
+`conceptual`, `debugging`, `counterexample`, `implementation`, `proof`, `editorial`, and phases
+`solving`, `upsolve`, `post_solve`):
+
+```bash
+gitgud hint record --level 1 --type conceptual --text "Check what happens on equal elements."
+gitgud hint list --format json
+gitgud hint evaluate HINT_ID --helpful                  # or --unhelpful, --too-revealing, --clear
+gitgud hint confirm-independent                         # explicitly confirm a solve had no external help
+```
+
+Hints appear chronologically in `gitgud notes` and `gitgud mashup report` timelines, stay separate
+from conjecture confidence calibration, leave `--smart` unchanged, and classify solves into four
+states (`independent`, `no_recorded_assistance`, `assisted`, `unknown`).
+
+- `--problem CODE` (here and in `gitgud code`) means your session on that problem when there is one.
+- Without `--phase`, gitgud infers it, and a hint recorded after the AC never counts as help with the solve.
+- `confirm-independent` takes the current problem once its AC is synced, else your last solve. It refuses
+  anything without an Accepted, or with a recorded hint from before it.
+
+### Statements and solution code (`gitgud statement`, `gitgud code`)
+
+Install [userscripts/gitgud-statement.user.js](userscripts/gitgud-statement.user.js) in Tampermonkey
+to capture problem statements (regular Codeforces and blind Gym mashup pages, preserving MathJax
+TeX and flagging images or interactive problems without reading sidebar ratings/tags). Press
+**Alt+G** (or click **Save**) to save `gitgud-statement-*.json` to your downloads folder, and add
+`--statement-inbox ~/Downloads` in `gitgud config` for automatic local ingestion—no background server
+required.
+
+```bash
+gitgud statement show                                   # show cached statement for active problem
+gitgud statement import ~/Downloads                     # ingest captured statement JSONs
+gitgud statement save --clipboard                       # or --file PATH / --stdin
+gitgud code link ~/cp/1817C.cpp                         # associate file & take initial snapshot
+gitgud code snapshot --label rejected --submission-id 123456
+gitgud code show                                        # current file + snapshots (flags sol.cpp reuse)
+```
+
+Snapshots are stored content-addressed under `~/.local/share/gitgud/code_snapshots/` and never claim
+verified Codeforces submission contents (`submission_content_verified: false`). With one file for every
+problem (`sol.cpp`), gitgud neither shows nor automatically snapshots its contents for a problem it may
+no longer belong to: link the file again to say that it does.
+
+An import keeps the best statement: an incomplete or older capture is reported as skipped, and an empty one
+is refused. For a mashup letter, statement titles and file names stay hidden until the contest is over and you
+pass `--show-details`.
+
 ## Reference
 
 ### Commands
@@ -682,10 +810,16 @@ The command always comes first: `gitgud done 40m --no-progress`, not
 | `gitgud notes` | Your practice notes as a report, see [The report](#the-report). |
 | `gitgud vc [CONTEST_ID]` | Virtual contest reports, see [Virtual contest reports](#virtual-contest-reports). |
 | `gitgud mashup [ACTION]` | Generate, recover or analyze [native Codeforces mashups](#native-codeforces-mashups). |
+| `gitgud digest [options]` | Export spoiler-safe structured training context (Markdown/JSON), see [Structured context](#structured-context-gitgud-digest). |
+| `gitgud coach [ACTION]` | Inspect and record longitudinal [coaching reviews and objectives](#persistent-coaching-memory-gitgud-coach). |
+| `gitgud hint [ACTION]` | Record, list, evaluate or confirm [assistance received while solving](#hint-tracking-gitgud-hint). |
+| `gitgud statement [ACTION]` | Capture, import and inspect [local problem statements](#statements-and-solution-code-gitgud-statement-gitgud-code). |
+| `gitgud code [ACTION]` | Link and snapshot [local solution files](#statements-and-solution-code-gitgud-statement-gitgud-code). |
+| `gitgud skill [ACTION]` | Install, inspect or uninstall the [portable Agent Skill](#installing-the-agent-skill). |
 
 ### Options
 
-Every command except `gitgud config` accepts these options. You can save any of them in your config file.
+Every command except `gitgud config` and `gitgud skill` accepts these options. You can save any of them in your config file.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -711,6 +845,9 @@ Every command except `gitgud config` accepts these options. You can save any of 
 | `--no-progress` | off | Hide the `[gitgud] ...` progress messages |
 | `--refresh-catalog` | off | Re-download the problem list now (normally refreshed daily) |
 | `--refresh-solved-cache` | off | Re-read your full submission history (e.g. after rejudges) |
+| `--code-dir DIR` | none | Optional directory containing solution files named like `1817C.cpp` |
+| `--code-file PATH` | none | Optional default active solution file (e.g. `~/cp/sol.cpp`); never used for closed sessions |
+| `--statement-inbox DIR` | none | Optional directory to auto-ingest `gitgud-statement-*.json` captures (e.g. `~/Downloads`) |
 
 These only work with the commands listed, so they can't go in the config file:
 
@@ -733,23 +870,29 @@ Those now fail with a message naming the command that replaced them.
 
 ### Your data
 
-- **Caches** live in `~/.cache/gitgud/`. Deleting them also removes individual practice sessions.
+- **Caches** live in `~/.cache/gitgud/` (or `$XDG_CACHE_HOME/gitgud/`). Deleting them also removes individual practice sessions.
+  If `$XDG_CACHE_HOME` is set but has no practice log yet, the one in `~/.cache/gitgud/` is read (older
+  versions always used that folder) and saved in the new place from then on.
   - `catalog_cache.json`: all problems and contests, refreshed every 24 hours.
   - `solved_cache.json`: your submissions, current problem and practice sessions. Only new
     submissions are fetched on each run.
   - `contest_analysis/`: standings for virtual contest reports, which never change once a
     contest is over.
-- **Practice notes** live in `~/.local/share/gitgud/notes.json`, apart from the caches: they're
-  your own words and can't be downloaded again, so deleting `~/.cache/gitgud/` keeps them.
-- **Mashups** live alongside notes in `mashups.json` under `$XDG_DATA_HOME/gitgud/`
-  (default `~/.local/share/gitgud/`). This file includes source problems, generation settings,
-  participants, native IDs and reports. Keep it private and back it up with `notes.json`.
+  - `statements/`: locally captured problem statements.
+- **Durable training data** lives under `$XDG_DATA_HOME/gitgud/` (default `~/.local/share/gitgud/`)
+  and survives deleting `~/.cache/gitgud/`:
+  - `notes.json`: practice notes, postmortems and mashup notes.
+  - `mashups.json`: mashup manifests, source problems, generation settings, native IDs and reports.
+  - `coaching.json`: persistent coaching reviews and training objectives.
+  - `hints.json`: assistance records, `tracking_since` and independent solve confirmations.
+  - `code.json` and `code_snapshots/`: solution file links and content-addressed SHA-256 snapshots.
 
 ### How it works
 
 - **Data** comes from the [Codeforces API](https://codeforces.com/apiHelp). Public practice works
   without credentials. Only private mashup results and discovery use signed requests. API
   requests are spaced at least 2 seconds apart.
+- **Several terminals** can run gitgud at once: each run saves only what it changed.
 - **Shared Div. 1/Div. 2 problems**, and those of mirrors such as Technocup rounds, are matched by
   identical title in contests with the same start time.
 
@@ -757,9 +900,12 @@ Those now fail with a message naming the command that replaced them.
 
 ```bash
 python3 -m unittest
+node --test userscripts/test-statement.cjs
 ```
 
-The tests use mocked API responses and temporary caches. They need no network access.
+The Python and statement-extractor tests use mocked API responses, temporary directories and
+offline fixtures. They need no network access. Contributor/agent conventions live in
+[AGENTS.md](AGENTS.md).
 
 For the optional browser fixture tests, use Node, Chrome and a development-only installation
 of `playwright-core`. They intercept every page request. Normal use needs none of these tools.

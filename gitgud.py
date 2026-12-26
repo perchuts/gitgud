@@ -19,10 +19,15 @@ from pathlib import Path
 
 import requests
 
+import gitgud_artifacts as artifacts
+import gitgud_coach as coach
+import gitgud_digest as digest
+import gitgud_hints as hints
 import gitgud_mashup as mashup
 import gitgud_mashup_report as mashup_report
 import gitgud_notes as notes
 import gitgud_render as render
+import gitgud_skill as skill
 import gitgud_training as training
 import gitgud_virtual as virtual
 
@@ -32,9 +37,13 @@ AUTH_ENV = ("GITGUD_CF_KEY", "GITGUD_CF_SECRET")
 SUBMISSION_PAGE_SIZE = 1000
 BAR_WIDTH = 24  # the longest bar in `gitgud solved`, in characters
 API_REQUEST_INTERVAL_SECONDS = 2.0  # Codeforces allows one request every two seconds.
-CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "gitgud")
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "gitgud")
 USER_CACHE = os.path.join(CACHE_DIR, "solved_cache.json")
 CATALOG_CACHE = os.path.join(CACHE_DIR, "catalog_cache.json")
+# Earlier versions ignored XDG_CACHE_HOME. Until the configured folder has a practice log, the one they
+# left in ~/.cache is read instead (see cache_text), so nobody loses sessions by having that variable
+# set. Keyed by the real path: a test that patches USER_CACHE can never reach the user's own log.
+OLDER_USER_CACHE = {USER_CACHE: os.path.join(os.path.expanduser("~"), ".cache", "gitgud", "solved_cache.json")}
 CATALOG_TTL_SECONDS = 24 * 60 * 60
 CONFIG_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"),
                            "gitgud", "config")
@@ -62,6 +71,26 @@ SUBMISSION_FORMAT = 2
 _last_api_request_at = None
 
 
+def data_dir():
+    return Path(NOTES_FILE).parent
+
+
+def cache_dir():
+    return Path(USER_CACHE).parent
+
+
+def protected_dirs():
+    return (data_dir(), cache_dir(), Path(CONFIG_FILE).parent)
+
+
+def coaching_file():
+    return data_dir() / "coaching.json"
+
+
+def hints_file():
+    return data_dir() / "hints.json"
+
+
 def now_ts():
     return int(time.time())
 
@@ -77,6 +106,48 @@ def load_json(path):
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
+
+
+def cache_text():
+    """The practice log as it is on disk, "" if there is none (see OLDER_USER_CACHE)."""
+    for path in (USER_CACHE, OLDER_USER_CACHE.get(USER_CACHE)):
+        try:
+            return Path(path).read_text(encoding="utf-8") if path else ""
+        except FileNotFoundError:
+            continue
+    return ""
+
+
+def parse_cache(text):
+    try:
+        return json.loads(text)
+    except ValueError:  # missing or damaged: a cache starts over
+        return {}
+
+
+def load_cache():
+    """(the practice log of every handle, the text it was read from). Pass both to save_cache."""
+    text = cache_text()
+    return parse_cache(text), text
+
+
+def save_cache(cache, read):
+    """Save what this run changed since it read the text `read`, keeping whatever another gitgud saved
+    in the meantime (see training.merge_changes). Returns the `read` to pass to a later save."""
+    with training.file_lock(USER_CACHE):
+        text = cache_text()
+        saved = cache
+        if text != read:
+            saved = training.merge_changes(parse_cache(read), cache, parse_cache(text))
+            for user in saved.values():
+                current = (user.get("active") or {}).get("session_id")
+                for session in user.get("training", {}).get("sessions", []):
+                    if session["status"] == "active" and session["id"] != current:
+                        # Two runs picked at once. Only one problem is active, so the other is a skip.
+                        session.update(status="replaced", ended_at=now_ts(),
+                                       elapsed_seconds=max(0, now_ts() - session["started_at"]))
+        training.save_json(USER_CACHE, saved)
+    return json.dumps(cache)
 
 
 # --- Codeforces API ---------------------------------------------------------
@@ -480,6 +551,12 @@ COMMANDS = {
     "vc": "virtual contest reports",
     "mashup": "generate a blind native Codeforces mashup or review its results",
     "notes": "your practice notes and postmortems, to read or to save as Markdown or CSV (e.g. for an LLM)",
+    "digest": "export structured training context for review or external AI agents (Markdown or JSON)",
+    "coach": "inspect and record persistent coaching reviews and training objectives",
+    "hint": "record, list, evaluate or confirm assistance received while solving",
+    "statement": "manage locally captured problem statements",
+    "code": "associate and snapshot local solution files for problems",
+    "skill": "install, verify or uninstall the portable gitgud Agent Skill",
     "config": "open your defaults and profiles in your editor",
 }
 # Commands that can start a new active problem (and so wrap up a solve they notice first).
@@ -488,8 +565,9 @@ PICKING_COMMANDS = ("next", "start")
 # (`--format` overrides; `mashup report` has its own). Other output is always the terminal layout.
 REPORT_COMMANDS = ("stats", "solved", "topics", "vc", "notes")
 REPORT_FORMATS = ("terminal", "markdown")
-# Commands that only use the local files and never contact Codeforces (see run_offline).
-OFFLINE_COMMANDS = ("note", "notes", "config")
+AGENT_FORMATS = ("terminal", "markdown", "json")
+# Commands that only use the local files and never contact Codeforces (see run_offline; `digest --refresh` syncs read-only).
+OFFLINE_COMMANDS = ("note", "notes", "config", "digest", "coach", "hint", "statement", "code", "skill")
 # Flags from before the subcommands, mapped to what replaced them (for a helpful error).
 RENAMED_FLAGS = {
     "--give-up": "gitgud give-up [TIME]",
@@ -553,6 +631,14 @@ def add_common_options(ap):
     cache.add_argument("--refresh-solved-cache", action="store_true",
                        help="re-read your full submission history")
 
+    workspace = ap.add_argument_group("workspace (optional defaults for statements and local solution files)")
+    workspace.add_argument("--code-dir", metavar="DIR",
+                           help="directory where solution files named like 1817C.cpp live")
+    workspace.add_argument("--code-file", metavar="PATH",
+                           help="default active solution file (e.g. ~/cp/sol.cpp), never used for closed sessions")
+    workspace.add_argument("--statement-inbox", metavar="DIR",
+                           help="folder to auto-ingest gitgud-statement-*.json downloads from (e.g. ~/Downloads)")
+
 
 def command_parser(command):
     command_list = "\n".join(f"  {name:<9} {text}" for name, text in COMMANDS.items())
@@ -574,8 +660,133 @@ def command_parser(command):
         view.add_argument("--show", action="store_true", help="print the config file without editing it")
         view.add_argument("--path", action="store_true", help="print the config file path")
         return ap
+    if command == "skill":
+        ap.epilog = "Manages the canonical Agent Skill in skills/gitgud/. No handle required."
+        ap.add_argument("action", nargs="?", choices=("install", "status", "uninstall", "snippet"), default="status",
+                        help="install, status (default), uninstall, or snippet (global instructions snippet)")
+        ap.add_argument("--target", metavar="TARGETS",
+                        help=f"comma-separated targets ({', '.join(skill.TARGETS)}; default: {', '.join(skill.DEFAULT_TARGETS)})")
+        ap.add_argument("--dir", dest="custom_dir", metavar="DIR", help="install/check/uninstall in a custom skills directory")
+        ap.add_argument("--copy", action="store_true", help="copy files instead of symlinking")
+        ap.add_argument("--force", action="store_true", help="also replace an unrelated skill in the way, or (install and uninstall) discard "
+                                                                  "your own edits to an installed copy")
+        ap.add_argument("--format", choices=AGENT_FORMATS, help="terminal, markdown or json")
+        return ap
     if command == "mashup":
         mashup.add_options(ap)
+    elif command == "digest":
+        ap.add_argument("--days", type=int, default=digest.DEFAULT_OVERVIEW_DAYS,
+                        help=f"days of history for overview digest (default: {digest.DEFAULT_OVERVIEW_DAYS}, 0 = all)")
+        ap.add_argument("--limit", type=int, default=digest.DEFAULT_LIMIT,
+                        help=f"max recent items per section in overview (default: {digest.DEFAULT_LIMIT})")
+        ap.add_argument("--current", action="store_true", help="focused context for the active individual problem")
+        ap.add_argument("--mashup", dest="mashup_selector", metavar="SELECTOR",
+                        help="mashup selector: latest, latest-generated, latest-started, latest-finished, upsolving, ID or gym:ID")
+        ap.add_argument("--problem", metavar="REF|LETTER",
+                        help="problem ref (e.g. 1817C), or mashup letter (e.g. D) when combined with --mashup")
+        ap.add_argument("--session", dest="session_id", metavar="ID", help="focused context for one session ID")
+        ap.add_argument("--vc", dest="vc_contest_id", type=int, metavar="CONTEST_ID",
+                        help="focused context for a saved virtual contest report")
+        ap.add_argument("--include-code", action="store_true", help="include linked/snapshotted local source code")
+        ap.add_argument("--include-statement", action="store_true", help="include locally captured problem statement")
+        ap.add_argument("--benchmark", action=argparse.BooleanOptionalAction, default=True,
+                        help="include original-round benchmark for finished mashups (default: on)")
+        ap.add_argument("--refresh", action="store_true",
+                        help="explicit read-only sync with Codeforces before building the digest")
+        ap.add_argument("--offline", action="store_true", help="use only locally cached data (default)")
+        ap.add_argument("--format", choices=AGENT_FORMATS, help="terminal, markdown or json")
+    elif command == "coach":
+        ap.usage = "%(prog)s [ACTION ...] [options]"
+        ap.add_argument("action", nargs="*", metavar="ACTION",
+                        help="summary (default), history, show ID, objectives, patterns, review add, "
+                             "objective add, objective evaluate ID, objective update ID, objective sessions ID")
+        ap.add_argument("--json-stdin", action="store_true", help="read structured JSON payload from stdin")
+        ap.add_argument("--json-file", metavar="FILE", help="read structured JSON payload from FILE")
+        ap.add_argument("--days", type=int, default=0, help="filter history to last DAYS days (0 = all)")
+        ap.add_argument("--limit", type=int, default=20, help="max items returned (default: 20, 0 = all)")
+        ap.add_argument("--theme", help="filter reviews by theme/keyword")
+        ap.add_argument("--problem", help="filter reviews by problem code (e.g. 1817C)")
+        ap.add_argument("--mashup", dest="mashup_id", help="filter reviews by mashup local ID")
+        ap.add_argument("--active", action="store_true", help="list active objectives only")
+        ap.add_argument("--proposed", action="store_true", help="list proposed objectives only")
+        ap.add_argument("--due", action="store_true", help="list objectives due for evaluation")
+        ap.add_argument("--all", dest="all_objectives", action="store_true", help="list objectives in all statuses")
+        ap.add_argument("--status", choices=coach.OBJECTIVE_STATUSES, help="objective status filter or update target")
+        ap.add_argument("--summary", help="review or evaluation summary")
+        ap.add_argument("--scope", choices=coach.REVIEW_SCOPES, help="review scope kind")
+        ap.add_argument("--scope-label", help="human label for review scope")
+        ap.add_argument("--fact", action="append", default=[], help="observed fact (repeatable)")
+        ap.add_argument("--interpretation", action="append", default=[], help="coach interpretation/hypothesis (repeatable)")
+        ap.add_argument("--recommendation", action="append", default=[], help="actionable recommendation (repeatable)")
+        ap.add_argument("--title", help="objective title")
+        ap.add_argument("--description", help="objective description/rationale")
+        ap.add_argument("--intervention", help="concrete behavior/intervention to practice")
+        ap.add_argument("--success-criteria", help="measurable success criteria")
+        ap.add_argument("--origin-review", help="originating review ID")
+        ap.add_argument("--horizon-mashups", type=int, metavar="N", help="evaluate after next N finished mashups")
+        ap.add_argument("--horizon-sessions", type=int, metavar="N", help="evaluate after next N finished sessions")
+        ap.add_argument("--horizon-days", type=int, metavar="N", help="evaluate after N days")
+        ap.add_argument("--agree", action="store_true", help="explicit user agreement to activate an objective")
+        ap.add_argument("--verdict", choices=coach.EVALUATION_VERDICTS, help="objective evaluation verdict")
+        ap.add_argument("--reason", help="reason for status change")
+        ap.add_argument("--conclusion", help="final conclusion on closing an objective")
+        ap.add_argument("--follow-up", help="follow-up action after evaluation")
+        ap.add_argument("--source-agent", help="agent name (optional provenance)")
+        ap.add_argument("--source-model", help="model name (optional provenance)")
+        ap.add_argument("--idempotency-key", help="deduplication key for safe retries")
+        ap.add_argument("--format", choices=AGENT_FORMATS, help="terminal, markdown or json")
+    elif command == "hint":
+        ap.add_argument("action", nargs="?", choices=("record", "list", "show", "evaluate", "confirm-independent", "track"),
+                        default="list", help="record, list (default), show ID, evaluate ID, confirm-independent, or track")
+        ap.add_argument("hint_id", nargs="?", metavar="ID", help="hint ID for show / evaluate")
+        ap.add_argument("--level", type=int, choices=tuple(hints.HINT_LEVELS), help="hint intensity 1-5")
+        ap.add_argument("--type", dest="category", choices=hints.HINT_CATEGORIES, default="conceptual",
+                        help="assistance category (default: conceptual)")
+        ap.add_argument("--phase", choices=hints.HINT_PHASES, help="solving, upsolve, or post_solve (auto-inferred if omitted)")
+        ap.add_argument("--text", help="hint content or concise summary")
+        ap.add_argument("--stdin", action="store_true", help="read hint text from stdin")
+        ap.add_argument("--json-stdin", action="store_true", help="read structured JSON payload from stdin")
+        ap.add_argument("--json-file", metavar="FILE", help="read structured JSON payload from FILE")
+        ap.add_argument("--problem", help="problem ref (e.g. 1817C), or letter when combined with --mashup")
+        ap.add_argument("--mashup", dest="mashup_selector", help="mashup selector or local ID")
+        ap.add_argument("--session", dest="session_id", help="session ID")
+        ap.add_argument("--code-snapshot", help="associated code snapshot ID")
+        ap.add_argument("--source-agent", help="agent name")
+        ap.add_argument("--source-model", help="model name")
+        ap.add_argument("--idempotency-key", help="deduplication key for safe retries")
+        ap.add_argument("--days", type=int, default=0, help="filter list to last DAYS days (0 = all)")
+        ev = ap.add_mutually_exclusive_group()
+        ev.add_argument("--helpful", action="store_true", help="mark hint helpful")
+        ev.add_argument("--unhelpful", action="store_true", help="mark hint unhelpful")
+        ev.add_argument("--too-revealing", action="store_true", help="mark hint too revealing")
+        ev.add_argument("--clear", action="store_true", help="clear hint evaluation")
+        ap.add_argument("--note", dest="eval_note", help="optional note when evaluating a hint")
+        ap.add_argument("--format", choices=AGENT_FORMATS, help="terminal, markdown or json")
+    elif command == "statement":
+        ap.add_argument("action", nargs="?", choices=("show", "save", "import", "list"), default="list",
+                        help="show, save, import [FILE|DIR], or list (default)")
+        ap.add_argument("path", nargs="?", metavar="PATH", help="file or directory for import/save")
+        ap.add_argument("--problem", help="problem ref (e.g. 1817C), or letter with --mashup")
+        ap.add_argument("--mashup", dest="mashup_selector", help="mashup selector or local ID")
+        ap.add_argument("--session", dest="session_id", help="session ID")
+        ap.add_argument("--file", dest="source_file", metavar="FILE", help="read statement JSON or markdown from FILE")
+        ap.add_argument("--stdin", action="store_true", help="read statement JSON or markdown from stdin")
+        ap.add_argument("--clipboard", action="store_true", help="read statement JSON or markdown from clipboard")
+        ap.add_argument("--title", help="optional title when saving plain markdown")
+        ap.add_argument("--format", choices=AGENT_FORMATS, help="terminal, markdown or json")
+    elif command == "code":
+        ap.add_argument("action", nargs="?", choices=("link", "snapshot", "show", "list"), default="list",
+                        help="link FILE, snapshot [FILE], show, or list (default)")
+        ap.add_argument("path", nargs="?", metavar="FILE", help="solution file path for link/snapshot")
+        ap.add_argument("--problem", help="problem ref (e.g. 1817C), or letter with --mashup")
+        ap.add_argument("--mashup", dest="mashup_selector", help="mashup selector or local ID")
+        ap.add_argument("--session", dest="session_id", help="session ID")
+        ap.add_argument("--label", default="discussion",
+                        help="snapshot label (e.g. current, discussion, rejected, accepted, upsolve)")
+        ap.add_argument("--phase", choices=hints.HINT_PHASES, default="solving", help="solving, upsolve, or post_solve")
+        ap.add_argument("--submission-id", type=int, help="user-claimed submission ID (stored as unverified)")
+        ap.add_argument("--snapshot", dest="snapshot_id", metavar="ID", help="show a specific snapshot ID")
+        ap.add_argument("--format", choices=AGENT_FORMATS, help="terminal, markdown or json")
     elif command == "done":
         ap.add_argument("report", nargs="*", metavar="TIME|FEEL",
                         help="time you actually worked (45m, 1h30m, 90 = minutes) and/or how it felt: "
@@ -631,8 +842,8 @@ def parse_args(argv=None):
         sys.exit()
     ap = command_parser(command)
     ap.set_defaults(command=command)
-    if command == "config":
-        return ap.parse_args(argv)  # The file may not exist or may contain invalid options.
+    if command in ("config", "skill"):
+        return ap.parse_args(argv)  # No handle or valid config required.
     combined = config_args(ap, argv) + argv
     for token in combined:
         flag = token.split("=", 1)[0]
@@ -643,6 +854,32 @@ def parse_args(argv=None):
         mashup.check_options(ap, args)
         if args.action == "note":
             args.text, args.confidence = parse_note(ap, args.values[1:], "gitgud mashup note B")
+    elif command == "digest":
+        if args.refresh and args.offline:
+            ap.error("--refresh and --offline can't be used together")
+        scopes = sum(bool(x) for x in (args.current, args.mashup_selector, args.session_id, args.vc_contest_id is not None,
+                                        args.problem is not None and not args.mashup_selector))
+        if scopes > 1:
+            ap.error("choose at most one scope: --current, --mashup, --problem, --session, or --vc")
+        if args.limit < 1:
+            ap.error("--limit must be at least 1")
+        if args.vc_contest_id is not None and args.vc_contest_id < 1:
+            ap.error("--vc CONTEST_ID must be positive")
+    elif command == "coach":
+        if args.json_stdin and args.json_file:
+            ap.error("use either --json-stdin or --json-file, not both")
+        if args.limit < 0:
+            ap.error("--limit must be nonnegative")
+    elif command == "hint":
+        if args.json_stdin and args.json_file:
+            ap.error("use either --json-stdin or --json-file, not both")
+        if args.action in ("show", "evaluate") and not args.hint_id:
+            ap.error(f"usage: gitgud hint {args.action} HINT_ID")
+        if args.action == "evaluate" and not (args.helpful or args.unhelpful or args.too_revealing or args.clear):
+            ap.error("pass one of --helpful, --unhelpful, --too-revealing, or --clear")
+    elif command == "code":
+        if args.action == "link" and not args.path:
+            ap.error("usage: gitgud code link FILE [target options]")
     if args.count < 1:
         ap.error("--count must be at least 1")
     if args.training_window < 0 or getattr(args, "days", 0) < 0:
@@ -701,8 +938,10 @@ def parse_report(ap, words):
 
 
 def load_user(cache, handle):
-    """Return the cache entry for `handle`, dropping fields older versions stored."""
-    user = cache.setdefault(handle.lower(), {})
+    """Return the cache entry for `handle`, dropping fields older versions stored. A new entry gets
+    `created_at`: its log can't say anything about practice before then (the cache may have been
+    cleared), which is how coaching objectives know that their evidence is incomplete."""
+    user = cache.setdefault(handle.lower(), {"created_at": now_ts()})
     history = user.pop("history", None) or {}
     user.setdefault("suggestions", history.get("suggestions", []))
     for field in OBSOLETE_USER_FIELDS:
@@ -763,23 +1002,35 @@ def pick(args, tracker, unsolved, profile, suggestions, touched):
     return active
 
 
-def sync_tracker(args, handle, cache, problemset, contest_by_id, records):
-    """Incrementally sync one handle, without closing sessions or picking a new problem."""
+def sync_tracker(args, handle, problemset, contest_by_id, records):
+    """Incrementally sync one handle, without closing sessions or picking a new problem. Returns
+    (cache, read, user, tracker); save_cache(cache, read) keeps the result.
+
+    The network comes first and the practice log is read after it, so the seconds (or minutes, for a
+    full history) spent waiting never leave this run working on an outdated log.
+    """
     verbose = not args.no_progress
+    user = load_user(load_cache()[0], handle)
+    since = user.get("last_checked", 0) if user.get("submission_format") == SUBMISSION_FORMAT else 0
+    if args.refresh_solved_cache:
+        since = 0
+    if not since:
+        progress("reading your full submission history (only needed once)", verbose)
+    fetched = []
+    newest = sync_submissions(handle, since, fetched.extend, verbose)
+
+    cache, read = load_cache()
     user = load_user(cache, handle)
     tracker = training.Tracker(user["training"], problemset["problems"], contest_by_id,
                                lambda p: problem_identity(p, contest_by_id), now_ts())
     if args.refresh_solved_cache:
-        user["last_checked"] = 0
         tracker.data["submissions"].clear()
-    since = user.get("last_checked", 0) if user.get("submission_format") == SUBMISSION_FORMAT else 0
-    if not since:
-        progress("reading your full submission history (only needed once)", verbose)
-    user["last_checked"] = sync_submissions(handle, since, tracker.observe, verbose)
+    tracker.observe(fetched)
+    user["last_checked"] = newest if args.refresh_solved_cache else max(newest, user.get("last_checked", 0))
     user["submission_format"] = SUBMISSION_FORMAT
-    tracker.now = now_ts()
+    user["submissions_synced_at"] = now_ts()
     mashup.apply_history(tracker, records, handle)
-    return user, tracker
+    return cache, read, user, tracker
 
 
 # --- Native Codeforces mashups ---------------------------------------------
@@ -787,17 +1038,16 @@ def sync_tracker(args, handle, cache, problemset, contest_by_id, records):
 def generate_mashup(args, history):
     problemset, contests = load_catalog(not args.no_progress, refresh=args.refresh_catalog)
     contest_by_id = index_contests(contests)
-    cache = load_json(USER_CACHE)
     notebooks = notes.load_store(NOTES_FILE)
     seen, touched = set(), Counter()
     for handle in args.participants:
         records = history.for_handle(handle)
-        user, tracker = sync_tracker(args, handle, cache, problemset, contest_by_id, records)
+        cache, read, user, tracker = sync_tracker(args, handle, problemset, contest_by_id, records)
+        save_cache(cache, read)
         exposed, used, _ = mashup.exposure(user, tracker, records, notebooks.get(handle))
         seen.update(exposed)
         if args.preserve_unseen:
             touched.update(used)
-    training.save_json(USER_CACHE, cache)
     bounds = min(lo for lo, _ in args.ranges), max(hi for _, hi in args.ranges)
     pool = build_candidates(problemset, contest_by_id, args, bounds)
     record = mashup.generate(args, pool, tracker.identify, round_categories, seen, touched, now_ts())
@@ -857,7 +1107,7 @@ def open_creator(record):
     print("To recover, run `gitgud mashup open` or `gitgud mashup export mashup.json`.")
 
 
-def sync_mashup_report(args, history, record):
+def sync_mashup_report(args, history, record, api=None):
     """(report, whether this run fetched it). A final report is reused without any request until
     `--refresh`, which also brings its later native submissions (upsolves) up to date."""
     handle = args.handle.lower()
@@ -868,7 +1118,7 @@ def sync_mashup_report(args, history, record):
         return report, False
     if report and report["finished"] and not report["pending"] and not args.refresh:
         return report, False
-    api = private_api(not args.no_progress)
+    api = api or private_api(not args.no_progress)
     if record["contest_id"] is None:
         history.attach(record, mashup_report.discover(record["manifest"], api))
     report = mashup_report.fetch(record, handle, api, now_ts, SUBMISSION_PAGE_SIZE)
@@ -885,10 +1135,9 @@ def mashup_practice(args, history, sync):
     downloaded when missing or with --refresh-catalog."""
     cached = load_json(CATALOG_CACHE)
     problemset, contests = cached.get("problemset") or {"problems": []}, cached.get("contests", [])
-    cache = load_json(USER_CACHE)
     records = history.for_handle(args.handle)
     contest_by_id = index_contests(contests)
-    user = load_user(cache, args.handle)
+    user = load_user(load_cache()[0], args.handle)
     tracker = training.Tracker(user["training"], problemset["problems"], contest_by_id,
                                lambda p: problem_identity(p, contest_by_id), now_ts())
     mashup.apply_history(tracker, records, args.handle)
@@ -896,8 +1145,8 @@ def mashup_practice(args, history, sync):
         return tracker
     if not cached.get("problemset") or not contests or args.refresh_catalog:
         problemset, contests = load_catalog(not args.no_progress, refresh=args.refresh_catalog)
-    _, tracker = sync_tracker(args, args.handle, cache, problemset, index_contests(contests), records)
-    training.save_json(USER_CACHE, cache)
+    cache, read, _, tracker = sync_tracker(args, args.handle, problemset, index_contests(contests), records)
+    save_cache(cache, read)
     return tracker
 
 
@@ -962,9 +1211,10 @@ def run_mashup(args, history):
             raise RuntimeError(f"this mashup has no problem {letter}")
         text, confidence = note_text(args)  # the letter is checked first: nobody types a note in vain
         if text:
-            store, notebook = open_notebook(handle)
-            print(notebook.add_mashup(manifest["id"], letter, text, confidence, now_ts()))
-            training.save_json(NOTES_FILE, store)
+            with training.file_lock(NOTES_FILE):
+                store, notebook = open_notebook(handle)
+                print(notebook.add_mashup(manifest["id"], letter, text, confidence, now_ts()))
+                training.save_json(NOTES_FILE, store)
     elif action == "attach":
         history.attach(record, int(args.values[0]))
         print(mashup.status(record, handle))
@@ -981,6 +1231,8 @@ def run_mashup(args, history):
                                   and mashup_report.open_letters(record, report, tracker))
         later = mashup_report.upsolves(record, report, tracker)
         notebook = open_notebook(handle)[1]
+        hint_store = hints.load_store(hints_file())
+        mashup_hints = hints.find_hints(hint_store, handle, mashup_id=manifest["id"])
         final = report["finished"] and not report["pending"]
         data = virtual.ContestData(os.path.dirname(USER_CACHE), saved_only if args.offline else get_json,
                                    not args.no_progress)
@@ -996,7 +1248,8 @@ def run_mashup(args, history):
                 if not comparison:
                     progress("no data from the original rounds, so there is no comparison", not args.no_progress)
             return mashup_report.document(record, report, notebook.mashup_notes(manifest["id"]), later,
-                                          args.show_details, args.show_topics, terminal, comparison)
+                                          args.show_details, args.show_topics, terminal, comparison,
+                                          hints=mashup_hints)
 
         show_report(args, build)
         if args.benchmark and not final:
@@ -1022,9 +1275,8 @@ def run(args):
     problemset, contests = load_catalog(verbose, refresh=args.refresh_catalog)
     contest_by_id = index_contests(contests)
 
-    cache = load_json(USER_CACHE)
     records = history.for_handle(args.handle)
-    user, tracker = sync_tracker(args, args.handle, cache, problemset, contest_by_id, records)
+    cache, read, user, tracker = sync_tracker(args, args.handle, problemset, contest_by_id, records)
     identify = tracker.identify
     solved = set(tracker.first_accepts())
 
@@ -1040,6 +1292,13 @@ def run(args):
     wrap_up = (closed if args.notes and command in PICKING_COMMANDS and closed
                and closed["status"] == "solved" and notes.interactive() else None)
     if closed:
+        if closed["status"] in ("solved", "given_up"):
+            artifacts.maybe_auto_snapshot(
+                data_dir(), args.handle, {"kind": "session", "session_id": closed["id"], "problem": closed["problem"]},
+                trigger="done" if closed["status"] == "solved" else "give-up", phase="solving", now=now_ts(),
+                code_file=getattr(args, "code_file", None), protected=protected_dirs(),
+                **code_owner(session_target(closed), {"session": closed}, tracker),
+            )
         message = training.closing_message(closed)
         if command in ("done", "give-up") and closed["status"] == "solved":
             message = message.split("\n")[0]  # the hint to run `gitgud done` is moot here
@@ -1081,8 +1340,8 @@ def run(args):
 
     if wrap_up:
         user["active"] = None
-        training.save_json(USER_CACHE, cache)  # the solve is kept whatever happens during the questions
-        run_postmortem(args.handle, wrap_up)
+        read = save_cache(cache, read)  # the solve is kept whatever happens during the questions
+        run_postmortem(args.handle, wrap_up, identify)
 
     if command == "next":
         if active:
@@ -1112,7 +1371,12 @@ def run(args):
         show_report(args, lambda terminal: solved_document(tracker, args.days, terminal,
                                                            render.bar_style(args.bar_color)))
     elif command == "stats":
-        show_report(args, lambda terminal: tracker.stats_document(args.days, args.show_details, terminal))
+        hint_store = hints.load_store(hints_file())
+        window_sessions = tracker.practice_sessions()
+        if args.days:
+            window_sessions = [s for s in window_sessions if s.get("ended_at", tracker.now) >= tracker.now - args.days * training.DAY]
+        assist = hints.assistance_stats(window_sessions, hint_store, args.handle, tracker.identify)
+        show_report(args, lambda terminal: tracker.stats_document(args.days, args.show_details, terminal, assistance=assist))
     elif command == "topics":
         show_report(args, lambda terminal: training.topics_document(profile, terminal))
     elif command == "vc" and args.list:
@@ -1128,9 +1392,9 @@ def run(args):
                 report, tracker.data.get("baseline", {}), args.show_topics, args.show_details, terminal))
 
     user["active"] = active
-    training.save_json(USER_CACHE, cache)
+    save_cache(cache, read)
     if postmortem:
-        run_postmortem(args.handle, postmortem)
+        run_postmortem(args.handle, postmortem, identify)
 
 
 def show_report(args, build):
@@ -1189,22 +1453,859 @@ def open_notebook(handle):
     return store, notes.Notebook(store.setdefault(handle.lower(), {}))
 
 
-def run_postmortem(handle, session):
+def run_postmortem(handle, session, identify=None):
     """Ask the postmortem questions on `session` and save the answers. Runs after the cache is
-    saved, so time spent thinking about an answer can't hold back the rest of the run."""
-    store, notebook = open_notebook(handle)
-    answers = notes.ask_postmortem(session, notebook.sessions.get(session["id"]))
-    if notebook.record_postmortem(session, answers):
-        training.save_json(NOTES_FILE, store)
+    saved, so time spent thinking about an answer can't hold back the rest of the run. Nothing is locked
+    while the user thinks either: the notes are read again to store the answers, so a note written in
+    another terminal meanwhile is kept."""
+    notebook = open_notebook(handle)[1]
+    record = hints.mine(hints.load_store(hints_file()), handle)
+    session_hints = hints.of_session(record["hints"], session, identify)
+    can_confirm = (session.get("status") == "solved" and record["tracking_since"] is not None
+                   and not any(hints.phase_in(h, session) == "solving" for h in session_hints)
+                   and f"session|{session['id']}" not in record["confirmations"])
+    answers = notes.ask_postmortem(session, notebook.sessions.get(session["id"]), hints=session_hints,
+                                   confirm_independent=can_confirm)
+    hint_grades = answers.pop("hint_grades", None) or {}
+    confirm_indep = answers.pop("confirm_independent", False)
+    with training.file_lock(NOTES_FILE):
+        store, notebook = open_notebook(handle)
+        changed = notebook.record_postmortem(session, answers)
+        if changed:
+            training.save_json(NOTES_FILE, store)
+    for hid, verdict in hint_grades.items():
+        hints.evaluate_hint(hints_file(), handle, hid, verdict, None, now_ts())
+        changed = True
+    if confirm_indep:
+        hints.confirm_independent(hints_file(), handle, session_target(session), now_ts(), session, identify)
+        changed = True
+    if changed:
         print("Postmortem saved; `gitgud notes` shows it.")
 
 
+def emit_agent(args, payload, build_doc):
+    """Print JSON directly from the structured payload, or render the document for terminal/Markdown."""
+    if getattr(args, "format", None) == "json":
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+    show_report(args, build_doc)
+
+
+def read_json_input(args):
+    if getattr(args, "json_stdin", False):
+        raw = sys.stdin.read()
+    elif getattr(args, "json_file", None):
+        try:
+            raw = Path(args.json_file).expanduser().read_text(encoding="utf-8")
+        except OSError as error:
+            raise training.NotFoundError(f"could not read {args.json_file}: {error}") from error
+    else:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        raise training.ValidationError(f"invalid JSON input: {error}") from error
+    if not isinstance(data, dict):
+        raise training.ValidationError("JSON input must be a JSON object")
+    return data
+
+
+def read_clipboard():
+    for cmd in (["wl-paste", "--no-newline"], ["xclip", "-selection", "clipboard", "-o"],
+                ["xsel", "--clipboard", "--output"], ["pbpaste"]):
+        if shutil.which(cmd[0]):
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            if result.returncode == 0:
+                return result.stdout
+    raise training.NotFoundError("no clipboard tool found (install wl-paste, xclip, xsel or pbpaste, or use --stdin/--file)")
+
+
+def load_offline_state(args):
+    """Load local caches and durable stores without contacting Codeforces."""
+    handle = args.handle.lower()
+    catalog = load_json(CATALOG_CACHE)
+    problemset = catalog.get("problemset") or {"problems": [], "problemStatistics": []}
+    contests = catalog.get("contests", [])
+    contest_by_id = index_contests(contests)
+    user = load_user(load_cache()[0], handle)
+    history = mashup.History(data_dir() / "mashups.json")
+    records = history.for_handle(handle)
+    tracker = training.Tracker(user["training"], problemset.get("problems", []), contest_by_id,
+                               lambda p: problem_identity(p, contest_by_id), now_ts())
+    mashup.apply_history(tracker, records, handle)
+    notebook = open_notebook(handle)[1]
+    return catalog, user, tracker, history, records, notebook
+
+
+def resolve_cli_target(args, user, tracker, records):
+    """Resolve target flags (--mashup/--problem/--session, else active session) into (target_dict, meta).
+
+    `--problem REF` means the practice session on that problem when there is one (the active one, else the
+    latest), so whatever is recorded that way lands where plain `gitgud hint` / `gitgud code` would put it.
+    """
+    handle = args.handle.lower()
+    if getattr(args, "mashup_selector", None):
+        record = digest.resolve_mashup(records, handle, args.mashup_selector, tracker)
+        if not args.problem:
+            raise training.ValidationError("specify the mashup problem letter with --problem LETTER")
+        letter = args.problem.strip().upper()
+        if letter not in [p["letter"] for p in record["manifest"]["problems"]]:
+            raise training.NotFoundError(f"mashup {record['manifest']['id']} has no problem {letter}")
+        target = {"kind": "mashup", "mashup_id": record["manifest"]["id"], "letter": letter}
+        return target, target_meta(target, user, tracker, records, handle)
+    if getattr(args, "session_id", None):
+        sid = args.session_id
+        session = next((s for s in tracker.data["sessions"] if s["id"] == sid), None)
+        if session is None:
+            matches = [s for s in tracker.data["sessions"] if len(sid) >= 6 and s["id"].startswith(sid)]
+            if len(matches) == 1:
+                session = matches[0]
+            elif len(matches) > 1:
+                raise training.ValidationError(f"session ID prefix {sid!r} is ambiguous")
+            else:
+                raise training.NotFoundError(f"no session matching {sid!r}")
+        target = session_target(session)
+        return target, target_meta(target, user, tracker, records, handle)
+    if getattr(args, "problem", None):
+        try:
+            p = tracker.problem_by_code(*parse_problem_ref(args.problem))
+        except argparse.ArgumentTypeError as error:
+            raise training.ValidationError(str(error)) from error
+        found = tracker.sessions_on(p)
+        current = (user.get("active") or {}).get("session_id")
+        target = (session_target(next((s for s in found if s["id"] == current), found[-1])) if found
+                  else {"kind": "problem", "problem": {f: p[f] for f in ("contestId", "index", "name") if p.get(f)}})
+        return target, {**target_meta(target, user, tracker, records, handle), "problem": p,
+                        "session_ids": {s["id"] for s in found}}
+    active = user.get("active")
+    if active and active.get("session_id"):
+        target = {"kind": "session", "session_id": active["session_id"], "problem": active}
+        return target, target_meta(target, user, tracker, records, handle)
+    raise training.NotFoundError("no active problem; pass --session ID, --problem REF or --mashup SELECTOR --problem LETTER")
+
+
+def session_target(session):
+    return {"kind": "session", "session_id": session["id"], "problem": session["problem"]}
+
+
+def target_meta(target, user, tracker, records, handle):
+    """What is known locally about a target, also one given in a JSON payload: its session as the synced
+    submissions have it ("active" if it is the current one), or its mashup record, report and letter."""
+    if target.get("kind") == "mashup":
+        record = next((r for r in records if r["manifest"]["id"] == target.get("mashup_id")), None)
+        return {"record": record, "report": record and record["reports"].get(handle), "letter": target.get("letter")}
+    if target.get("kind") != "session":
+        return {"problem": target.get("problem")}
+    active = user.get("active") or {}
+    session = next((s for s in tracker.data["sessions"] if s["id"] == target.get("session_id")), None)
+    is_active = bool(active) and active.get("session_id") == target.get("session_id")
+    if session is None and is_active:
+        session = {"id": active["session_id"], "problem": active, "started_at": active.get("picked_at", now_ts()),
+                   "status": "active"}
+    return {"session": tracker.live_session(session), "active": is_active} if session else {}
+
+
+def solved_target(meta, tracker, handle):
+    """Whether the synced submissions have an AC on a target (see target_meta)."""
+    if meta.get("session"):
+        return meta["session"]["status"] in ("solved", "already_solved", "logged") or bool(meta["session"].get("solved_at"))
+    report = meta.get("report")
+    if meta.get("record"):
+        return bool(report) and (report["problems"].get(meta["letter"], {}).get("solved", False) or bool(
+            mashup_report.upsolves(meta["record"], report, tracker)["letters"].get(meta["letter"], {}).get("solved_at")))
+    p = meta.get("problem")
+    return bool(p) and tracker.identify(p) in tracker.first_accepts()
+
+
+def inferred_phase(meta, tracker, handle):
+    """The phase of help given now: help after the AC never made the solve easier."""
+    if solved_target(meta, tracker, handle):
+        return "post_solve"
+    over = (meta.get("session") or {}).get("status") == "given_up" or (meta.get("report") or {}).get("finished")
+    return "upsolve" if over else "solving"
+
+
+def code_owner(target, meta, tracker):
+    """Whose files count as this target's (gitgud_artifacts), and when it was worked on: the arguments
+    code_context and maybe_auto_snapshot share."""
+    session, report = meta.get("session"), meta.get("report")
+    if target["kind"] == "mashup":
+        over = report and report.get("finished")
+        return {"closed_at": report["started_at"] + report["duration_seconds"] if over else None}
+    p = target["problem"] if session else meta["problem"]
+    ids = meta.get("session_ids") or ({session["id"]} if session else set())
+    return {"belongs": artifacts.problem_targets(p, ids, tracker.identify),
+            "opened_at": session["started_at"] if session else None,
+            "closed_at": (session.get("solved_at") or session.get("ended_at")) if session else None}
+
+
+def hidden_letter(target, meta, show_details):
+    """A mashup letter's original problem, and so its files' names, stays hidden until the contest is over
+    and the user asks for details."""
+    finished = bool(meta.get("report") and meta["report"].get("finished"))
+    return target["kind"] == "mashup" and not (finished and show_details)
+
+
+def hidden_statement(records, handle, show_details):
+    """key -> whether a cached statement's title would name a blind letter's original problem. A Gym page
+    that no saved mashup claims may be one that isn't attached yet."""
+    def hidden(key):
+        kind, owner, _ = key.split("_")
+        if kind == "cf":
+            return False
+        record = next((r for r in records if owner in (r["manifest"]["id"], str(r["contest_id"]))), None)
+        finished = record is None or bool((record["reports"].get(handle) or {}).get("finished"))
+        return not (show_details and finished)
+    return hidden
+
+
+def refresh_mashups(args, history, records, tracker):
+    """`digest --mashup SELECTOR --refresh`: sync the mashup the selector means. What it means can depend on
+    results that aren't synced yet (a contest that just ended), so for latest-started / latest-finished /
+    upsolving the ones without a final report are tried first, newest first, past any that was never
+    started, until one matches. Returns what couldn't be synced, for freshness.unavailable: saved results
+    are still worth showing, as long as it says that they are old."""
+    handle = args.handle.lower()
+    selector = args.mashup_selector.strip().lower()
+    failed, synced, api = {}, set(), None
+
+    def sync(record):
+        nonlocal api
+        mid = record["manifest"]["id"]
+        if mid in synced or mid in failed:
+            return
+        try:
+            api = api or remember_gym_list(private_api(not args.no_progress))
+            sync_mashup_report(args, history, record, api)
+            synced.add(mid)
+        except (requests.RequestException, RuntimeError, ValueError) as error:
+            failed[mid] = str(error)
+
+    if selector in ("latest-started", "latest-finished", "upsolving", "latest-upsolving"):
+        for record in reversed(records):
+            report = record["reports"].get(handle)
+            if report and report["finished"] and not report["pending"]:
+                continue
+            sync(record)
+            report = record["reports"].get(handle)
+            if report and (report["finished"] or selector == "latest-started"):
+                break
+    mashup.apply_history(tracker, records, handle)
+    try:
+        selected = digest.resolve_mashup(records, handle, args.mashup_selector, tracker)
+    except training.NotFoundError as error:
+        reasons = "; ".join(dict.fromkeys(failed.values()))
+        raise training.NotFoundError(f"{error}" + (f" (syncing failed: {reasons})" if reasons else "")) from error
+    sync(selected)
+    # A failure on an older mashup than the one shown says nothing about it.
+    relevant = [r for r in records if r["manifest"]["id"] in failed and r["created_at"] >= selected["created_at"]]
+    saved = selected["reports"].get(handle)
+    return [{"component": f"mashup_sync:{r['manifest']['id']}",
+             "reason": failed[r["manifest"]["id"]] + (f" (showing the results saved {training.date_label(saved['synced_at'])})"
+                                                      if r is selected and saved else ""),
+             "recovery": "verify Codeforces API credentials and that a timed participation was started"} for r in relevant]
+
+
+def remember_gym_list(api):
+    """`api`, asking for the user's Gym contests only once: looking for several mashups in the same list
+    needs no request each, and Codeforces allows one every two seconds."""
+    listing = None
+
+    def call(method, params):
+        nonlocal listing
+        if method != "contest.list":
+            return api(method, params)
+        listing = listing if listing is not None else api(method, params)
+        return listing
+    return call
+
+
+def run_digest(args):
+    handle = args.handle.lower()
+    mode = "cached"
+    unavailable = []
+    if args.include_statement and getattr(args, "statement_inbox", None):
+        inbox = Path(args.statement_inbox).expanduser()
+        if inbox.is_dir():
+            ingested = artifacts.ingest_inbox(cache_dir(), inbox, now_ts())
+            for bad in ingested["invalid"]:
+                unavailable.append({"component": f"statement_inbox:{bad['file']}", "reason": bad["reason"],
+                                    "recovery": "re-capture the statement from Codeforces"})
+    catalog, user, tracker, history, records, notebook = load_offline_state(args)
+    if args.refresh:
+        try:
+            problemset, contests = load_catalog(not args.no_progress, refresh=args.refresh_catalog)
+            contest_by_id = index_contests(contests)
+            cache, read, user, tracker = sync_tracker(args, handle, problemset, contest_by_id, records)
+            save_cache(cache, read)
+        except (requests.RequestException, RuntimeError, ValueError) as error:
+            if isinstance(error, training.GitgudError):
+                raise
+            raise training.ApiError(str(error)) from error
+        catalog = load_json(CATALOG_CACHE)
+        if args.mashup_selector:
+            unavailable += refresh_mashups(args, history, records, tracker)
+            records = history.for_handle(handle)
+            mashup.apply_history(tracker, records, handle)
+        mode = "refreshed"
+
+    coach_store = coach.load_store(coaching_file())
+    hint_store = hints.load_store(hints_file())
+    cdata = virtual.ContestData(os.path.dirname(USER_CACHE),
+                                get_json if args.refresh else saved_only, not args.no_progress)
+    env = {
+        "handle": handle, "now": now_ts(), "user": user, "tracker": tracker, "notebook": notebook,
+        "mashup_records": records, "coach_store": coach_store, "hint_store": hint_store,
+        "catalog_updated_at": catalog.get("updated_at"), "submissions_last_checked": user.get("submissions_synced_at"),
+        "cache_dir": cache_dir(), "data_dir": data_dir(), "benchmark_range": args.benchmark_range,
+        "min_rating": args.min_rating, "max_rating": args.max_rating, "training_window": args.training_window,
+        "code_dir": getattr(args, "code_dir", None), "code_file": getattr(args, "code_file", None),
+        "protected": protected_dirs(), "contest_data": cdata,
+    }
+    if args.current:
+        scope, problem_ref = "current", None
+    elif args.mashup_selector:
+        scope, problem_ref = "mashup", args.problem
+    elif args.session_id:
+        scope, problem_ref = "session", None
+    elif args.vc_contest_id is not None:
+        scope, problem_ref = "vc", None
+    elif args.problem:
+        try:
+            problem_ref = parse_problem_ref(args.problem)
+        except argparse.ArgumentTypeError as error:
+            raise training.ValidationError(str(error)) from error
+        scope = "problem"
+    else:
+        scope, problem_ref = "overview", None
+    payload = digest.build_digest(
+        env, scope=scope, days=args.days, limit=args.limit,
+        mashup_selector=args.mashup_selector, problem_ref=problem_ref,
+        session_id=args.session_id, vc_contest_id=args.vc_contest_id,
+        include_code=args.include_code, include_statement=args.include_statement,
+        include_benchmark=bool(args.benchmark), show_details=args.show_details,
+        show_topics=args.show_topics, mode=mode, unavailable=unavailable,
+    )
+    emit_agent(args, payload, lambda terminal: digest.digest_document(payload, terminal=terminal))
+
+
+def coaching_filter(args, user, tracker, records):
+    """How `gitgud coach` may show the coaching records. The commands that write show the whole record they
+    changed, which another agent may have started, so they need it as much as the ones that read."""
+    return digest.SpoilerFilter(records, args.handle.lower(), tracker, user.get("active"), args.show_details, args.show_topics)
+
+
+def run_coach(args):
+    handle = args.handle.lower()
+    now = now_ts()
+    tokens = args.action or ["summary"]
+    head = tokens[0]
+    cpath = coaching_file()
+    _, user, tracker, _, records, _ = load_offline_state(args)
+    shown = coaching_filter(args, user, tracker, records)
+
+    def build_source(payload):
+        src = dict(payload.get("source") or {}) if isinstance(payload.get("source"), dict) else {}
+        if args.source_agent:
+            src["agent"] = args.source_agent
+        if args.source_model:
+            src["model"] = args.source_model
+        if src:
+            payload["source"] = src
+
+    def build_horizon(payload):
+        if args.horizon_mashups:
+            payload["horizon"] = {"kind": "mashups", "target_count": args.horizon_mashups}
+        elif args.horizon_sessions:
+            payload["horizon"] = {"kind": "sessions", "target_count": args.horizon_sessions}
+        elif args.horizon_days:
+            payload["horizon"] = {"kind": "days", "target_days": args.horizon_days}
+
+    if head == "review":
+        if len(tokens) != 2 or tokens[1] != "add":
+            raise training.ValidationError("usage: gitgud coach review add [--json-stdin | --json-file FILE | --summary ...]")
+        payload = read_json_input(args) or {}
+        if args.summary:
+            payload["summary"] = args.summary
+        if args.scope:
+            payload["scope"] = {"kind": args.scope, **({"label": args.scope_label} if args.scope_label else {})}
+        elif "scope" not in payload:
+            payload["scope"] = {"kind": "general", **({"label": args.scope_label} if args.scope_label else {})}
+        if args.fact:
+            payload.setdefault("facts", []).extend(args.fact)
+        if args.interpretation:
+            payload.setdefault("interpretations", []).extend(args.interpretation)
+        if args.recommendation:
+            payload.setdefault("recommendations", []).extend(args.recommendation)
+        if args.idempotency_key:
+            payload["idempotency_key"] = args.idempotency_key
+        build_source(payload)
+        saved, dup = coach.add_review(cpath, handle, payload, now)
+        saved = shown.record(saved)
+        out = {"review": saved, "duplicate": dup}
+        emit_agent(args, out, lambda _: coach.item_document("review", saved))
+        return
+
+    if head == "objective":
+        if len(tokens) < 2:
+            raise training.ValidationError("usage: gitgud coach objective <add|evaluate|update|sessions> ...")
+        sub = tokens[1]
+        if sub == "add":
+            if len(tokens) != 2:
+                raise training.ValidationError("usage: gitgud coach objective add [--json-stdin | --title ... --intervention ...]")
+            payload = read_json_input(args) or {}
+            if args.title:
+                payload["title"] = args.title
+            if args.description:
+                payload["description"] = args.description
+            if args.intervention:
+                payload["intervention"] = args.intervention
+            if args.success_criteria:
+                payload["success_criteria"] = args.success_criteria
+            if args.origin_review:
+                payload["origin_review_id"] = args.origin_review
+            if args.status:
+                payload["status"] = args.status
+            if args.agree:
+                payload["agreed_by_user"] = True
+                payload.setdefault("status", "active")
+            if args.idempotency_key:
+                payload["idempotency_key"] = args.idempotency_key
+            build_horizon(payload)
+            build_source(payload)
+            saved, dup = coach.add_objective(cpath, handle, payload, now)
+            saved = shown.record(saved)
+            out = {"objective": saved, "duplicate": dup}
+            emit_agent(args, out, lambda _: coach.item_document("objective", saved))
+            return
+        if len(tokens) != 3:
+            raise training.ValidationError(f"usage: gitgud coach objective {sub} OBJECTIVE_ID")
+        obj_id = tokens[2]
+        if sub == "evaluate":
+            payload = read_json_input(args) or {}
+            if args.verdict:
+                payload["verdict"] = args.verdict
+            if args.summary:
+                payload["summary"] = args.summary
+            if args.fact:
+                payload.setdefault("facts", []).extend(args.fact)
+            if args.interpretation:
+                payload["interpretation"] = "; ".join(args.interpretation)
+            if args.status:
+                payload["new_status"] = args.status
+            if args.agree:
+                payload["agreed_by_user"] = True
+            if args.conclusion:
+                payload["conclusion"] = args.conclusion
+            if args.follow_up:
+                payload["follow_up"] = args.follow_up
+            if args.idempotency_key:
+                payload["idempotency_key"] = args.idempotency_key
+            build_source(payload)
+            saved, dup = coach.evaluate_objective(cpath, handle, obj_id, payload, now)
+            saved = shown.record(saved)
+            out = {"objective_id": obj_id, "evaluation": saved, "duplicate": dup}
+            emit_agent(args, out, lambda _: coach.item_document("evaluation", {**saved, "objective_id": obj_id}))
+            return
+        if sub == "update":
+            payload = read_json_input(args) or {}
+            if args.status:
+                payload["status"] = args.status
+            if args.agree:
+                payload["agreed_by_user"] = True
+            if args.title:
+                payload["title"] = args.title
+            if args.description:
+                payload["description"] = args.description
+            if args.intervention:
+                payload["intervention"] = args.intervention
+            if args.success_criteria:
+                payload["success_criteria"] = args.success_criteria
+            if args.reason:
+                payload["reason"] = args.reason
+            if args.conclusion:
+                payload["conclusion"] = args.conclusion
+            build_horizon(payload)
+            saved = shown.record(coach.update_objective(cpath, handle, obj_id, payload, now))
+            emit_agent(args, {"objective": saved}, lambda _: coach.item_document("objective", saved))
+            return
+        if sub == "sessions":
+            store = shown.store(coach.load_store(cpath), handle)
+            kind, obj = coach.find_item(store, handle, obj_id)
+            if kind != "objective":
+                raise training.ValidationError(f"{obj_id} is a {kind}, not an objective")
+            prog = coach.objective_progress(obj, coach.finished_sessions(tracker.practice_sessions()),
+                                            coach.finished_mashups(records, handle), now, user.get("created_at"))
+            full = {**obj, "progress": prog}
+            emit_agent(args, {"objective_id": obj_id, "title": obj["title"], "progress": prog},
+                       lambda _: coach.evidence_document(full))
+            return
+        raise training.ValidationError(f"unknown objective action {sub!r}")
+
+    # Read-only coach queries
+    store = shown.store(coach.load_store(cpath), handle)
+    fin_s = coach.finished_sessions(tracker.practice_sessions())
+    fin_m = coach.finished_mashups(records, handle)
+
+    if head == "summary":
+        data = coach.coaching_summary(store, handle, fin_s, fin_m, now, user.get("created_at"))
+        emit_agent(args, data, lambda _: coach.summary_document(data))
+    elif head == "history":
+        reviews = coach.list_reviews(store, handle, days=args.days, limit=args.limit, now=now,
+                                     theme=args.theme, problem=args.problem, mashup_id=args.mashup_id)
+        emit_agent(args, {"reviews": reviews}, lambda _: coach.reviews_document(reviews))
+    elif head == "show":
+        if len(tokens) != 2:
+            raise training.ValidationError("usage: gitgud coach show ID")
+        kind, item = coach.find_item(store, handle, tokens[1])
+        if kind == "objective":
+            item = {**item, "progress": coach.objective_progress(item, fin_s, fin_m, now, user.get("created_at"))}
+        emit_agent(args, {"kind": kind, kind: item}, lambda _: coach.item_document(kind, item))
+    elif head == "objectives":
+        status_filter = "all" if args.all_objectives else ("active" if args.active else ("proposed" if args.proposed else args.status))
+        objs = coach.list_objectives(store, handle, fin_s, fin_m, now, status=status_filter, due_only=args.due,
+                                     log_since=user.get("created_at"))
+        emit_agent(args, {"objectives": objs}, lambda _: coach.objectives_document(objs))
+    elif head == "patterns":
+        pats = coach.recurring_patterns(store, handle, limit=args.limit)
+        emit_agent(args, {"patterns": pats}, lambda _: coach.patterns_document(pats))
+    else:
+        raise training.ValidationError(f"unknown coach action {head!r}")
+
+
+def run_hint(args):
+    handle = args.handle.lower()
+    now = now_ts()
+    hpath = hints_file()
+    _, user, tracker, _, records, _ = load_offline_state(args)
+
+    if args.action == "track":
+        since = hints.start_tracking(hpath, handle, now)
+        emit_agent(args, {"tracking_since": since}, lambda _: [render.para(f"Hint tracking active since {training.date_label(since)}.")])
+        return
+    if args.action == "show":
+        store = hints.load_store(hpath)
+        found = next((h for h in hints.mine(store, handle)["hints"] if h["id"] == args.hint_id), None)
+        if not found:
+            raise training.NotFoundError(f"no hint {args.hint_id!r}")
+        pub = hints.public_hint(found, show_details=args.show_details, blind=(found["target"]["kind"] == "mashup"))
+        emit_agent(args, {"hint": pub}, lambda _: hints.hint_document(pub))
+        return
+    if args.action == "evaluate":
+        verdict = None if args.clear else ("helpful" if args.helpful else ("unhelpful" if args.unhelpful else "too_revealing"))
+        saved = hints.evaluate_hint(hpath, handle, args.hint_id, verdict, args.eval_note, now)
+        pub = hints.public_hint(saved, show_details=args.show_details, blind=(saved["target"]["kind"] == "mashup"))
+        emit_agent(args, {"hint": pub}, lambda _: hints.hint_document(pub))
+        return
+    if args.action == "confirm-independent":
+        if args.mashup_selector or args.session_id or args.problem:
+            target, meta = resolve_cli_target(args, user, tracker, records)
+        else:  # the active problem once its AC is synced, else the last solve: never one still open
+            active = next((s for s in map(tracker.live_session, tracker.data["sessions"])
+                           if s["id"] == (user.get("active") or {}).get("session_id") and s.get("solved_at")), None)
+            session = active or tracker.last_closed(("solved",))
+            if session is None:
+                raise training.NotFoundError("no solved problem to confirm (after an AC, run `gitgud done` first)")
+            target, meta = session_target(session), {"session": session}
+        if not solved_target(meta, tracker, handle):
+            raise training.ValidationError(f"can't confirm independent: there is no Accepted on {hints.where({'target': target})} "
+                                           "in the synced submissions (if there is one, run `gitgud done` or "
+                                           "`gitgud digest --refresh` first)")
+        saved, dup = hints.confirm_independent(hpath, handle, target, now, meta.get("session"), tracker.identify)
+        emit_agent(args, {"confirmation": saved, "duplicate": dup},
+                   lambda _: [render.para(f"Confirmed independent solve on {hints.where({'target': target})}.")])
+        return
+    if args.action == "record":
+        payload = read_json_input(args) or {}
+        if args.level is not None:
+            payload["level"] = args.level
+        if args.category and "category" not in payload:
+            payload["category"] = args.category
+        if args.text is not None:
+            payload["text"] = args.text
+        elif args.stdin:
+            payload["text"] = sys.stdin.read()
+        if args.idempotency_key:
+            payload["idempotency_key"] = args.idempotency_key
+        if args.code_snapshot:
+            payload["code_snapshot_id"] = args.code_snapshot
+        src = dict(payload.get("source") or {}) if isinstance(payload.get("source"), dict) else {}
+        if args.source_agent:
+            src["agent"] = args.source_agent
+        if args.source_model:
+            src["model"] = args.source_model
+        if src:
+            payload["source"] = src
+        if "target" not in payload:
+            payload["target"], meta = resolve_cli_target(args, user, tracker, records)
+        else:
+            payload["target"] = hints.parse_target(payload["target"])
+            meta = target_meta(payload["target"], user, tracker, records, handle)
+            if meta.get("session"):  # with its problem, which the hint has to name once the cache is gone
+                payload["target"] = session_target(meta["session"])
+        # Infer phase and elapsed_seconds cleanly when omitted
+        if args.phase:
+            payload["phase"] = args.phase
+            payload["phase_inferred"] = False
+        elif "phase" not in payload:
+            payload.update(phase=inferred_phase(meta, tracker, handle), phase_inferred=True)
+        if "elapsed_seconds" not in payload:
+            if "session" in meta and isinstance(meta["session"].get("started_at"), int):
+                payload["elapsed_seconds"] = max(0, now - meta["session"]["started_at"])
+            elif "report" in meta and meta["report"] and isinstance(meta["report"].get("started_at"), int):
+                payload["elapsed_seconds"] = max(0, now - meta["report"]["started_at"])
+        saved, dup = hints.record_hint(hpath, handle, payload, now)
+        artifacts.maybe_auto_snapshot(
+            data_dir(), handle, saved["target"], trigger="hint", phase=saved["phase"], now=now,
+            code_file=getattr(args, "code_file", None) if meta.get("active") else None, protected=protected_dirs(),
+            **code_owner(payload["target"], meta, tracker),
+        )
+        pub = hints.public_hint(saved, show_details=args.show_details, blind=(saved["target"]["kind"] == "mashup"))
+        emit_agent(args, {"hint": pub, "duplicate": dup}, lambda _: hints.hint_document(pub))
+        return
+
+    # list
+    store = hints.load_store(hpath)
+    mid = None
+    letter = None
+    if args.mashup_selector:
+        rec = digest.resolve_mashup(records, handle, args.mashup_selector, tracker)
+        mid = rec["manifest"]["id"]
+        letter = args.problem.upper() if args.problem else None
+    found = hints.find_hints(store, handle, mashup_id=mid, letter=letter, phase=args.phase, days=args.days, now=now)
+    if args.session_id and not args.mashup_selector:
+        found = hints.of_session(found, resolve_cli_target(args, user, tracker, records)[1]["session"], tracker.identify)
+    if args.problem and not args.mashup_selector:
+        try:
+            cid, index = parse_problem_ref(args.problem)
+        except argparse.ArgumentTypeError as error:
+            raise training.ValidationError(str(error)) from error
+        found = hints.for_problem(found, tracker.problem_by_code(cid, index), tracker.identify)
+    pub_list = [hints.public_hint(h, show_details=args.show_details, blind=(h["target"]["kind"] == "mashup")) for h in found]
+    assist = hints.assistance_stats(tracker.practice_sessions(), store, handle, tracker.identify)
+    emit_agent(args, {"hints": pub_list, "assistance": assist}, lambda _: hints.hints_document(pub_list, assist))
+
+
+def run_statement(args):
+    handle = args.handle.lower()
+    now = now_ts()
+    _, user, tracker, _, records, _ = load_offline_state(args)
+    hidden = hidden_statement(records, handle, args.show_details)
+
+    def report(key, saved, status, reason):
+        out = {"statement": artifacts.public_statement(saved, blind=hidden(key)), "status": status,
+               **({"reason": reason} if reason else {})}
+        emit_agent(args, out, lambda _: [render.para(f"Statement {key}: {status}{f' ({reason})' if reason else ''}.")])
+
+    if args.action == "list":
+        listing = artifacts.list_statements(cache_dir(), hidden)
+        emit_agent(args, {"statements": listing}, lambda _: artifacts.statements_document(listing))
+        return
+
+    if args.action == "import":
+        src = args.path or getattr(args, "statement_inbox", None)
+        if not src:
+            raise training.ValidationError("pass a captured file/directory or configure --statement-inbox")
+        p = Path(src).expanduser()
+        if p.is_dir():
+            res = artifacts.ingest_inbox(cache_dir(), p, now)
+            emit_agent(args, res, lambda _: [
+                render.para("Imported: " + ", ".join(f"{len(res[name])} {name}" for name in res) + "."),
+                *([render.items([f"{item.get('key') or item['file']}: {item['reason']}"
+                                 for item in res["skipped"] + res["invalid"]])] if res["skipped"] or res["invalid"] else [])])
+            return
+        if not p.is_file():
+            raise training.NotFoundError(f"no such file or directory: {p}")
+        capture = artifacts.parse_capture(p.read_text(encoding="utf-8"))
+        key = artifacts.capture_key(capture)
+        report(key, *artifacts.save_statement(cache_dir(), key, capture, "file", now))
+        return
+
+    if args.action == "save":
+        raw = None
+        method = "manual"
+        if args.source_file or args.path:
+            fp = Path(args.source_file or args.path).expanduser()
+            if not fp.is_file():
+                raise training.NotFoundError(f"no such file: {fp}")
+            raw = fp.read_text(encoding="utf-8")
+            method = "file"
+        elif args.clipboard:
+            raw = read_clipboard()
+            method = "clipboard"
+        elif args.stdin:
+            raw = sys.stdin.read()
+            method = "stdin"
+        else:
+            raise training.ValidationError("provide statement input via --file PATH, --stdin, or --clipboard")
+        # Accept either userscript JSON capture or plain Markdown text
+        stripped = raw.strip()
+        if stripped.startswith("{"):
+            capture = artifacts.parse_capture(stripped)
+        else:
+            capture = {"target": None, "title": args.title or "", "time_limit": "", "memory_limit": "",
+                       "statement_markdown": stripped, "input_spec": "", "output_spec": "",
+                       "samples": [], "notes_section": "", "warnings": [],
+                       "flags": {"has_images": False, "image_urls": [], "is_interactive": False, "incomplete": not bool(stripped)},
+                       "source_url": None, "captured_at": now}
+        if args.mashup_selector or args.problem or args.session_id or capture["target"] is None:
+            target, meta = resolve_cli_target(args, user, tracker, records)
+            if target["kind"] == "mashup":
+                key = artifacts.mashup_key(target["mashup_id"], target["letter"])
+            else:
+                prob = meta.get("problem") or target["problem"]  # the code that was typed, else the session's
+                key = artifacts.problem_key(prob["contestId"], prob["index"])
+        else:
+            key = artifacts.capture_key(capture)
+        report(key, *artifacts.save_statement(cache_dir(), key, capture, method, now))
+        return
+
+    # show
+    if getattr(args, "statement_inbox", None):
+        inbox = Path(args.statement_inbox).expanduser()
+        if inbox.is_dir():
+            artifacts.ingest_inbox(cache_dir(), inbox, now)
+    target, meta = resolve_cli_target(args, user, tracker, records)
+    blind = False
+    if target["kind"] == "mashup":
+        rec = meta["record"]
+        rep = meta.get("report")
+        finished = bool(rep and rep.get("finished"))
+        blind = not (finished and args.show_details)
+        orig = mashup.source_problems(rec, tracker.by_code).get(target["letter"]) if (finished and args.show_details) else None
+        stmt = artifacts.statement_for_mashup(cache_dir(), target["mashup_id"], target["letter"],
+                                              gym_id=rec.get("contest_id"), original=orig)
+    else:
+        stmt = next((found for p in (meta.get("problem"), target["problem"]) if p and (
+            found := artifacts.statement_for_problem(cache_dir(), p["contestId"], p["index"]))), None)
+    if stmt is None:
+        raise training.NotFoundError("no cached statement for this target; capture it with gitgud-statement.user.js or `gitgud statement save`")
+    pub = artifacts.public_statement(stmt, blind=blind, show_details=args.show_details)
+    emit_agent(args, {"statement": pub}, lambda _: artifacts.statement_document(pub))
+
+
+def run_code(args):
+    handle = args.handle.lower()
+    now = now_ts()
+    _, user, tracker, _, records, _ = load_offline_state(args)
+
+    def hide(target):
+        return hidden_letter(target, target_meta(target, user, tracker, records, handle), args.show_details)
+
+    if args.action == "list":
+        saved = artifacts.mine(artifacts.load_code_store(artifacts.code_path(data_dir())), handle)
+        links, snaps = list(saved["links"].values()), saved["snapshots"]
+        if args.mashup_selector or args.problem or args.session_id:
+            target, meta = resolve_cli_target(args, user, tracker, records)
+            belongs = code_owner(target, meta, tracker).get("belongs") or artifacts.same_target(target)
+            links, snaps = ([item for item in group if belongs(item["target"])] for group in (links, snaps))
+        links = [artifacts.public_link(link, hide(link["target"])) for link in links]
+        snaps = [artifacts.public_snapshot(snap, hide(snap["target"])) for snap in snaps]
+        emit_agent(args, {"links": links, "snapshots": snaps},
+                   lambda _: artifacts.links_document(links) + artifacts.snapshots_document(snaps))
+        return
+
+    if args.action == "show" and args.snapshot_id:
+        saved = artifacts.mine(artifacts.load_code_store(artifacts.code_path(data_dir())), handle)
+        snap = next((s for s in saved["snapshots"] if s["id"] == args.snapshot_id), None)
+        if not snap:
+            raise training.NotFoundError(f"no snapshot {args.snapshot_id!r}")
+        out = {**artifacts.public_snapshot(snap, hide(snap["target"])),
+               "text": artifacts.snapshot_text(data_dir(), snap["sha256"])}
+        emit_agent(args, {"snapshot": out}, lambda _: artifacts.snapshot_blocks(out, level=1))
+        return
+
+    target, meta = resolve_cli_target(args, user, tracker, records)
+    owner = code_owner(target, meta, tracker)
+    if args.action == "link":
+        link = artifacts.link_code(data_dir(), handle, target, args.path, now, protected=protected_dirs())
+        snap, _ = artifacts.snapshot_code(data_dir(), handle, target, args.path, now,
+                                          label="current", phase=args.phase, trigger="link", protected=protected_dirs())
+        link, snap = artifacts.public_link(link, hide(target)), artifacts.public_snapshot(snap, hide(target))
+        emit_agent(args, {"link": link, "snapshot": snap},
+                   lambda _: [render.para(f"Linked {link.get('path') or link['file']} (snapshot {snap['id']}).")])
+        return
+
+    if args.action == "snapshot":
+        file_path = args.path
+        if not file_path:
+            existing = artifacts.find_link(data_dir(), handle, target, owner.get("belongs"))
+            file_path = existing["path"] if existing else (getattr(args, "code_file", None) if meta.get("active") else None)
+        if not file_path:
+            raise training.NotFoundError("no file passed and none linked for this target; pass FILE or run `gitgud code link FILE`")
+        snap, dup = artifacts.snapshot_code(data_dir(), handle, target, file_path, now,
+                                            label=args.label, phase=args.phase, trigger="manual",
+                                            submission_id=args.submission_id, protected=protected_dirs())
+        snap = artifacts.public_snapshot(snap, hide(target))
+        emit_agent(args, {"snapshot": snap, "duplicate": dup},
+                   lambda _: [render.para(f"Snapshot {snap['id']} ({snap['label']}, {snap['submission_association']}).")])
+        return
+
+    # show
+    if target["kind"] == "mashup":
+        default_ok = bool(meta["report"] and not meta["report"].get("finished"))
+        stems = (f"{target['mashup_id']}/{target['letter']}", target["letter"])
+    else:
+        default_ok = bool(meta.get("active"))
+        stems = tuple(dict.fromkeys(f"{p['contestId']}{p['index']}" for p in (meta.get("problem"), target["problem"])
+                                    if p and "contestId" in p))
+    ctx = artifacts.code_context(
+        data_dir(), handle, target, code_dir=getattr(args, "code_dir", None),
+        code_file=getattr(args, "code_file", None), stems=stems, default_ok=default_ok,
+        blind=hide(target), protected=protected_dirs(), **owner,
+    )
+    if ctx["current"] is None and not ctx["snapshots"]:
+        raise training.NotFoundError(ctx.get("unavailable") or "no code found for this target")
+    emit_agent(args, ctx, lambda _: artifacts.code_document(ctx))
+
+
+def run_skill(args):
+    targets = [t.strip() for t in args.target.split(",") if t.strip()] if args.target else None
+    if args.action == "snippet":
+        text = skill.snippet()
+        if args.format == "json":
+            print(json.dumps({"snippet": text}, indent=2, ensure_ascii=False))
+        else:
+            print(text)
+        return
+    if args.action == "status":
+        data = skill.status(targets=targets, custom_dir=args.custom_dir)
+        emit_agent(args, data, lambda _: skill.status_document(data))
+        return
+    if args.action == "install":
+        data = skill.install(targets=targets, custom_dir=args.custom_dir, copy=args.copy, force=args.force)
+        emit_agent(args, data, lambda _: skill.install_document(data))
+        if data["conflicts"]:
+            raise training.ValidationError("one or more targets had conflicts and were not overwritten; see the reasons above")
+        return
+    data = skill.uninstall(targets=targets, custom_dir=args.custom_dir, force=args.force)
+    emit_agent(args, data, lambda _: skill.uninstall_document(data))
+
+
 def run_offline(args):
-    """Config needs only its own file. Notes use the caches as the last run saved them."""
+    """Offline commands: config, skill, note, notes, digest, coach, hint, statement, code."""
     if args.command == "config":
         run_config(args)
         return
-    user = load_json(USER_CACHE).get(args.handle.lower(), {})
+    if args.command == "skill":
+        run_skill(args)
+        return
+    if args.command == "digest":
+        run_digest(args)
+        return
+    if args.command == "coach":
+        run_coach(args)
+        return
+    if args.command == "hint":
+        run_hint(args)
+        return
+    if args.command == "statement":
+        run_statement(args)
+        return
+    if args.command == "code":
+        run_code(args)
+        return
+    user = load_cache()[0].get(args.handle.lower(), {})
     store, notebook = open_notebook(args.handle)
     if args.command == "note":
         add_note(args, user.get("active"), store, notebook)
@@ -1213,7 +2314,8 @@ def run_offline(args):
     contest_by_id = index_contests(catalog.get("contests", []))
     tracker = training.Tracker(user.get("training", {}), catalog.get("problemset", {}).get("problems", []), contest_by_id,
                                lambda p: problem_identity(p, contest_by_id), now_ts())
-    found = notes.attempts(notebook, tracker, args.days)
+    hint_store = hints.load_store(hints_file())
+    found = notes.attempts(notebook, tracker, args.days, hints=hints.mine(hint_store, args.handle)["hints"])
     if args.format == "csv":
         notes.print_csv(found, args.max_break, args.show_details, args.show_topics)
     else:
@@ -1229,8 +2331,14 @@ def add_note(args, active, store, notebook):
         return
     text, confidence = note_text(args)
     if text:
-        print(notebook.add(active, text, confidence, now_ts()))
-        training.save_json(NOTES_FILE, store)
+        with training.file_lock(NOTES_FILE):
+            store, notebook = open_notebook(args.handle)
+            print(notebook.add(active, text, confidence, now_ts()))
+            training.save_json(NOTES_FILE, store)
+        artifacts.maybe_auto_snapshot(
+            data_dir(), args.handle, {"kind": "session", "session_id": active["session_id"], "problem": active},
+            trigger="note", phase="solving", now=now_ts(), protected=protected_dirs(),
+        )
 
 
 def note_text(args):
@@ -1252,6 +2360,9 @@ def main(argv=None):
     args = parse_args(argv)
     try:
         run(args)
+    except training.GitgudError as error:  # the exit code tells agents what kind of failure it was
+        print(f"gitgud: {error}", file=sys.stderr)
+        sys.exit(error.exit_code)
     except (requests.RequestException, RuntimeError, OSError, ValueError) as error:
         sys.exit(f"gitgud: {error}")
 

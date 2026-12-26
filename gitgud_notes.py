@@ -23,6 +23,7 @@ import sys
 from collections import Counter
 from datetime import datetime, timezone
 
+from gitgud_hints import HINT_MARKS, hint_label, of_session, phase_in
 from gitgud_render import Span, fields, heading, items, para, table, title
 from gitgud_training import DAY, date_label, duration_label, problem_url, session_label
 
@@ -48,6 +49,8 @@ STATUS_LABELS = {"solved": "solved", "given_up": "given up", "replaced": "skippe
 # Timing statistics: (Markdown header, attempt field, terminal header).
 TIMING_COLUMNS = (("Core idea", "idea_minute", "Core idea"), ("First submission", "first_submission_minute", "First sub."),
                   ("AC", "ac_minute", "AC"), ("Idea to first submission", "idea_to_submission_minutes", "Idea to sub."))
+# Postmortem hint grades: "h1+ h2!" (see parse_hint_grades).
+HINT_GRADE = re.compile(r"h?(\d+)\s*([-+!?])", re.IGNORECASE)
 SKIP = object()  # what ask_valid returns when a question is skipped with Enter
 
 
@@ -222,9 +225,25 @@ def note_line(number, note, core):
     return f"  {number}. [{', '.join(details)}] {note['text']}{' (core idea)' if number == core else ''}"
 
 
-def ask_postmortem(session, entry):
+def parse_hint_grades(raw, hints):
+    """{hint id: verdict or None} from "h1+ h2-" (+ helpful, - unhelpful, ! too revealing, ? clears)."""
+    if HINT_GRADE.sub("", raw).replace(",", " ").strip():
+        raise ValueError("Write hint numbers followed by + (helpful), - (unhelpful), ! (too revealing) or ?, e.g. h1+ h2!.")
+    grades = {}
+    for number, mark in HINT_GRADE.findall(raw):
+        if not 1 <= int(number) <= len(hints):
+            raise ValueError(f"There is no hint {number}: the hints are numbered 1 to {len(hints)}.")
+        grades[hints[int(number) - 1]["id"]] = HINT_MARKS[mark]
+    return grades
+
+
+def ask_postmortem(session, entry, hints=(), confirm_independent=False):
     """Ask the postmortem questions on a solved or given-up session (`entry`: its notes entry or
-    None); returns the answers given, for Notebook.record_postmortem.
+    None); returns the answers given, for Notebook.record_postmortem. `hints` are the help recorded
+    on it (gitgud_hints): they are listed, and the user may grade them ("hint_grades"), apart from
+    the conjectures, whose calibration they never touch. When `confirm_independent` is True (only
+    for solved sessions with hint tracking active and zero solving hints), offers one optional
+    Enter-to-skip confirmation that the solve was independent.
 
     Enter skips a question and keeps any earlier answer, so running `gitgud done` again edits
     the postmortem; "-" clears an answer. Times are never asked for: the notes and submissions
@@ -239,8 +258,17 @@ def ask_postmortem(session, entry):
         print(note_line(number, note, core))
     if not notes:
         print("  No notes on this attempt.")
+    for number, hint in enumerate(hints, 1):
+        verdict = f", {hint['evaluation'].replace('_', ' ')}" if hint.get("evaluation") else ""
+        print(f"  h{number}. [{minutes_label((hint.get('elapsed_seconds') or 0) // 60)}, L{hint['level']} "
+              f"{hint['category']}, {hint['phase'].replace('_', ' ')}{verdict}] {hint['text']}")
     answers = {}
     try:
+        if hints:
+            answer = ask_valid("Were the hints helpful? (e.g. h1+ h2!; + helpful, - unhelpful, ! too revealing, "
+                               "? clears, Enter to skip) ", lambda raw: parse_hint_grades(raw, hints))
+            if answer is not SKIP:
+                answers["hint_grades"] = answer
         if solved and notes:
             hint = "number, Enter to skip" if core is None else f"number, Enter keeps {core}, - clears it"
             answer = ask_valid(f"Which note first contained the core idea of your solution? ({hint}) ",
@@ -264,6 +292,12 @@ def ask_postmortem(session, entry):
                            lambda raw: None if raw == "-" else clean(raw))
         if answer is not SKIP:
             answers[field] = answer
+        if confirm_independent and solved and not any(h.get("phase") == "solving" for h in hints):
+            answer = ask_valid("Confirm solved independently without external assistance? (y to confirm, Enter to skip) ",
+                               lambda raw: raw.lower() in ("y", "yes") if raw.lower() in ("y", "yes", "n", "no")
+                               else (_ for _ in ()).throw(ValueError("Answer y to confirm or press Enter to skip.")))
+            if answer is True:
+                answers["confirm_independent"] = True
     except (EOFError, KeyboardInterrupt):
         print()
     return answers
@@ -273,7 +307,7 @@ def ask_postmortem(session, entry):
 # The report counts whole minutes since the suggestion (breaks included), and every interval is
 # the difference of two such minute marks, so its numbers always agree with the timeline.
 
-def describe(session_id, entry, session, submissions, now):
+def describe(session_id, entry, session, submissions, now, hints=()):
     """An attempt as the report shows it: the entry's notes and answers, plus what the cached
     session (None if the caches no longer have it) and its submissions say. "...minute" values
     are whole minutes since the suggestion, "...minutes" are intervals; None when unknown or
@@ -316,6 +350,10 @@ def describe(session_id, entry, session, submissions, now):
     ending = {"given_up": "gave up", "replaced": "skipped"}.get(status)
     if ending and "ended_at" in session:
         timeline.append({"at": session["ended_at"], "minute": minute(session["ended_at"]), "type": ending})
+    # Help received sits on the timeline, but apart from the notes: it never enters their calibration.
+    timeline += [{"at": h["created_at"], "minute": minute(h["created_at"]), "type": "hint", "id": h["id"],
+                  "level": h["level"], "category": h["category"], "phase": phase_in(h, session), "text": h["text"],
+                  "evaluation": h.get("evaluation")} for h in hints]
     timeline.sort(key=lambda row: row["at"])  # stable: a note comes before a submission in the same second
 
     if "ended_at" in session:
@@ -324,7 +362,7 @@ def describe(session_id, entry, session, submissions, now):
         last_at = now if status == "active" else max([started] + [note["at"] for note in notes])
     return {
         "id": session_id, "problem": problem, "status": status, "started_at": started, "last_at": last_at,
-        "notes": notes, "timeline": timeline, "core_note": core if core_note else None,
+        "notes": notes, "hints": list(hints), "timeline": timeline, "core_note": core if core_note else None,
         "open_minutes": open_minutes, "spent_minutes": spent_minutes,
         "away_minutes": (max(0, open_minutes - spent_minutes)
                          if open_minutes is not None and spent_minutes is not None else None),
@@ -345,18 +383,30 @@ def verdict_label(verdict):
     return SHORT_VERDICTS.get(verdict, verdict.replace("_", " ").lower())
 
 
-def attempts(notebook, tracker, window_days=0):
-    """Every attempt with notes or postmortem answers, oldest first (see describe). With
+def attempts(notebook, tracker, window_days=0, hints=()):
+    """Every attempt with notes, postmortem answers or recorded hints, oldest first (see describe). With
     `window_days`, only those that ended (or are still open) within the last `window_days` days."""
     sessions = {s["id"]: s for s in tracker.data["sessions"]}
     by_problem = tracker.submissions_by_problem()
+    helped = {}
+    for h in hints:  # the caches may no longer have the session, so its hints say what they can about it
+        if h["target"]["kind"] == "session":
+            helped.setdefault(h["target"]["session_id"], []).append(h)
+    helped.update({sid: given for sid, s in sessions.items() if hints and (given := of_session(hints, s, tracker.identify))})
     found = []
-    for session_id, entry in notebook.sessions.items():
-        if not entry.get("notes") and not any(entry.get(f) is not None for f in ("core_note", "lesson", "blocker")):
-            continue
+    for session_id in dict.fromkeys([*notebook.sessions, *helped]):
+        session_hints = helped.get(session_id, [])
         session = sessions.get(session_id)
+        entry = notebook.sessions[session_id] if session_id in notebook.sessions else {
+            "problem": next((h["target"]["problem"] for h in session_hints if h["target"].get("problem")), None),
+            "started_at": min(h["created_at"] - (h.get("elapsed_seconds") or 0) for h in session_hints)}
+        if not session and not entry.get("problem"):
+            continue  # nothing says what was practiced; `gitgud hint list` still has the hints
+        if (not entry.get("notes") and not session_hints
+                and not any(entry.get(f) is not None for f in ("core_note", "lesson", "blocker"))):
+            continue
         submissions = tracker.session_submissions(session, by_problem) if session else []
-        attempt = describe(session_id, entry, session, submissions, tracker.now)
+        attempt = describe(session_id, entry, session, submissions, tracker.now, session_hints)
         attempt["problem"] = tracker.enrich(attempt["problem"])
         if not window_days or attempt["last_at"] >= tracker.now - window_days * DAY:
             found.append(attempt)
@@ -510,6 +560,13 @@ def timeline_table(a, terminal):
                 thought = "First submission, accepted" if first else "Accepted"
             first = False
             event, words = Span(verdict, verdict_style(verdict)), Span(thought.lower(), "dim")
+        elif row["type"] == "hint":
+            label = hint_label(row) + ("" if row["phase"] == "solving" else f", {row['phase'].replace('_', ' ')}")
+            graded_as = (row["evaluation"] or "").replace("_", " ")  # about the help, not a conjecture's verdict
+            thought = row["text"] + (f" [{graded_as}]" if graded_as else "")
+            words = thought
+            thought = f"{label}: {thought}"
+            event = Span(label, "warn")
         else:  # how the attempt ended: "gave up" or "skipped"
             thought, words = row["type"].capitalize(), ""
             event = Span(thought, "bad" if row["type"] == "gave up" else "dim")
@@ -572,7 +629,8 @@ def document(found, now, window_days, max_break_minutes, show_details=False, sho
               (("show-details", "ratings", show_details), ("show-topics", "tags", show_topics)) if not shown]
     if hidden:
         explained.append(["No spoilers: ", *hidden[0], *(part for h in hidden[1:] for part in ["; ", *h]), "."])
-    doc += [para(f"Exported {date_label(now)}: {plural(len(found), 'attempt')} with notes or a postmortem ({scope})."),
+    kinds = "notes, a postmortem or hints" if any(a["hints"] for a in found) else "notes or a postmortem"
+    doc += [para(f"Exported {date_label(now)}: {plural(len(found), 'attempt')} with {kinds} ({scope})."),
             items(explained, style="dim")]
     doc += summary_blocks(found, max_break_minutes, show_details, terminal) + [heading("Attempts")]
     for a in found:

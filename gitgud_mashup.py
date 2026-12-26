@@ -15,7 +15,7 @@ from pathlib import Path
 from string import ascii_uppercase
 
 from gitgud_render import table
-from gitgud_training import PENDING, date_label, key, save_json
+from gitgud_training import PENDING, date_label, file_lock, key, merge_changes, save_json
 
 CREATOR = "https://codeforces.com/mashup/new"
 FRAGMENT = "#gitgud="
@@ -392,24 +392,39 @@ class History:
 
     def __init__(self, path):
         self.path = Path(path)
+        self.records = self.read()
+        self.base = json.dumps(self.records)  # what this process started from: see save()
+
+    def read(self):
+        """The records on disk; [] only if the file doesn't exist. Unreadable data raises: these are
+        selections and results that can't be rebuilt, so they are never overwritten."""
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if data["version"] != 1 or not isinstance(data["mashups"], list):
                 raise ValueError
-            self.records = data["mashups"]
-            for item in self.records:
+            for item in data["mashups"]:
                 validate_manifest(item["manifest"])
                 if (not isinstance(item["handles"], list) or not isinstance(item["reports"], dict)
                         or not isinstance(item["created_at"], int) or not isinstance(item["preset"], str)
                         or item["contest_id"] is not None and type(item["contest_id"]) is not int):
                     raise TypeError
+            return data["mashups"]
         except FileNotFoundError:
-            self.records = []
+            return []
         except (KeyError, TypeError, ValueError) as error:
-            raise RuntimeError(f"can't read mashups in {path}. Fix or move the file before continuing.") from error
+            raise RuntimeError(f"can't read mashups in {self.path}. Fix or move the file before continuing.") from error
 
     def save(self):
-        save_json(self.path, {"version": 1, "mashups": self.records})
+        """Write only what this process changed, over what the file says now: another gitgud may have
+        attached, synced or generated a mashup since this one read it (see training.merge_changes).
+        Callers hold on to their records, so those stay the same objects in memory."""
+        with file_lock(self.path):
+            base = json.loads(self.base)
+            disk = self.read() if self.path.exists() else base
+            save_json(self.path, {"version": 1, "mashups": merge_changes(base, self.records, disk)})
+            known = {r["manifest"]["id"] for r in self.records}
+            self.records.extend(r for r in disk if r["manifest"]["id"] not in known)
+            self.base = json.dumps(self.records)
 
     def for_handle(self, handle):
         return [r for r in self.records if handle.lower() in r["handles"]]

@@ -1,3 +1,4 @@
+import copy
 import random
 import tempfile
 import unittest
@@ -493,6 +494,38 @@ class VirtualTests(unittest.TestCase):
                 self.assertEqual(len(reports), 1)
         self.assertEqual(len(tracker.data["virtual_reports"]), 1)
         self.assertEqual(sum(c.args[0] == "contest.standings" for c in api.call_args_list), 1)
+
+class MergeTests(unittest.TestCase):
+    """merge_changes: what a run saves when another gitgud saved the same file meanwhile."""
+
+    def test_only_what_this_process_changed_is_applied(self):
+        base = {"tester": {"active": {"session_id": "a", "index": "A"}, "suggestions": [{"index": "A"}],
+                           "training": {"sessions": [{"id": "a", "status": "active"}], "submissions": {}}},
+                "other": {"last_checked": 1}}
+        mine, disk = copy.deepcopy(base), copy.deepcopy(base)
+        mine["tester"]["training"]["submissions"]["1"] = {"id": 1, "verdict": "OK"}
+        mine["tester"]["suggestions"].append({"index": "B"})
+        disk["tester"]["active"] = None
+        disk["tester"]["training"]["sessions"][0]["status"] = "given_up"
+        disk["tester"]["training"]["sessions"].append({"id": "b", "status": "logged"})
+        disk["tester"]["suggestions"].append({"index": "C"})
+        disk["other"]["last_checked"] = 2
+        merged = training.merge_changes(base, mine, disk)
+        self.assertIsNone(merged["tester"]["active"])
+        self.assertEqual([(s["id"], s["status"]) for s in merged["tester"]["training"]["sessions"]],
+                         [("a", "given_up"), ("b", "logged")])
+        self.assertEqual(merged["tester"]["training"]["submissions"], {"1": {"id": 1, "verdict": "OK"}})
+        self.assertEqual([s["index"] for s in merged["tester"]["suggestions"]], ["A", "C", "B"])
+        self.assertEqual(merged["other"]["last_checked"], 2)
+
+    def test_deletions_conflicts_and_different_records(self):
+        merge = training.merge_changes
+        self.assertEqual(merge({"a": 1, "b": 2}, {"b": 2}, {"a": 1, "b": 3}), {"b": 3}, "a deleted here, b changed there")
+        self.assertEqual(merge({"a": 1}, {"a": 2}, {"a": 3}), {"a": 2}, "a real conflict: this process wins")
+        mine, disk = {"active": {"session_id": "x"}}, {"active": {"session_id": "y", "chosen": True}}
+        self.assertEqual(merge({"active": None}, mine, disk), mine, "two problems are never blended into one")
+        older, newer = {"synced_at": 5, "score": 1}, {"synced_at": 9, "score": 3}
+        self.assertEqual(merge({}, {"r": older}, {"r": newer}), {"r": newer}, "the newer sync of a report stays")
 
 
 if __name__ == "__main__":

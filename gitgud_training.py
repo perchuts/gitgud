@@ -13,11 +13,17 @@ import random
 import statistics
 import tempfile
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
 from gitgud_render import Span, fields, heading, para, table, title
+
+try:
+    import fcntl
+except ImportError:  # not POSIX: writes stay atomic, but concurrent writers are not serialized
+    fcntl = None
 
 DAY = 86400
 PENDING = {None, "TESTING", "SUBMITTED"}
@@ -72,6 +78,99 @@ TOPICS_SHOWN = 10      # `gitgud topics` lists this many topics, weakest first
 STATUS_LABELS = {"active": "active", "solved": "solved", "given_up": "given up", "replaced": "skipped",
                  "already_solved": "already solved", "logged": "logged"}
 STATUS_STYLES = {"active": "warn", "solved": "good", "given_up": "bad", "replaced": "dim", "already_solved": "dim"}
+
+
+class GitgudError(RuntimeError):
+    """An expected failure with an exit code agents can rely on: 1 = other, 2 = invalid arguments or
+    input, 3 = nothing matches or the data isn't available locally, 4 = Codeforces API / key problem.
+    Subclasses RuntimeError, so code that already catches that keeps working."""
+    exit_code = 1
+
+
+class ValidationError(GitgudError):
+    exit_code = 2
+
+
+class NotFoundError(GitgudError):
+    exit_code = 3
+
+
+class ApiError(GitgudError):
+    exit_code = 4
+
+
+@contextmanager
+def file_lock(path):
+    """Serialize writers of one durable file across processes (an advisory lock on a sibling file),
+    so two agents saving at the same time never lose each other's records."""
+    if fcntl is None:
+        yield
+        return
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(f".{path.name}.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def update_json_file(path, load, mutate):
+    """Read-modify-write a durable JSON file under file_lock: `load(path)` must raise on an
+    unreadable file (never start over from an empty store), `mutate(data)` changes it in place and
+    returns the result of the call. The file is written atomically, and only when it changed."""
+    with file_lock(path):
+        data = load(path)
+        before = json.dumps(data, sort_keys=True)
+        result = mutate(data)
+        if json.dumps(data, sort_keys=True) != before:
+            save_json(path, data)
+        return result
+
+
+MISSING = object()  # a key one side of merge_changes doesn't have
+
+
+def record_id(item):
+    """What tells two saved records apart: a mashup's manifest ID, a session's (or submission's) ID, or
+    the session of an active problem. None for anything else."""
+    if not isinstance(item, dict):
+        return None
+    manifest = item.get("manifest")
+    return manifest.get("id") if isinstance(manifest, dict) else item.get("id", item.get("session_id"))
+
+
+def merge_changes(base, mine, disk):
+    """What to save when the file changed while this process worked on its own copy: `base` is what it
+    read, `mine` what it made of it, `disk` what the file says now. Only what this process changed is
+    applied to `disk`, so a run that waited on the network or on the user can't undo what another
+    terminal saved meanwhile. If both changed the same value, this process wins.
+
+    Records are never blended: two different ones (say, two active problems) are taken whole, and of
+    two syncs of the same mashup report the newer one stays.
+    """
+    if mine == base:
+        return disk
+    if disk == base:
+        return mine
+    if isinstance(mine, dict) and isinstance(disk, dict):
+        if record_id(mine) != record_id(disk):
+            return mine
+        if mine.get("synced_at") != disk.get("synced_at"):
+            return max(mine, disk, key=lambda report: report.get("synced_at") or 0)
+        base = base if isinstance(base, dict) else {}
+        merged = {name: merge_changes(*(side.get(name, MISSING) for side in (base, mine, disk)))
+                  for name in [*disk, *(name for name in mine if name not in disk)]}
+        return {name: value for name, value in merged.items() if value is not MISSING}
+    if isinstance(mine, list) and isinstance(disk, list):
+        base = base if isinstance(base, list) else []
+        by_id = [{record_id(item): item for item in side} for side in (base, mine, disk)]
+        if all(None not in ids and len(ids) == len(side) for ids, side in zip(by_id, (base, mine, disk))):
+            return list(merge_changes(*by_id).values())
+        if mine[:len(base)] == base == disk[:len(base)]:  # a log both only added to, like the suggestions
+            return disk + mine[len(base):]
+    return mine
 
 
 def save_json(path, data):
@@ -220,6 +319,21 @@ class Tracker:
                 result[field] = catalog[field]
         return result
 
+    def problem_by_code(self, contest_id, index):
+        """What is known about a problem from its code: the catalog's entry, else (the catalog lists a
+        shared task under one division only) the problem as a session or a submission has it."""
+        code = f"{contest_id}:{index}"
+        if code in self.by_code:
+            return self.by_code[code]
+        met = (item["problem"] for item in [*self.data["sessions"], *self.submissions.values()])
+        return next((p for p in met if key(p) == code), {"contestId": contest_id, "index": index})
+
+    def sessions_on(self, problem):
+        """Every session on a problem, whichever division's code it was picked under, oldest first."""
+        identity = self.identify(problem)
+        return sorted((s for s in self.data["sessions"] if self.identify(s["problem"]) == identity),
+                      key=lambda s: s["started_at"])
+
     def observe(self, submissions):
         for submission in submissions:
             p = submission.get("problem", {})
@@ -302,6 +416,13 @@ class Tracker:
         return sorted((s for s in by_problem.get(self.identify(session["problem"]), [])
                        if session["started_at"] <= s["creationTimeSeconds"] <= end),
                       key=lambda s: (s["creationTimeSeconds"], s.get("id", 0)))
+
+    def live_session(self, session):
+        """A copy of an active session with what the synced submissions say by now (attempts, first
+        submission, AC). Only update_active stores that, and read-only commands never call it."""
+        if session["status"] != "active":
+            return session
+        return {**session, **attempt_summary(self.session_submissions(session))}
 
     def update_active(self, active, already_solved=False, close_as=None):
         """Refresh the active problem's session from synced submissions; close it when solved,
@@ -421,8 +542,10 @@ class Tracker:
         attempted = self.mashup_attempts()
         return [s for s in sessions if s["status"] != "logged" or self.identify(s["problem"]) not in attempted]
 
-    def stats_document(self, window_days=0, show_details=False, terminal=False):
-        """`gitgud stats` as a gitgud_render document. Ratings only with show_details (no spoilers)."""
+    def stats_document(self, window_days=0, show_details=False, terminal=False, assistance=None):
+        """`gitgud stats` as a gitgud_render document. Ratings only with show_details (no spoilers).
+        `assistance` (gitgud_hints.assistance_stats) adds how many solves were independent, assisted
+        or of unknown assistance; it never changes --smart."""
         sessions = self.practice_sessions()
         if window_days:
             sessions = [s for s in sessions if s.get("ended_at", self.now) >= self.now - window_days * DAY]
@@ -448,6 +571,12 @@ class Tracker:
         if felt:
             facts.append(("Felt", " · ".join(f"{feeling} {felt[feeling]}" for feeling in FEELINGS)
                           + f" ({sum(felt.values())} of {plural_solves(len(completed))} reported)"))
+        if assistance and assistance["tracking_since"] is not None and assistance["total_solved"]:
+            parts = [f"{assistance['independent']} confirmed independent",
+                     f"{assistance['no_recorded_assistance']} no recorded assistance",
+                     f"{assistance['assisted']} assisted",
+                     f"{assistance['unknown']} unknown"]
+            facts.append(("Assistance", " · ".join(parts) + f" (tracked since {date_label(assistance['tracking_since'])})"))
         doc.append(fields(facts))
         rows = [[label, *(duration_label(f(values)) for f in (statistics.median, statistics.mean, min)), solves]
                 for label, values, solves in (("You reported", reported, f"{len(reported)} of {len(times)}"),

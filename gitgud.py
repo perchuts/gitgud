@@ -55,6 +55,9 @@ DIVS_CHOICES = ("1", "2", "3", "4", *ROUND_KINDS)
 # Fields written by earlier versions; everything they held is now derived from submissions.
 OBSOLETE_USER_FIELDS = ("solved", "solved_problems", "solved_scan_complete", "stats", "updated_at")
 OBSOLETE_TRAINING_FIELDS = ("calls", "first_used_at", "last_used_at", "history_complete")
+# Raise it when Tracker.observe stores a new field: the next sync then reads the full history once,
+# so that older submissions get it too. 2 = passedTestCount.
+SUBMISSION_FORMAT = 2
 
 _last_api_request_at = None
 
@@ -203,17 +206,26 @@ def round_categories(name):
     return {str(d) for d in divisions}
 
 
-def problem_identity(p, contest_by_id):
-    """Identify a problem so the Div. 1 and Div. 2 copies of a shared task compare equal.
+def index_contests(contests):
+    """{id: contest}, with "parallel" set on contests that start in the same second as another one:
+    the divisions of a round, or an official contest and its rated mirror. See problem_identity."""
+    starts = Counter(c.get("startTimeSeconds") for c in contests)
+    return {c["id"]: {**c, "parallel": True} if c.get("startTimeSeconds") and starts[c["startTimeSeconds"]] > 1 else c
+            for c in contests}
 
-    Shared tasks have the same title in rounds that start at the same time and whose
-    names differ only in the division label. Reused titles in other rounds stay distinct.
+
+def problem_identity(p, contest_by_id):
+    """Identify a problem so the copies of a shared task in parallel contests compare equal.
+
+    Copies have the same title in contests that start in the same second. The contest names don't
+    matter: a Technocup or VK Cup round and its mirrors are named differently. Reused titles in other
+    rounds stay distinct. A contest that ran alone has no copies, and some of them (the ABBYY Cups)
+    give several problems the same title, so there the code decides (only VK Cup 1275E1-E3 slip
+    through). `contest_by_id` comes from index_contests().
     """
     contest = contest_by_id.get(p["contestId"], {})
-    name = contest.get("name", "").casefold()
-    if p.get("name") and contest.get("startTimeSeconds") and DIVISION.search(name):
-        return ("round", DIVISION.sub("div", name), contest["startTimeSeconds"], p["name"],
-                p.get("type", "PROGRAMMING"))
+    if p.get("name") and contest.get("parallel"):
+        return ("round", contest["startTimeSeconds"], p["name"], p.get("type", "PROGRAMMING"))
     return ("key", problem_key(p))
 
 
@@ -760,9 +772,11 @@ def sync_tracker(args, handle, cache, problemset, contest_by_id, records):
     if args.refresh_solved_cache:
         user["last_checked"] = 0
         tracker.data["submissions"].clear()
-    if not user.get("last_checked"):
+    since = user.get("last_checked", 0) if user.get("submission_format") == SUBMISSION_FORMAT else 0
+    if not since:
         progress("reading your full submission history (only needed once)", verbose)
-    user["last_checked"] = sync_submissions(handle, user.get("last_checked", 0), tracker.observe, verbose)
+    user["last_checked"] = sync_submissions(handle, since, tracker.observe, verbose)
+    user["submission_format"] = SUBMISSION_FORMAT
     tracker.now = now_ts()
     mashup.apply_history(tracker, records, handle)
     return user, tracker
@@ -772,7 +786,7 @@ def sync_tracker(args, handle, cache, problemset, contest_by_id, records):
 
 def generate_mashup(args, history):
     problemset, contests = load_catalog(not args.no_progress, refresh=args.refresh_catalog)
-    contest_by_id = {c["id"]: c for c in contests}
+    contest_by_id = index_contests(contests)
     cache = load_json(USER_CACHE)
     notebooks = notes.load_store(NOTES_FILE)
     seen, touched = set(), Counter()
@@ -797,7 +811,7 @@ def import_mashup(path, handle, history):
     with open(path, encoding="utf-8") as source:
         manifest = mashup.decode_manifest(source.read(mashup.MAX_MANIFEST_BYTES + 1))
     cached = load_json(CATALOG_CACHE)
-    contests = {c["id"]: c for c in cached.get("contests", [])}
+    contests = index_contests(cached.get("contests", []))
     problemset = cached.get("problemset", {})
     wanted = {training.key(p): p["letter"] for p in manifest["problems"]}
     originals, identities = {}, set()
@@ -873,7 +887,7 @@ def mashup_practice(args, history, sync):
     problemset, contests = cached.get("problemset") or {"problems": []}, cached.get("contests", [])
     cache = load_json(USER_CACHE)
     records = history.for_handle(args.handle)
-    contest_by_id = {c["id"]: c for c in contests}
+    contest_by_id = index_contests(contests)
     user = load_user(cache, args.handle)
     tracker = training.Tracker(user["training"], problemset["problems"], contest_by_id,
                                lambda p: problem_identity(p, contest_by_id), now_ts())
@@ -882,7 +896,7 @@ def mashup_practice(args, history, sync):
         return tracker
     if not cached.get("problemset") or not contests or args.refresh_catalog:
         problemset, contests = load_catalog(not args.no_progress, refresh=args.refresh_catalog)
-    _, tracker = sync_tracker(args, args.handle, cache, problemset, {c["id"]: c for c in contests}, records)
+    _, tracker = sync_tracker(args, args.handle, cache, problemset, index_contests(contests), records)
     training.save_json(USER_CACHE, cache)
     return tracker
 
@@ -1006,7 +1020,7 @@ def run(args):
     command = args.command
 
     problemset, contests = load_catalog(verbose, refresh=args.refresh_catalog)
-    contest_by_id = {c["id"]: c for c in contests}
+    contest_by_id = index_contests(contests)
 
     cache = load_json(USER_CACHE)
     records = history.for_handle(args.handle)
@@ -1195,8 +1209,9 @@ def run_offline(args):
     if args.command == "note":
         add_note(args, user.get("active"), store, notebook)
         return
-    contest_by_id = {c["id"]: c for c in load_json(CATALOG_CACHE).get("contests", [])}
-    tracker = training.Tracker(user.get("training", {}), [], contest_by_id,
+    catalog = load_json(CATALOG_CACHE)
+    contest_by_id = index_contests(catalog.get("contests", []))
+    tracker = training.Tracker(user.get("training", {}), catalog.get("problemset", {}).get("problems", []), contest_by_id,
                                lambda p: problem_identity(p, contest_by_id), now_ts())
     found = notes.attempts(notebook, tracker, args.days)
     if args.format == "csv":

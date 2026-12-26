@@ -25,12 +25,12 @@ def make_submission(identifier, elapsed, verdict="OK", p=None, mode="VIRTUAL", s
 
 
 def make_tracker():
-    contests = {
-        100: {"id": 100, "name": "Codeforces Round 100 (Div. 1)", "startTimeSeconds": START - 100000,
-              "durationSeconds": 7200, "type": "CF", "phase": "FINISHED"},
-        101: {"id": 101, "name": "Codeforces Round 100 (Div. 2)", "startTimeSeconds": START - 100000,
-              "durationSeconds": 7200, "type": "CF", "phase": "FINISHED"},
-    }
+    contests = gitgud.index_contests([
+        {"id": 100, "name": "Codeforces Round 100 (Div. 1)", "startTimeSeconds": START - 100000,
+         "durationSeconds": 7200, "type": "CF", "phase": "FINISHED"},
+        {"id": 101, "name": "Codeforces Round 100 (Div. 2)", "startTimeSeconds": START - 100000,
+         "durationSeconds": 7200, "type": "CF", "phase": "FINISHED"},
+    ])
     return training.Tracker({}, [make_problem(), make_problem("B"), make_problem("C")],
                             contests, lambda p: gitgud.problem_identity(p, contests), START + 10000)
 
@@ -184,6 +184,50 @@ class PracticeTests(unittest.TestCase):
         self.assertEqual(first, tracker.choose(candidates, 2, profile, []))
         self.assertEqual(len({p["index"] for p in first}), 2)
 
+    def test_smart_profile_counts_a_lone_failure_above_the_usual_rating(self):
+        tracker = make_tracker()
+        tracker.now = START + 100 * 3600
+        for i, (tag, rating, close_as) in enumerate((("math", 2200, None), ("dp", 2200, None), ("flows", 2400, "given_up"))):
+            p = make_problem(tag, [tag], rating)
+            if not close_as:
+                tracker.observe([make_submission(i, 600, p=p, mode="PRACTICE")])
+            tracker.update_active({**p, "picked_at": START}, close_as=close_as)
+        profile = tracker.topic_profile(2000, 2500)
+        self.assertGreater(profile["flows"]["priority"], .75, "nothing else is rated 2400, but it did go worse")
+        self.assertLess(profile["math"]["priority"], training.NEUTRAL_PRIORITY)
+        # With nothing to compare it with, a failure says nothing about its topic.
+        self.assertEqual(tracker.topic_profile(2400, 2500)["flows"]["priority"], training.NEUTRAL_PRIORITY)
+
+    def test_rating_average_weighs_similar_ratings_and_leaves_one_sample_out(self):
+        average = training.RatingAverage([(2000, 0.0, 6.0), (2300, 1.0, 1.0), (2400, 1.0, 1.0)])
+        self.assertAlmostEqual(average.at(2300, 9), (1.5 + 2 * .25) / (1.5 + 2))
+        self.assertAlmostEqual(average.at(2300, 9, (1.0, 1.0)), (.5 + 2 / 7) / (.5 + 2))
+        self.assertAlmostEqual(average.at(3000, 9), .25, msg="nothing near: the overall average")
+        self.assertEqual(training.RatingAverage([(2000, 1.0, .3)]).at(2000, 9, (1.0, .3)), 9)
+
+    def test_skips_count_against_a_topic_only_after_a_wrong_submission(self):
+        tracker = make_tracker()
+        tracker.observe([make_submission(1, 600, p=make_problem("M", ["math"]), mode="PRACTICE"),
+                         make_submission(2, 700, "WRONG_ANSWER", make_problem("T", ["trees"]), mode="PRACTICE")])
+        tracker.update_active({**make_problem("M", ["math"]), "picked_at": START})
+        for index, tag in (("T", "trees"), ("G", "games")):
+            tracker.update_active({**make_problem(index, [tag]), "picked_at": START}, close_as="replaced")
+        profile = tracker.topic_profile(2200, 2400)
+        self.assertEqual(set(profile), {"math", "trees"})
+        self.assertGreater(profile["trees"]["priority"], training.NEUTRAL_PRIORITY)
+        text = render.markdown(tracker.stats_document())
+        self.assertIn("(1 solved, 0 given up, 2 skipped", text)
+        self.assertIn("- Completion rate: 100% of solved and given-up sessions", text)
+
+    def test_problem_started_before_it_was_rated_and_tagged_gets_both_from_the_catalog(self):
+        tracker = make_tracker()
+        new = {k: v for k, v in make_problem().items() if k != "rating"}
+        tracker.catalog = {}  # the round has just ended
+        tracker.update_active({**new, "tags": [], "picked_at": START}, close_as="given_up")
+        self.assertEqual(tracker.topic_profile(2200, 2400), {})
+        tracker.catalog = make_tracker().catalog
+        self.assertEqual(set(tracker.topic_profile(2200, 2400)), {"graphs"})
+
     def test_smart_profile_counts_slow_reported_solves_and_treats_unreported_as_average(self):
         tracker = make_tracker()
         tracker.now = START + 100 * 3600
@@ -320,6 +364,44 @@ class VirtualTests(unittest.TestCase):
         self.assertEqual(report["score"], 960)
         report = self.report([make_submission(1, 60, "WRONG_ANSWER"), make_submission(2, 600)])
         self.assertEqual(report["score"], 910)
+
+    def test_extended_rounds_decay_like_the_last_full_half_hour(self):
+        # Official results: 1726A (2h15m), 1740A (2h45m) and 2150A (3h15m) lose 2, 1.6 and 4/3 points a minute.
+        for minutes, left in ((135, 494), (165, 496), (195, 496), (120, 494), (150, 496)):
+            with self.subTest(minutes=minutes):
+                self.assertEqual(virtual.cf_score(500, 183, 0, minutes * 60), left)
+        self.assertEqual(virtual.cf_score(500, 0, 0, 600), 500, "shorter than half an hour")
+
+    def test_failures_on_the_first_test_are_free(self):
+        first, second = ({**make_submission(i, 60 * i, "WRONG_ANSWER"), "passedTestCount": passed}
+                         for i, passed in ((1, 0), (2, 3)))
+        self.assertEqual(self.report([first, make_submission(3, 600)])["score"], 960)
+        self.assertEqual(self.report([first, second, make_submission(3, 600)])["score"], 910)
+        self.assertEqual(self.report([first, make_submission(3, 600)], "ICPC")["penalty"], 10)
+        self.assertEqual(self.report([first, second, make_submission(3, 600)], "ICPC")["penalty"], 30)
+        tracker = make_tracker()
+        tracker.observe([first])
+        self.assertEqual(tracker.data["submissions"]["1"]["passedTestCount"], 0, "the cache keeps it")
+
+    def test_icpc_rejection_penalty_is_the_one_official_results_confirm(self):
+        for minutes, confirmed in ((10, True), (20, True), (15, False)):
+            with self.subTest(minutes=minutes):
+                standings, changes = make_standings("ICPC")
+                for r in standings["rows"]:
+                    solved = next(p for p in r["problemResults"] if p["points"])
+                    solved["rejectedAttemptCount"] = 1
+                    r["penalty"] += minutes
+                submissions = [make_submission(1, 60, "WRONG_ANSWER"), make_submission(2, 600)]
+                report = virtual.analyze_virtual(make_tracker(), 100, START, submissions, standings, changes, "tester")
+                self.assertEqual(report["scoring_validated"], confirmed)
+                if confirmed:
+                    self.assertEqual((report["penalty"], report["rank"]), (10 + minutes, 21))
+
+    def test_recent_level_counts_one_round_in_the_singular(self):
+        report = self.report([make_submission(1, 600)])
+        for count, text in ((1, "median of 1 rated round,"), (2, "median of 2 rated rounds,")):
+            baseline = {"recent_performances": [{"rating": 2000, "bound": "~"}] * count}
+            self.assertIn(text, render.markdown(virtual.report_document(report, baseline)))
 
     def test_cf_resubmission_uses_last_accepted_and_icpc_uses_first(self):
         submissions = [make_submission(1, 600), make_submission(2, 1200)]

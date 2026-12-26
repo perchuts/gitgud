@@ -31,6 +31,8 @@ LEGACY_PRESETS = {
     "full": (180, [(1500, 1800), (1800, 2100), (2000, 2300), (2200, 2600),
                    (2400, 2800), (2700, 3200)]),
 }
+# "(Easy Version)", "(Hard Version)", "(Version 2)" at the end of a title.
+VERSION_LABEL = re.compile(r"\s*\([^()]*\bversion\b[^()]*\)\s*$", re.IGNORECASE)
 PREFERRED_ROUND_WEIGHT = 3  # Div. 1 and combined rounds, before the topic overlap discount
 ACTIONS = ("generate", "list", "status", "open", "export", "import", "manual", "attach",
            "note", "report", "resubmit")
@@ -174,16 +176,48 @@ def source_problems(record, catalog):
             for p in record["manifest"]["problems"]}
 
 
+def task_label(index):
+    """F1 and F2 are versions of one task: F."""
+    return index.rstrip("0123456789") or index
+
+
+def task_keys(p, identify):
+    """What tells that two problems are the same task to someone solving blind: the copies in other
+    divisions, and the easy and hard versions, which give each other away. Problems that share any
+    key are the same task. Versions are F1 and F2 (whatever their titles) or, in newer rounds,
+    separate letters with the same title apart from the version label. The raw code still matches
+    when an old cache lacks the title."""
+    keys = {identify(p), ("key", key(p)), ("task", p["contestId"], task_label(p["index"]))}
+    title, versions = VERSION_LABEL.subn("", p.get("name") or "")
+    return keys | {("title", p["contestId"], title.casefold())} if versions else keys
+
+
+def group_tasks(problems, identify):
+    """{problem code: task}, with one task for all problems linked by their task_keys()."""
+    tasks = {}  # key -> task
+    for p in problems:
+        keys = task_keys(p, identify)
+        linked = {tasks[k] for k in keys if k in tasks}
+        task = min(linked, default=key(p))
+        if len(linked) > 1:  # this problem joins tasks that looked separate so far
+            tasks = {k: task if other in linked else other for k, other in tasks.items()}
+        tasks.update(dict.fromkeys(keys, task))
+    return {key(p): tasks["key", key(p)] for p in problems}
+
+
 def exposure(user, tracker, records, notebook=None):
-    """Include attempts even without a verdict, skipped suggestions, and all reserved letters.
-    A raw code also rules out a problem if an old cache lacks its title."""
+    """Include attempts even without a verdict, skipped suggestions, and all reserved letters."""
     seen, touched = set(), set()
+
+    def task(p):
+        """The catalog lists a shared task under one division only, and its versions with it."""
+        listed = tracker.catalog.get(tracker.identify(p), p)
+        return task_keys(p, tracker.identify) | task_keys(listed, tracker.identify)
 
     def mark(p):
         if p and "contestId" in p and "index" in p:
             p = tracker.by_code.get(key(p), p)
-            seen.add(tracker.identify(p))
-            seen.add(("key", key(p)))
+            seen.update(task(p))
             touched.add(p["contestId"])
 
     for s in tracker.submissions.values():
@@ -199,30 +233,30 @@ def exposure(user, tracker, records, notebook=None):
     for record in records:
         for p in source_problems(record, tracker.by_code).values():
             mark(p)
-            reserved.update((tracker.identify(p), ("key", key(p))))
+            reserved.update(task(p))
     # A submission in Div. 2 can touch a Div. 1 round even when the catalog lists only Div. 1.
     for p in tracker.by_code.values():
-        if tracker.identify(p) in seen or ("key", key(p)) in seen:
+        if has_problem(p, seen, tracker.identify):
             touched.add(p["contestId"])
     return seen, touched, reserved
 
 
-def has_problem(problem, identities, identify):
-    return ("key", key(problem)) in identities or identify(problem) in identities
+def has_problem(problem, tasks, identify):
+    return not tasks.isdisjoint(task_keys(problem, identify))
 
 
 def can_fill(pools, used):
     """Bipartite matching avoids stranding a narrower slot when rating bands overlap.
-    A shared Div. 1/2 identity has capacity one, even when both codes are in the catalog."""
+    A task has capacity one, even when both divisions or several versions are in the catalog."""
     assigned = {}
 
     def place(slot, visited):
-        for identity in pools[slot]:
-            if identity in used or identity in visited:
+        for task in pools[slot]:
+            if task in used or task in visited:
                 continue
-            visited.add(identity)
-            if identity not in assigned or place(assigned[identity], visited):
-                assigned[identity] = slot
+            visited.add(task)
+            if task not in assigned or place(assigned[task], visited):
+                assigned[task] = slot
                 return True
         return False
 
@@ -232,18 +266,20 @@ def can_fill(pools, used):
 def select(candidates, ranges, identify, categories, seen, touched, seed):
     """Choose in letter order, keeping only choices that admit a complete contest.
 
-    Prefer already exposed rounds, then fresh sources within the mashup. A weighted random
-    order favors Div. 1 / combined rounds and new topics without hard-filtering either.
+    Prefer already exposed rounds, then fresh sources within the mashup, then the rounds that
+    most participants know. A weighted random order favors Div. 1 / combined rounds and new topics
+    without hard-filtering either. Each task enters it once, however many copies or versions fit.
     """
     rng = random.Random(seed)
     pools = [{} for _ in ranges]
-    for p in sorted(candidates, key=key):
-        if (p.get("type", "PROGRAMMING") != "PROGRAMMING" or not ORIGINAL_INDEX.fullmatch(p["index"])
-                or has_problem(p, seen, identify)):
-            continue
+    eligible = [p for p in sorted(candidates, key=key)
+                if p.get("type", "PROGRAMMING") == "PROGRAMMING" and ORIGINAL_INDEX.fullmatch(p["index"])
+                and not has_problem(p, seen, identify)]
+    tasks = group_tasks(eligible, identify)
+    for p in eligible:
         for pool, (low, high) in zip(pools, ranges):
             if low <= p["rating"] <= high:
-                pool.setdefault(identify(p), {})[key(p)] = p
+                pool.setdefault(tasks[key(p)], {})[key(p)] = p
     if not can_fill(pools, set()):
         raise RuntimeError("not enough distinct unseen problems for every slot. "
                            "Try wider year/division filters or another preset.")
@@ -253,27 +289,37 @@ def select(candidates, ranges, identify, categories, seen, touched, seed):
         preferred = []
         for pool in pools:
             tier = {}
-            for identity, codes in pool.items():
+            for task, codes in pool.items():
                 exposed = {code: p for code, p in codes.items() if touched[p["contestId"]]}
                 if exposed:
-                    tier[identity] = exposed
+                    tier[task] = exposed
             preferred.append(tier)
         if can_fill(preferred, set()):
             pools = preferred
     selected, used, sources, topics = [], set(), set(), Counter()
 
+    def preferred_round(p):
+        return bool(categories(p["contest"]) & {"1", "combined"})
+
+    def representative(codes):
+        """One problem per task. Between divisions, the better known round, then Div. 1, whose
+        entrants the benchmark needs. Between versions of one round, any."""
+        ranked = {code: (-touched[p["contestId"]], not preferred_round(p)) for code, p in codes.items()}
+        best = min(ranked.values())
+        return codes[rng.choice([code for code, rank in ranked.items() if rank == best])]
+
     def priority(p):
-        divisions = categories(p["contest"])
-        weight = PREFERRED_ROUND_WEIGHT if divisions & {"1", "combined"} else 1
+        weight = PREFERRED_ROUND_WEIGHT if preferred_round(p) else 1
         overlap = sum(topics[t] for t in p.get("tags", []))
-        return (-touched[p["contestId"]], p["contestId"] in sources, rng.expovariate(weight / (1 + overlap)))
+        known = touched[p["contestId"]]
+        return (not known, p["contestId"] in sources, -known, rng.expovariate(weight / (1 + overlap)))
 
     for i, pool in enumerate(pools):
-        choices = [p for identity, codes in pool.items() if identity not in used for p in codes.values()]
+        choices = [representative(codes) for task, codes in pool.items() if task not in used]
         for p in sorted(choices, key=priority):
-            identity = identify(p)
-            if can_fill(pools[i + 1:], used | {identity}):
-                used.add(identity)
+            task = tasks[key(p)]
+            if can_fill(pools[i + 1:], used | {task}):
+                used.add(task)
                 sources.add(p["contestId"])
                 topics.update(p.get("tags", []))
                 selected.append(p)

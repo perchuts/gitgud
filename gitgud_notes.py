@@ -357,6 +357,7 @@ def attempts(notebook, tracker, window_days=0):
         session = sessions.get(session_id)
         submissions = tracker.session_submissions(session, by_problem) if session else []
         attempt = describe(session_id, entry, session, submissions, tracker.now)
+        attempt["problem"] = tracker.enrich(attempt["problem"])
         if not window_days or attempt["last_at"] >= tracker.now - window_days * DAY:
             found.append(attempt)
     return sorted(found, key=lambda a: a["started_at"])

@@ -942,8 +942,8 @@ gitgud.main()
         slower, faster, missed = "▓" * 16, "█" * 16, "░" * 8
         self.assertIn(f"| A | 5:00 | 15:00 | 100% | 100% | {slower}{missed} | 2/3 (67%) |", output)
         # C was solved at 15:00, but only 10:00 after A: a tie with one of the two solvers. Whoever
-        # didn't solve it is behind, so "everyone" is kinder than "solvers".
-        self.assertIn(f"| C | 10:00 | 15:00 | 50% | 67% | {slower}{missed} | 2/3 (67%) |", output)
+        # didn't solve it is behind, so "everyone" is kinder than "solvers". The bar's ▓ is "Faster".
+        self.assertIn(f"| C | 10:00 | 15:00 | 50% | 67% | {'█' * 8}{'▓' * 8}{missed} | 2/3 (67%) |", output)
         self.assertIn(f"| D | unsolved | 15:00 | — | — | {faster}{missed} | 2/3 (67%) |", output)
         self.assertNotIn("by rating", output, "nearby ranges with under four people say nothing")
         self.assertNotIn("First try", output)
@@ -975,7 +975,7 @@ gitgud.main()
                                           for r in rows]}
         output = self.run_mashup("report", "--benchmark")
         self.assertIn(f"| A | 5:00 | 25:00 | 100% | 100% | {'▓' * 24} | 5/5 (100%) |", output)
-        self.assertIn(f"| C | 10:00 | 25:00 | 75% | 75% | {'▓' * 24} | 5/5 (100%) |", output)
+        self.assertIn(f"| C | 10:00 | 25:00 | 75% | 75% | {'█' * 6}{'▓' * 18} | 5/5 (100%) |", output)
         self.assertIn(f"| B | unsolved | 25:00 | — | — | {'█' * 24} | 5/5 (100%) |", output)
         self.assertIn("| C | — | — | 75% | — |", output, "only the target range has enough people")
         self.assertIn("| B | — | — | 100% solved | — |", output)
@@ -991,7 +991,7 @@ gitgud.main()
             for args, code in (([], "94"), (["--bar-color", "magenta"], "95"), (["--bar-color", "#FF8800"], "38;2;255;136;0")):
                 colored = self.cli("mashup", "report", "--benchmark", *args, terminal=True)
                 self.assertIn(f"\x1b[{code}m{'▓' * 24}\x1b[0m", colored)
-                self.assertIn(f"\x1b[{code}m█\x1b[0m\x1b[2m faster than you", colored, "the legend matches")
+                self.assertIn(f"\x1b[{code}m█\x1b[0m\x1b[2m as fast as you or faster", colored, "the legend matches")
             self.assertIn(f"  {'▓' * 24}  5/5", self.cli("mashup", "report", "--benchmark", "--bar-color", "none", terminal=True))
             self.save_catalog()
             gitgud.CONFIG_FILE.write_text("--handle Tester --no-progress\n--bar-color ff8800\n")
@@ -1001,7 +1001,7 @@ gitgud.main()
                 self.run_mashup("report", "--bar-color", wrong)
         with patch.dict(os.environ, {"COLUMNS": "80", "NO_COLOR": "1"}):
             shown = self.cli("mashup", "report", "--benchmark", terminal=True)
-        self.assertRegex(shown, r"\n  C +10:00 +25:00 +75% +75% +▓{24} +5/5 \(100%\)\n")
+        self.assertRegex(shown, r"\n  C +10:00 +25:00 +75% +75% +█{6}▓{18} +5/5 \(100%\)\n")
         self.assertTrue(all(len(line) <= 80 for line in shown.splitlines()), shown)
 
     def test_missing_historical_results_do_not_damage_or_disclose_the_report(self):
@@ -1038,7 +1038,7 @@ gitgud.main()
         self.assertIn("| B | unsolved | — | — | — |  | unrated round |", output)
         self.assertIn("| Problem | 1900–2099 | 2100–2299 | 2300–2499 | 2500–2699 |", output)
         self.assertIn("| A | 83% | — | — | — |", output)
-        self.assertIn("| A | 5:30–8:30 | 4/4 | 0.0 | 1 | 1 |", output)
+        self.assertIn("| A* | 5:30–8:30 | 4/4 | 0.0 | 1 | 1 |", output)
 
     def test_comparison_hides_problems_still_to_be_solved_until_an_upsolve_or_show_details(self):
         record = self.prepare_native()
@@ -1110,6 +1110,57 @@ gitgud.main()
         sampled = Counter(choose(1, Counter(), seed)[0]["contestId"] for seed in range(200))
         self.assertGreater(sampled[510], 2 * sampled[511])
         self.assertGreater(sampled[511], 0)
+        # Two participants know round 510, one knows 512: use both before repeating one, and neither
+        # before a round nobody has seen (511).
+        candidates.append({**problem(512, "A"), "contest": "Div. 1"})
+        for seed in range(10):
+            chosen = [p["contestId"] for p in choose(3, Counter({510: 2, 512: 1}), seed)]
+            self.assertEqual(chosen, [510, 512, 510])
+
+    def test_a_shared_task_enters_the_draw_once_under_its_div1_code(self):
+        contests = gitgud.index_contests([contest(501, "1", 9, ROUND), contest(801, "2", 9, ROUND), contest(502, "1")])
+        candidates = [{**p, "contest": contests[p["contestId"]]["name"]}
+                      for p in (problem(501, "A", name="Shared"), problem(801, "C", name="Shared"), problem(502, "B"))]
+        def choose(touched, seed):
+            return mashup.select(candidates, [(1700, 1700)], lambda p: gitgud.problem_identity(p, contests),
+                                 gitgud.round_categories, set(), touched, seed)[0]["contestId"]
+        sampled = Counter(choose(Counter(), seed) for seed in range(400))
+        self.assertEqual(set(sampled), {501, 502})
+        self.assertAlmostEqual(sampled[501], 200, delta=45)
+        self.assertEqual(choose(Counter({801: 1}), 1), 801, "a known round still comes first")
+
+    def test_versions_of_a_task_never_meet_in_a_mashup_or_follow_one_another(self):
+        for (a, b), (easy, hard) in ((("F1", "F2"), ("Magic - 1", "Magic - 2")),
+                                     (("B", "D"), ("Flip (Easy Version)", "Flip (Hard Version)"))):
+            with self.subTest(a):
+                self.contests = [contest(501), contest(502), contest(801, "2", 501, ROUND + 501)]
+                self.problems = [problem(501, a, name=easy), problem(501, b, name=hard)]
+                self.save_catalog()
+                two = ["--define-preset", "two:15:1700-1700,1700-1700", "--preset", "two", "--no-open"]
+                one = ["--define-preset", "one:15:1700-1700", "--preset", "one", "--no-open"]
+                with self.assertRaisesRegex(SystemExit, "not enough distinct"):
+                    self.run_mashup(*two)
+                # Solving the easy version, even as the Div. 2 copy, spoils the hard one.
+                self.histories["tester"] = [submission(1, problem(801, "G", name=easy))]
+                with self.assertRaisesRegex(SystemExit, "not enough distinct"):
+                    self.run_mashup(*one)
+                # A version reserved for a mashup also keeps the other out of individual picks.
+                self.histories["tester"] = []
+                gitgud.USER_CACHE.unlink()
+                self.problems.append(problem(502, "A"))
+                self.save_catalog()
+                self.run_mashup(*two)
+                self.assertEqual({p["contestId"] for p in self.latest()["manifest"]["problems"]}, {501, 502})
+                self.assertIn("No unsolved", self.cli("--min-rating", "1700"))
+                self.path.unlink()
+                gitgud.USER_CACHE.unlink()
+
+    def test_tasks_linked_by_a_later_version_are_merged(self):
+        a, b, c = (problem(501, index, name=name) for index, name in
+                   (("C1", "Old title"), ("E", "New (Hard Version)"), ("C2", "New (Easy Version)")))
+        tasks = mashup.group_tasks([a, b, c, problem(502, "C1", name="Old title")], training.key)
+        self.assertEqual(len(set(tasks.values())), 2)
+        self.assertEqual(tasks["501:C1"], tasks["501:E"])
 
 
 if __name__ == "__main__":

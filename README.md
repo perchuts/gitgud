@@ -189,7 +189,8 @@ virtual contests over the last 180 days (`--training-window DAYS`, `0` = all), w
 results weighted more.
 
 - Unsolved attempts and give-ups count most.
-- Wrong submissions before an AC count a little.
+- Wrong submissions before an AC count a little. So does a skipped problem you had submitted to; other
+  skips don't count.
 - So do slow solves: the time you reported with `gitgud done` counts more the closer it gets to 3 hours.
 - Solves you reported as `hard` count against the topic, and `easy` ones in its favor.
 
@@ -431,7 +432,8 @@ Run `gitgud mashup --profile sprint`. An explicit `--duration` overrides the pre
 
 gitgud excludes every known submission, even a wrong or pending one, plus recorded practice
 sessions, suggestions and earlier mashups. A reserved problem stays out of later automatic
-picks even if you never submit to it. Shared Div. 1/2 tasks count once. A seed reproduces
+picks even if you never submit to it. Shared Div. 1/2 tasks count once, and so do the easy and hard
+versions of a task: a mashup never has both, or one whose other version you have seen. A seed reproduces
 the **selection** given the same catalog, filters and exposure history. Generating again
 changes that history. Use `gitgud mashup open` to recover exactly the same selection.
 
@@ -551,9 +553,9 @@ appear once you upsolve them, or with `--show-details`, as D does here:
   *everyone* in the range, with those who didn't solve it behind you. Read them together: slower
   than most solvers is still a good result when few solved it. A long row of dots in the bar
   means that **Ahead** comes mostly from people who never submitted: stuck, or only out of time.
-- The **bar** is the whole range: `█` faster than you, `▓` slower, `░` tried and failed, `·`
-  never submitted. If you didn't
-  solve the problem, every solver counts as faster. Change its color with `--bar-color`, for example
+- The **bar** is the whole range: `█` as fast as you or faster, `▓` slower, `░` tried and failed,
+  `·` never submitted. If you didn't solve the problem, every solver counts as faster.
+  Change its color with `--bar-color`, for example
   `--bar-color ff8800` in your config.
 - **\*** marks a round nobody in your range entered officially, such as a Div. 2 round for 2300+. It
   uses the closest range below that did. Unrated rounds have no ratings to compare with.
@@ -623,7 +625,8 @@ print Markdown, to keep or paste. Choose either with `--format terminal` or `--f
 | `gitgud stats` | Practice sessions, completion rate, difficulty feedback and solve times |
 | `gitgud solved` | All Codeforces solves by year, month and rating, counting shared problems once |
 
-Both accept `--days N`. Stats separate reported work from time open **including breaks**.
+Both accept `--days N`. Stats separate reported work from time open **including breaks**. The
+completion rate compares solved and given-up sessions; skips are only listed.
 
 Totals combine [profiles](#profiles). Each recent session shows its profile.
 To filter attempts with notes by profile, export `gitgud notes --format csv`.
@@ -647,7 +650,8 @@ don't count. It then ranks you among the official participants and inverts the E
 expected-rank formula. This is an approximation, not Codeforces' official performance. It is
 only shown when the result can be trusted:
 
-- the contest is solo, public, and uses standard CF or ICPC scoring,
+- the contest is solo, public, and its official results confirm the CF or ICPC scoring gitgud uses
+  (failures on the first test are free, as on Codeforces),
 - at least 20 rated participants are in the field,
 - the virtual has finished and nothing is still being judged.
 
@@ -746,8 +750,8 @@ Those now fail with a message naming the command that replaced them.
 - **Data** comes from the [Codeforces API](https://codeforces.com/apiHelp). Public practice works
   without credentials. Only private mashup results and discovery use signed requests. API
   requests are spaced at least 2 seconds apart.
-- **Shared Div. 1/Div. 2 problems** are matched by identical title in rounds with the same
-  start time and the same name apart from the division label.
+- **Shared Div. 1/Div. 2 problems**, and those of mirrors such as Technocup rounds, are matched by
+  identical title in contests with the same start time.
 
 ## Tests
 

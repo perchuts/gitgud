@@ -182,20 +182,22 @@ class GitgudTests(unittest.TestCase):
         self.assertIn("1700A", output)
         self.assertNotIn("1693C", output)
 
-    def test_round_identity_requires_name_and_start_and_full_problem_title(self):
-        for changed_field, changed_value in (
-            ("name", "Codeforces Round 999 (Div. 2)"),
-            ("startTimeSeconds", ROUND_START + 60),
+    def test_round_identity_requires_the_same_start_and_full_problem_title(self):
+        for changed_field, changed_value, same in (
+            ("name", "Technocup 2022 - Elimination Round 2", True),  # the official round of a mirror
+            ("startTimeSeconds", ROUND_START + 60, False),
         ):
             with self.subTest(field=changed_field):
                 contests = copy.deepcopy(self.contests)
                 contests[1][changed_field] = changed_value
-                lookup = {c["id"]: c for c in contests}
-                self.assertNotEqual(
-                    gitgud.problem_identity(problem(1693, "C"), lookup),
-                    gitgud.problem_identity(problem(1694, "E"), lookup),
-                )
-        lookup = {c["id"]: c for c in self.contests}
+                lookup = gitgud.index_contests(contests)
+                self.assertEqual(
+                    gitgud.problem_identity(problem(1693, "C"), lookup)
+                    == gitgud.problem_identity(problem(1694, "E"), lookup), same)
+        lookup = gitgud.index_contests(self.contests)
+        # 1700 ran alone: there, equal titles are subproblems (C1 and C2 of the ABBYY Cups).
+        self.assertNotEqual(gitgud.problem_identity(problem(1700, "C1"), lookup),
+                            gitgud.problem_identity(problem(1700, "C2"), lookup))
         self.assertNotEqual(
             gitgud.problem_identity(problem(1693, "C", "Task (Easy Version)"), lookup),
             gitgud.problem_identity(problem(1694, "E", "Task (Hard Version)"), lookup),
@@ -425,6 +427,18 @@ class GitgudTests(unittest.TestCase):
             output = self.run_cli("solved", "--days", "1")
         self.assertIn("Solved problems (last 1 days): 1", output)
         self.assertIsNone(self.user()["active"], "reports must not pick a problem")
+
+    def test_history_is_read_again_once_when_stored_submissions_lack_a_new_field(self):
+        old, new = (submission(self.problems[i], ROUND_START + 100 * i, "WRONG_ANSWER", i) for i in (1, 2))
+        self.save_user(last_checked=ROUND_START + 200, training={"submissions": {"1": old, "2": new}})
+        self.submissions = [{**new, "passedTestCount": 4}, {**old, "passedTestCount": 0}]
+        with patch.object(gitgud, "SUBMISSION_PAGE_SIZE", 1):
+            self.run_cli("stats")
+            stored = self.user()["training"]["submissions"]
+            self.assertEqual([stored[i]["passedTestCount"] for i in "12"], [0, 4])
+            self.api.reset_mock()
+            self.run_cli("stats")
+        self.assertEqual(self.api.call_count, 1, "incremental again")
 
     def test_old_cache_fields_are_dropped_and_suggestions_kept(self):
         suggestion = {"picked_at": ROUND_START, "contestId": 1700, "index": "A", "name": "Another task"}
@@ -893,6 +907,20 @@ class GitgudTests(unittest.TestCase):
         self.assertEqual([(row["problem"], row["status"], row["rating"]) for row in rows],
                          [("1693C", "active", "2300")])
         self.assertEqual(json.loads(rows[0]["checkpoints"])[0]["text"], "idea")
+
+    def test_notes_show_a_rating_published_after_the_problem_was_started(self):
+        rated = self.problems[0]
+        self.problems[0] = {k: v for k, v in rated.items() if k != "rating"}
+        self.save_catalog()
+        self.run_cli("start", "1693C")
+        self.run_cli("note", "maybe greedy")
+        self.assertIn("(unrated)", self.run_cli("notes", "--show-details"))
+        self.problems[0] = {**rated, "tags": ["games"]}
+        self.save_catalog()
+        output = self.run_cli("notes", "--show-details", "--show-topics")
+        self.assertIn("(2300)", output)
+        self.assertIn("games", output)
+        self.assertNotIn("2300", self.run_cli("notes"))
 
     def test_an_unreadable_notes_file_is_reported_and_never_overwritten(self):
         self.start_active()

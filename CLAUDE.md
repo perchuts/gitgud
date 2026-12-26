@@ -68,7 +68,9 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   falls back to the stale copy.
 - `solved_cache.json`: per handle (lowercased): `last_checked` (newest submission time seen,
   drives incremental sync), `active` (current problem + `picked_at`, `session_id`),
-  `suggestions` (recent picks), `training` = Tracker data: `submissions` (by id, trimmed fields),
+  `suggestions` (recent picks), `submission_format` (see `SUBMISSION_FORMAT`: raise it when
+  `Tracker.observe` stores a new field, and the next sync reads the full history once),
+  `training` = Tracker data: `submissions` (by id, trimmed fields),
   `sessions` (optional `profile` = the config profile that picked it, also on `active` and
   `suggestions`; optional `chosen: true` = set with `gitgud start`, also on `active`; optional `spent_seconds` = user-reported working time and `felt` = easy/ok/hard,
   both from `gitgud done` / `gitgud give-up TIME` / `gitgud log`),
@@ -94,13 +96,19 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   `--show-topics` (or `gitgud topics`, which exists to show them). New output must respect these flags.
   The comparison in a finished `mashup report` shows how many people solved each problem, but only for
   problems solved in the contest or upsolved; `--show-details` shows the others (`hidden` in `benchmark`).
-- **Problem identity**: Div.1/Div.2 copies of a shared task are the same problem
-  (`problem_identity`: same title, same start time, round names equal apart from the division
-  label). Use `tracker.identify` / `identify(p)` for every "is this the same problem" check,
-  never raw `contestId:index`.
+- **Problem identity**: copies of a shared task in parallel contests (Div.1/Div.2, or an official
+  round and its mirror) are the same problem (`problem_identity`: same title, same start time,
+  whatever the contest names). Only contests that `index_contests` marks `parallel` can have copies:
+  a contest that ran alone may give several subproblems the same title. The real catalog lists a
+  shared task once, nearly always under Div. 1. Use `tracker.identify` / `identify(p)` for every
+  "is this the same problem" check, never raw `contestId:index`.
 - Prefer touched contests unless `--no-preserve-unseen`. Every automatic pick excludes reserved
   mashup problems. Mashup generation also excludes all attempts and recorded exposure for
-  every participant. Preserve slot order. Keep browser and Python manifest checks in sync.
+  every participant, and there a task is one thing whatever its division or version (`task_keys`:
+  F1/F2, or the same title with "(Easy Version)"): it enters the draw once, never appears twice, and
+  one seen or reserved version rules out the others. Individual picks may offer F2 after F1. A round
+  known to any participant comes before a fresh one, then unused sources, then the best known round.
+  Preserve slot order. Keep browser and Python manifest checks in sync.
 - Mashups never close individual sessions. The public cache retains raw submissions. After sync
   `apply_history` builds `tracker.submissions` in original problem coordinates, merging private
   submissions by ID. Native attempts feed --smart, never the public VC performance estimator.
@@ -109,8 +117,8 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   Only `mashup report` reads original standings and rating changes for mashups, once the result is final
   and unless `--no-benchmark` (`--offline`: only saved rounds; an explicit `--benchmark` insists). It compares
   times only as time since the solver's own previous AC (`since_previous_ac`, same rule for the user and
-  the entrants), never as accumulated contest time. Speed among solvers is never shown alone: the
-  share of everyone (non-solvers count as behind), the bar and the solve count go with it. The
+  the entrants), never as accumulated contest time. A tie is not "Faster", so the bar puts it in `█`.
+  Speed among solvers is never shown alone: the share of everyone (non-solvers count as behind), the bar and the solve count go with it. The
   bar keeps those who never submitted apart, since they can inflate that share. If nobody in
   the target range entered officially, `reachable_interval` moves down and the report says so (`*`).
 - `mashup report` stays short: no explanations beyond the benchmark's legend (they live in README.md),
@@ -165,10 +173,16 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   don't call it "wall clock"), and `spent_seconds` = the user's own estimate via `gitgud done TIME`
   (applies to the latest solved or given-up session, at most its time open). Reported time and
   `felt` are the difficulty signals and feed --smart as slowness / FELT_LOSS (unreported solves
-  count as the band average, so not reporting is neutral); the tool
+  count as the average at similar ratings, so not reporting is neutral); the tool
   doesn't try to detect breaks itself (pause/resume was tried and dropped: forgetting to resume
   made solves look too fast). Never invent or produce negative solve times; team submissions
   never count as personal solves.
+- A skip is not a give-up: it is outside the completion rate, and --smart ignores it unless there was a
+  wrong submission. --smart compares each attempt with the *other* attempts at similar ratings
+  (`RatingAverage`), never with a hard rating band, where a lone failure would cancel itself out.
+- Scoring rules measured on official standings (`gitgud_virtual.py`): failures on test 1 are free; CF
+  points in a 2h15m round decay as in a 2h one (`SCORE_DECAY_STEP`); a rejection costs 10 minutes in
+  Educational / Div. 3 / Div. 4 rounds and 20 in ICPC mirrors (whichever the results confirm).
 - Performance estimates are shown only when trustworthy (solo, standard CF/ICPC scoring
   validated against official results, >= 20 rated opponents, finished, nothing pending).
   Otherwise say "unavailable" and why. Prior exposure to a problem is always flagged.
@@ -194,7 +208,7 @@ The user wants this codebase easy for the next agent to navigate. With every cha
   gitgud_training.py, contest maths in gitgud_virtual.py. Don't duplicate helpers — reuse
   `attempt_summary`, `identify`, `save_json`, `duration_label`, etc.
 - Name constants instead of burying magic numbers. The --smart tuning knobs (losses, recency
-  half-life, rating band width, re-suggestion cooldown, boost) live at the top of
+  half-life, similar rating range, re-suggestion cooldown, boost) live at the top of
   gitgud_training.py, each with a comment saying what it does; change behaviour there. The notes
   defaults (reminder minutes, max break, confidence buckets) live at the top of gitgud_notes.py.
 - Update this file and README.md in the same change that makes them stale.

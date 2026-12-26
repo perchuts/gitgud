@@ -10,6 +10,12 @@ from gitgud_render import Span, fields, para, table, title
 from gitgud_training import NON_PENALIZED, attempt_summary, date_label, duration_label, save_json
 
 
+SCORE_DECAY_STEP = 1800  # CF points decay as if the round lasted a whole number of these seconds
+# Minutes per rejection under ICPC rules: 20 in ICPC mirrors, 10 in Educational, Div. 3 and Div. 4
+# rounds. The API doesn't say which, so analyze_virtual uses the one the official results confirm.
+ICPC_REJECTION_MINUTES = (20, 10)
+
+
 def expected_rank(rating, field_ratings):
     return 1 + sum(1 / (1 + 10 ** ((rating - opponent) / 400)) for opponent in field_ratings)
 
@@ -33,12 +39,23 @@ def estimate_performance(rank, field_ratings):
 
 
 def cf_score(base, elapsed_seconds, rejected, duration_seconds):
-    # Standard CF scoring: decay is floored before subtraction, not afterward.
-    decay = math.floor(base * 120 * (elapsed_seconds // 60) * 60 / (250 * duration_seconds))
+    """Standard CF scoring. A round extended past the half hour (2h15m, 2h25m, 3h15m) decays at the
+    rate of the last full one (2h, 2h, 3h) until its end, as official standings show;
+    scoring_is_standard still checks this against every official result."""
+    duration = duration_seconds // SCORE_DECAY_STEP * SCORE_DECAY_STEP or duration_seconds
+    # The decay is floored before subtraction, not afterward.
+    decay = math.floor(base * 120 * (elapsed_seconds // 60) * 60 / (250 * duration))
     return max(.3 * base, base - decay - 50 * rejected)
 
 
-def scoring_is_standard(standings):
+def penalized(submission):
+    """Whether a submission before the AC costs points or time. A failure on the first test is free,
+    in CF and ICPC rounds alike (checked against official standings). Unknown test counts cost."""
+    return submission.get("verdict") not in NON_PENALIZED and submission.get("passedTestCount") != 0
+
+
+def scoring_is_standard(standings, rejection_minutes=ICPC_REJECTION_MINUTES[0]):
+    """Whether our scoring reproduces the official results. `rejection_minutes` is for ICPC rules."""
     contest, problems = standings["contest"], standings["problems"]
     checks = []
     for row in standings["rows"]:
@@ -55,7 +72,7 @@ def scoring_is_standard(standings):
         elif contest["type"] == "ICPC":
             solved = [r for r in row["problemResults"] if r.get("points", 0) > 0]
             if solved and all(r.get("bestSubmissionTimeSeconds") is not None for r in solved):
-                penalty = sum(r["bestSubmissionTimeSeconds"] // 60 + 20 * r.get("rejectedAttemptCount", 0)
+                penalty = sum(r["bestSubmissionTimeSeconds"] // 60 + rejection_minutes * r.get("rejectedAttemptCount", 0)
                               for r in solved)
                 checks.append(row["points"] == len(solved) and row["penalty"] == penalty)
         else:
@@ -131,6 +148,8 @@ def analyze_virtual(tracker, contest_id, start, submissions, standings, changes,
         if s["creationTimeSeconds"] < start
     }
     report["prior_exposure"] = []
+    rejection_minutes = next((m for m in ICPC_REJECTION_MINUTES if scoring_is_standard(standings, m)), None)
+    standard = rejection_minutes is not None
     pending = False
     for p in standings["problems"]:
         p = tracker.enrich(p)
@@ -145,13 +164,13 @@ def analyze_virtual(tracker, contest_id, start, submissions, standings, changes,
         if ac:
             accepted = ac[-1] if contest["type"] == "CF" else ac[0]
             position = ordered.index(accepted)
-            rejected = sum(s.get("verdict") not in NON_PENALIZED for s in ordered[:position])
+            rejected = sum(map(penalized, ordered[:position]))
             solved_elapsed = accepted["creationTimeSeconds"] - start
             if contest["type"] == "CF" and p.get("points"):
                 points = cf_score(p["points"], solved_elapsed, rejected, duration)
             elif contest["type"] == "ICPC":
                 points = 1
-                penalty = solved_elapsed // 60 + 20 * rejected
+                penalty = solved_elapsed // 60 + (rejection_minutes or ICPC_REJECTION_MINUTES[0]) * rejected
         report["score"] += points
         report["penalty"] += penalty
         report["problems"].append({
@@ -163,7 +182,6 @@ def analyze_virtual(tracker, contest_id, start, submissions, standings, changes,
         report["notes"].append("Virtual contest is still in progress; performance is not estimated yet.")
     if pending:
         report["notes"].append("Some submissions are still being judged; sync again for performance.")
-    standard = scoring_is_standard(standings)
     report["scoring_validated"] = standard
     report["partial_data"] = pending
     if not standard:
@@ -223,7 +241,8 @@ def report_document(report, baseline, show_topics=False, show_details=False, ter
         recent = [p["rating"] for p in baseline.get("recent_performances", []) if p["bound"] == "~"]
         if recent:
             median = statistics.median(recent)
-            facts.append(("Recent level", f"~{median:.0f} (median of {len(recent)} rated rounds, same model)"))
+            rounds = "1 rated round" if len(recent) == 1 else f"{len(recent)} rated rounds"
+            facts.append(("Recent level", f"~{median:.0f} (median of {rounds}, same model)"))
             if not report["prior_exposure"] and perf["bound"] == "~":
                 delta = perf["rating"] - median
                 label = "above" if delta > 100 else ("below" if delta < -100 else "near")

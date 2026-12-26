@@ -15,7 +15,7 @@ import requests
 
 import gitgud_notes as notes
 import gitgud_training as training
-from gitgud_mashup import source_problems
+from gitgud_mashup import source_problems, task_label
 from gitgud_render import Span, heading, items, para, table, title
 
 MODES = ("CONTESTANT", "VIRTUAL", "OUT_OF_COMPETITION")
@@ -491,11 +491,6 @@ def since_previous_ac(at, others, start=0):
     return at - max([start, *(t for t in others if t <= at)])
 
 
-def task_label(index):
-    """F1 and F2 are versions of one task: F."""
-    return index.rstrip("0123456789") or index
-
-
 def entrant_gap(problems, results, column):
     """An official entrant's since_previous_ac() for one column, None when a time is missing.
 
@@ -606,24 +601,25 @@ def benchmark(manifest, report, handle, interval, data, show_details=False, term
             rows.append([letter, you, "—", "—", "—", "", Span(found["missing"], "dim")])
             continue
         target = found["target"]
-        if target["interval"] != tuple(interval):
+        mark = "*" if target["interval"] != tuple(interval) else ""
+        if mark:
             notes_below.append(f"{letter}*: nobody rated {range_label(interval)} entered officially, "
                          f"compared with {range_label(target['interval'])}.")
-        rows.append([letter + ("*" if target["interval"] != tuple(interval) else ""), you,
+        rows.append([letter + mark, you,
                      elapsed(statistics.median(target["gaps"])) if target["gaps"] else "—",
                      *(("—" if share is None else f"{share:.0%}") for share in shares(target, gap)),
                      Span(bar(target, gap), bar_style), f"{target['solved']}/{target['n']} ({target['solved'] / target['n']:.0%})"])
     doc = [heading(f"Compared with {range_label(interval)} in the original rounds"),
            table([problem, ("You", ">"), ("Median", ">"), ("Faster", ">"), ("Ahead", ">"),
                   ("" if terminal else "Everyone", "<"), ("Solved by", "<")], rows),
-           para([Span("█", bar_style), " faster than you  ", Span("▓", bar_style), " slower  ",
+           para([Span("█", bar_style), " as fast as you or faster  ", Span("▓", bar_style), " slower  ",
                  Span("░", bar_style), " tried and failed  ", Span("·", bar_style), " never submitted"],
                 "Faster: than solvers. Ahead: of everyone, counting ░ and · as behind you.",
                 "You and Median: time since the previous AC.",
                 *notes_below, style="dim")]
     doc += band_blocks(rounds, report, interval, problem)
     if show_details:
-        doc += detail_blocks(rounds, problem)
+        doc += detail_blocks(rounds, interval, problem)
     return doc
 
 
@@ -638,14 +634,15 @@ def shares(reference, own):
 
 
 def bar(reference, own):
-    """The whole range as one bar. Every solver is ahead of a user who didn't solve the problem.
+    """The whole range as one bar. A tie isn't slower than the user, so the ▓ part agrees with
+    "Faster". Every solver is ahead of a user who didn't solve the problem.
     Those who never submitted are kept apart: they may have been stuck or out of time, so when they
     are most of the range, "ahead of everyone" says little."""
     solved, failed = reference["solved"], reference["failed"]
     never = reference["n"] - solved - failed
     timed = len(reference["gaps"])
     parts = ([solved, 0, failed, never] if own is None
-             else [ahead := sum(gap < own for gap in reference["gaps"]), timed - ahead, failed, never])
+             else [ahead := sum(gap <= own for gap in reference["gaps"]), timed - ahead, failed, never])
     text, done, total = "", 0, sum(parts)
     for mark, part in zip("█▓░·", parts):  # round the running total, so the widths always add up
         done += part
@@ -676,8 +673,8 @@ def band_blocks(rounds, report, interval, problem):
             table([problem, *((range_label(band), ">") for band in rating_bands(interval))], rows)]
 
 
-def detail_blocks(rounds, problem):
-    """--show-details: how the compared range got there."""
+def detail_blocks(rounds, interval, problem):
+    """--show-details: how the compared range got there (* = a lower range, as in benchmark())."""
     rows = []
     for letter, found in rounds.items():
         if "missing" in found:
@@ -687,7 +684,7 @@ def detail_blocks(rounds, problem):
         if len(r["gaps"]) >= MIN_SAMPLE:
             low, _, high = statistics.quantiles(r["gaps"], n=4, method="inclusive")
             middle = f"{elapsed(low)}–{elapsed(high)}"
-        rows.append([letter, middle, f"{r['first_try']}/{r['rejection_counts']}" if r["rejection_counts"] else "—",
+        rows.append([letter + ("*" if r["interval"] != tuple(interval) else ""), middle, f"{r['first_try']}/{r['rejection_counts']}" if r["rejection_counts"] else "—",
                      "—" if r["mean_rejections"] is None else f"{r['mean_rejections']:.1f}",
                      str(r["failed"]), str(r["n"] - r["solved"] - r["failed"])])
     if not rows:

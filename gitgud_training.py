@@ -33,22 +33,27 @@ FAILED_ATTEMPT_LOSS = .1          # per wrong submission before the AC ...
 MAX_FAILED_ATTEMPTS_LOSS = .4     # ... capped here
 # Slowness uses the time reported with `gitgud done TIME`: SLOW_SOLVE_LOSS * min(1, spent / SLOW_SOLVE_SECONDS),
 # so a solve that took SLOW_SOLVE_SECONDS or longer gets the full SLOW_SOLVE_LOSS. Solves without
-# a report (including contest solves) get the average slowness of reported solves in the same
-# rating band, so not reporting never makes a topic look easier or harder.
+# a report (including contest solves) get the average slowness of reported solves of similar
+# rating, so not reporting never makes a topic look easier or harder.
 SLOW_SOLVE_LOSS = .3
 SLOW_SOLVE_SECONDS = 3 * 3600
 # How a solve felt (`gitgud done easy|ok|hard`) adds FELT_LOSS[feeling]. Like slowness, solves
-# without a report get the average of reported feelings in the same rating band, so not
+# without a report get the average of reported feelings at similar ratings, so not
 # reporting is neutral.
 FEELINGS = ("easy", "ok", "hard")
 FELT_LOSS = {"easy": -.15, "ok": 0.0, "hard": .15}
-# A skipped problem (`gitgud skip`, status "replaced") is weak evidence: the user may just not have liked it.
+# A skipped problem (`gitgud skip`, status "replaced") is weak evidence, and only after a wrong
+# submission: without one, the user may just not have liked it or have switched profiles.
 REPLACED_SESSION_WEIGHT = .25
 # Older evidence fades: its weight halves every RECENCY_HALF_LIFE_DAYS.
 RECENCY_HALF_LIFE_DAYS = 90
-# Losses are compared with attempts in the same rating band (rating // RATING_BAND_WIDTH),
-# so a topic only counts as weak if it went worse than other problems of similar difficulty.
-RATING_BAND_WIDTH = 200
+# Losses are compared with the other attempts of similar rating, so a topic only counts as weak if
+# it went worse than they did (see RatingAverage). An attempt at the same rating counts fully, less
+# the further away it is, and not at all from SIMILAR_RATING_RANGE on. The average of all the other
+# attempts counts like OVERALL_AVERAGE_WEIGHT attempts more, so that a rating with little or no
+# other evidence still has something to be compared with.
+SIMILAR_RATING_RANGE = 200
+OVERALL_AVERAGE_WEIGHT = 2
 # Topic priority = NEUTRAL_PRIORITY + residual / (weight + PRIORITY_PRIOR_WEIGHT): the prior
 # weight shrinks topics with little evidence toward neutral.
 NEUTRAL_PRIORITY = .5
@@ -151,6 +156,39 @@ def attempt_summary(submissions):
     }
 
 
+class RatingAverage:
+    """What to expect of an attempt at some rating, from (rating, value, weight) samples: their
+    average, weighted by how close their rating is and pulled toward the overall average.
+
+    There are no rating bands: a lone failure at the top of someone's range would be alone in its
+    band, equal to its own average, and never count.
+    """
+
+    def __init__(self, samples):
+        self.by_rating = defaultdict(lambda: [0.0, 0.0])  # rating -> [sum of weights, weighted sum of values]
+        for rating, value, weight in samples:
+            self.by_rating[rating][0] += weight
+            self.by_rating[rating][1] += weight * value
+
+    def at(self, rating, default, leave_out=None):
+        """The average at `rating`, or `default` without samples. `leave_out` = the (value, weight)
+        of a sample at that rating to compare with the others, so that it can't hide itself."""
+        value, weight = leave_out or (0.0, 0.0)
+        near_weight = near_sum = all_weight = all_sum = 0.0
+        for other, (total, weighted) in self.by_rating.items():
+            if other == rating:
+                total, weighted = max(0.0, total - weight), weighted - weight * value
+            similarity = max(0.0, 1 - abs(other - rating) / SIMILAR_RATING_RANGE)
+            near_weight += similarity * total
+            near_sum += similarity * weighted
+            all_weight += total
+            all_sum += weighted
+        if all_weight < 1e-9:  # only rounding is left of the sample taken out
+            return default
+        return ((near_sum + OVERALL_AVERAGE_WEIGHT * all_sum / all_weight)
+                / (near_weight + OVERALL_AVERAGE_WEIGHT))
+
+
 class Tracker:
     """The practice log for one handle, stored in solved_cache.json under "training".
 
@@ -173,10 +211,12 @@ class Tracker:
         self.submissions = data["submissions"]
 
     def enrich(self, problem):
+        """`problem` with what the catalog knows and it doesn't: a problem started right after its
+        round was saved without a rating and with an empty list of tags."""
         catalog = self.catalog.get(self.identify(problem), {})
         result = {**catalog, **problem}
         for field in ("rating", "tags", "points"):
-            if result.get(field) is None and field in catalog:
+            if not result.get(field) and field in catalog:
                 result[field] = catalog[field]
         return result
 
@@ -194,7 +234,8 @@ class Tracker:
             identifier = str(submission.get("id", f"{key(p)}:{ts}:{author.get('participantType')}"))
             self.data["submissions"][identifier] = {
                 field: submission[field]
-                for field in ("id", "contestId", "creationTimeSeconds", "relativeTimeSeconds", "verdict", "points")
+                for field in ("id", "contestId", "creationTimeSeconds", "relativeTimeSeconds", "verdict", "points",
+                              "passedTestCount")
                 if field in submission
             }
             stored = self.data["submissions"][identifier]
@@ -393,7 +434,7 @@ class Tracker:
         completed = [s for s in sessions if s["status"] == "solved"]
         times = [s["elapsed_seconds"] for s in completed]
         reported = [s["spent_seconds"] for s in completed if "spent_seconds" in s]
-        closed = sum(counts[s] for s in ("solved", "given_up", "replaced"))
+        finished = counts["solved"] + counts["given_up"]  # a skip is not a give-up, so it isn't in the rate
         facts = [("Sessions", f"{len(sessions)} (" + ", ".join(f"{counts[status]} {STATUS_LABELS[status]}" for status in
                                                              ("solved", "given_up", "replaced", "active")) + ")")]
         if counts["logged"]:
@@ -401,8 +442,8 @@ class Tracker:
                                             "), not in the rate or times"]))
         if counts["already_solved"]:
             facts.append(("Not timed", f"{counts['already_solved']} already solved or undated"))
-        if closed:
-            facts.append(("Completion rate", f"{100 * counts['solved'] / closed:.0f}% of closed sessions"))
+        if finished:
+            facts.append(("Completion rate", f"{100 * counts['solved'] / finished:.0f}% of solved and given-up sessions"))
         felt = Counter(s["felt"] for s in completed if "felt" in s)
         if felt:
             facts.append(("Felt", " · ".join(f"{feeling} {felt[feeling]}" for feeling in FEELINGS)
@@ -474,6 +515,8 @@ class Tracker:
         for session in self.practice_sessions():
             if session["status"] not in ("solved", "given_up", "replaced", "logged"):
                 continue
+            if session["status"] == "replaced" and not session.get("failed_attempts"):
+                continue
             p = self.enrich(session["problem"])
             ended = session["ended_at"]
             solved = session["status"] in ("solved", "logged")
@@ -505,28 +548,19 @@ class Tracker:
             if window_days and age > window_days * DAY:
                 continue
             kept.append((p, solved, failed, [slow, felt], weight * 2 ** (-age / (RECENCY_HALF_LIFE_DAYS * DAY))))
-        # Unreported slowness / feeling = the average of reports in the same rating band.
-        reported = defaultdict(lambda: ([], []))
-        for p, solved, failed, reports, weight in kept:
-            for values, value in zip(reported[p["rating"] // RATING_BAND_WIDTH], reports):
-                if value is not None:
-                    values.append(value)
+        # Unreported slowness / feeling = the average of reports at similar ratings.
+        reported = [RatingAverage((p["rating"], reports[i], weight) for p, _, _, reports, weight in kept
+                                  if reports[i] is not None) for i in range(2)]
         filtered = []
         for p, solved, failed, reports, weight in kept:
-            band_reports = reported[p["rating"] // RATING_BAND_WIDTH]
-            slow, felt = (value if value is not None else (statistics.mean(values) if values else 0.0)
-                          for value, values in zip(reports, band_reports))
+            slow, felt = (average.at(p["rating"], 0.0) if value is None else value
+                          for value, average in zip(reports, reported))
             filtered.append((p, attempt_loss(solved, failed, slow, felt), weight))
-        bands = defaultdict(lambda: [0.0, 0.0])
-        for p, loss, weight in filtered:
-            band = bands[p["rating"] // RATING_BAND_WIDTH]
-            band[0] += weight * loss
-            band[1] += weight
+        losses = RatingAverage((p["rating"], loss, weight) for p, loss, weight in filtered)
         topics = defaultdict(lambda: {"evidence": 0, "weight": 0.0, "residual": 0.0})
         for p, loss, weight in filtered:
             tags = [tag for tag in p.get("tags", []) if not tag.startswith("*")]
-            band = bands[p["rating"] // RATING_BAND_WIDTH]
-            expected = band[0] / band[1]
+            expected = losses.at(p["rating"], loss, leave_out=(loss, weight))
             for tag in tags:
                 topic = topics[tag]
                 w = weight / len(tags)

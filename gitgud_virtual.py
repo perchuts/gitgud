@@ -370,23 +370,25 @@ def report_document(report, baseline, show_topics=False, show_details=False, ter
     return doc + ([para(*remarks)] if remarks else [])
 
 
-def sync_contests(tracker, handle, get_json, cache_directory, kind, contest_id=None, limit=5, verbose=False):
-    """Analyze and save the latest solo participations of a category, or the latest one in `contest_id`."""
-    found = [
-        (cid, start, mode, submissions)
-        for (cid, start, mode), submissions in tracker.contest_groups(unofficial=True).items()
-        if contest_id is None or cid == contest_id
-    ]
-    groups = [group for group in found if group[2] in KINDS[kind]["modes"]]
-    groups.sort(key=lambda item: item[1], reverse=True)
-    groups = groups[:1 if contest_id is not None else limit]
+def participations(tracker, kind, contest_id=None):
+    """The user's solo participations of a category as (contest ID, start, mode, submissions), newest first."""
+    found = [(cid, start, mode, submissions) for (cid, start, mode), submissions in tracker.contest_groups(unofficial=True).items()
+             if mode in KINDS[kind]["modes"] and contest_id in (None, cid)]
+    return sorted(found, key=lambda item: item[1], reverse=True)
+
+
+def sync_contests(tracker, handle, get_json, cache_directory, kind, contest_id=None, limit=5, verbose=False, say=None):
+    """Analyze and save the latest solo participations of a category, or the latest one in `contest_id`. `say` gets
+    a sentence about each one that couldn't be analyzed, or that there are none (default: it is printed)."""
+    say = say or print
+    groups = participations(tracker, kind, contest_id)[:1 if contest_id is not None else limit]
     if not groups:
-        other = next((k for k in KINDS if k != kind and any(mode in KINDS[k]["modes"] for *_, mode, _ in found)), None)
+        other = next((k for k in KINDS if k != kind and participations(tracker, k, contest_id)), None)
         if contest_id is not None and other:
-            print(f"Your participation in {contest_id} was {other}: run `{KINDS[other]['command']} {contest_id}`.")
+            say(f"Your participation in {contest_id} was {other}: run `{KINDS[other]['command']} {contest_id}`.")
         else:
-            print(f"No solo {kind} contests found for this selection. Sync after submitting during a public CF "
-                  f"{'virtual contest' if kind == 'virtual' else 'round'}.")
+            say(f"No solo {kind} contests found for this selection. Sync after submitting during a public CF "
+                f"{'virtual contest' if kind == 'virtual' else 'round'}.")
         return []
     contest_data = ContestData(cache_directory, get_json, verbose)
     try:
@@ -410,7 +412,7 @@ def sync_contests(tracker, handle, get_json, cache_directory, kind, contest_id=N
             tracker.data[KINDS[kind]["store"]][f"{cid}:{start}"] = report
             reports.append(report)
         except Exception as error:
-            print(f"Unable to analyze {kind} contest {cid}: {error}")
+            say(f"Unable to analyze {kind} contest {cid}: {error}")
     return reports
 
 

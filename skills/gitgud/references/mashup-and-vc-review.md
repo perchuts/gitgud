@@ -7,8 +7,8 @@
   gitgud digest --mashup latest-finished --refresh --no-coaching --include-statement --include-code --format json
   ```
 - If `latest_generated != latest_finished`, check `mashups.pointers` (in the same output) so you don't accidentally review an older mashup while a newer one is unattached or still awaiting sync.
-- For a virtual contest: `gitgud digest --vc CONTEST_ID --no-coaching --format json` (if missing, run `gitgud vc CONTEST_ID` first).
-- For a live round: `gitgud live CONTEST_ID` (reads the official results), then `gitgud digest --live CONTEST_ID --no-coaching --format json`. See section 6: live rounds are a category of their own.
+- For a virtual contest: `gitgud digest --vc CONTEST_ID --refresh --no-coaching --format json` (`--vc latest` for the newest one).
+- For a live round: `gitgud digest --live CONTEST_ID --refresh --no-coaching --format json` (or `--live latest`), which reads the official results. See section 6: live rounds are a category of their own.
 - For a single mashup letter (e.g., upsolving D):
   ```bash
   gitgud digest --mashup upsolving --problem D --refresh --include-statement --include-code --format json

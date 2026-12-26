@@ -452,6 +452,15 @@ def parse_problem_ref(raw):
     return int(match.group(1)), match.group(2).upper()
 
 
+def parse_contest(raw):
+    """A contest ID, or "latest" (the newest participation)."""
+    if raw == "latest":
+        return raw
+    if not raw.isdigit() or int(raw) < 1:
+        raise argparse.ArgumentTypeError(f"{raw!r} is neither a positive CONTEST_ID nor latest")
+    return int(raw)
+
+
 # A "[name]" line in the config file starts the options of the profile `name`.
 PROFILE_HEADER = re.compile(r"\s*\[([\w.-]+)\]\s*(?:#.*)?")
 
@@ -699,10 +708,10 @@ def command_parser(command):
         ap.add_argument("--problem", metavar="REF|LETTER",
                         help="problem ref (e.g. 1817C), or mashup letter (e.g. D) when combined with --mashup")
         ap.add_argument("--session", dest="session_id", metavar="ID", help="focused context for one session ID")
-        ap.add_argument("--vc", dest="vc_contest_id", type=int, metavar="CONTEST_ID",
-                        help="focused context for a saved virtual contest report")
-        ap.add_argument("--live", dest="live_contest_id", type=int, metavar="CONTEST_ID",
-                        help="focused context for a saved live contest report")
+        ap.add_argument("--vc", dest="vc_contest_id", type=parse_contest, metavar="CONTEST_ID",
+                        help="focused context for a virtual contest report, or for the latest one (latest)")
+        ap.add_argument("--live", dest="live_contest_id", type=parse_contest, metavar="CONTEST_ID",
+                        help="focused context for a live contest report, or for the latest one (latest)")
         ap.add_argument("--include-code", action="store_true", help="include linked/snapshotted local source code")
         ap.add_argument("--include-statement", action="store_true", help="include locally captured problem statement")
         ap.add_argument("--benchmark", action=argparse.BooleanOptionalAction, default=True,
@@ -883,8 +892,6 @@ def parse_args(argv=None):
             ap.error("choose at most one scope: --current, --mashup, --problem, --session, --vc, or --live")
         if args.limit < 1:
             ap.error("--limit must be at least 1")
-        if any(i is not None and i < 1 for i in (args.vc_contest_id, args.live_contest_id)):
-            ap.error("--vc and --live need a positive CONTEST_ID")
     elif command == "coach":
         if args.json_stdin and args.json_file:
             ap.error("use either --json-stdin or --json-file, not both")
@@ -1252,7 +1259,8 @@ def run_mashup(args, history):
         later = mashup_report.upsolves(record, report, tracker)
         notebook = open_notebook(handle)[1]
         hint_store = hints.load_store(hints_file())
-        mashup_hints = hints.find_hints(hint_store, handle, mashup_id=manifest["id"])
+        shown = digest.SpoilerFilter([record], handle.lower(), tracker, None, args.show_details)
+        mashup_hints = [shown.hint(h) for h in hints.find_hints(hint_store, handle, mashup_id=manifest["id"])]
         final = report["finished"] and not report["pending"]
         data = virtual.ContestData(os.path.dirname(USER_CACHE), saved_only if args.offline else get_json,
                                    not args.no_progress)
@@ -1727,6 +1735,22 @@ def refresh_mashups(args, history, records, tracker):
              "recovery": "verify Codeforces API credentials and that a timed participation was started"} for r in relevant]
 
 
+def refresh_contest(args, tracker):
+    """`digest --vc / --live CONTEST --refresh`: bring that report up to date, as `gitgud vc` / `gitgud live` do, but
+    without closing a solved active problem. Returns what couldn't be synced, if an older report can be shown. Without
+    one it raises, and "you didn't take part" isn't the same error as "Codeforces didn't answer"."""
+    kind, wanted = ("virtual", args.vc_contest_id) if args.vc_contest_id is not None else ("live", args.live_contest_id)
+    said, contest_id = [], None if wanted == "latest" else wanted
+    if virtual.sync_contests(tracker, args.handle, get_json, os.path.dirname(USER_CACHE), kind, contest_id, limit=1,
+                             verbose=not args.no_progress, say=said.append):
+        return []
+    if not any(wanted in ("latest", r["contestId"]) for r in virtual.saved_reports(tracker.data, kind)):
+        failed = virtual.participations(tracker, kind, contest_id)
+        raise (training.ApiError if failed else training.NotFoundError)(" ".join(said))
+    return [{"component": f"contest_sync:{wanted}", "reason": " ".join(said) + " (showing the saved report)",
+             "recovery": "check the connection and the contest ID, then retry"}]
+
+
 def remember_gym_list(api):
     """`api`, asking for the user's Gym contests only once: looking for several mashups in the same list
     needs no request each, and Codeforces allows one every two seconds."""
@@ -1758,7 +1782,11 @@ def run_digest(args):
             problemset, contests = load_catalog(not args.no_progress, refresh=args.refresh_catalog)
             contest_by_id = index_contests(contests)
             cache, read, user, tracker = sync_tracker(args, handle, problemset, contest_by_id, records)
-            save_cache(cache, read)
+            try:
+                if args.vc_contest_id is not None or args.live_contest_id is not None:
+                    unavailable += refresh_contest(args, tracker)
+            finally:
+                save_cache(cache, read)  # the submissions are news, whatever became of the contest
         except (requests.RequestException, RuntimeError, ValueError) as error:
             if isinstance(error, training.GitgudError):
                 raise
@@ -1813,7 +1841,7 @@ def run_digest(args):
 
 
 def coaching_filter(args, user, tracker, records):
-    """How `gitgud coach` may show the coaching records. The commands that write show the whole record they
+    """How `gitgud coach` and `gitgud hint` may show their records. The commands that write show the whole record they
     changed, which another agent may have started, so they need it as much as the ones that read."""
     return digest.SpoilerFilter(records, args.handle.lower(), tracker, user.get("active"), args.show_details, args.show_topics)
 
@@ -2003,6 +2031,10 @@ def run_hint(args):
     now = now_ts()
     hpath = hints_file()
     _, user, tracker, _, records, _ = load_offline_state(args)
+    shown = coaching_filter(args, user, tracker, records)
+
+    def public(hint):
+        return shown.hint(hints.public_hint(hint, show_details=args.show_details, blind=(hint["target"]["kind"] == "mashup")))
 
     if args.action == "track":
         since = hints.start_tracking(hpath, handle, now)
@@ -2013,13 +2045,13 @@ def run_hint(args):
         found = next((h for h in hints.mine(store, handle)["hints"] if h["id"] == args.hint_id), None)
         if not found:
             raise training.NotFoundError(f"no hint {args.hint_id!r}")
-        pub = hints.public_hint(found, show_details=args.show_details, blind=(found["target"]["kind"] == "mashup"))
+        pub = public(found)
         emit_agent(args, {"hint": pub}, lambda _: hints.hint_document(pub))
         return
     if args.action == "evaluate":
         verdict = None if args.clear else ("helpful" if args.helpful else ("unhelpful" if args.unhelpful else "too_revealing"))
         saved = hints.evaluate_hint(hpath, handle, args.hint_id, verdict, args.eval_note, now)
-        pub = hints.public_hint(saved, show_details=args.show_details, blind=(saved["target"]["kind"] == "mashup"))
+        pub = public(saved)
         emit_agent(args, {"hint": pub}, lambda _: hints.hint_document(pub))
         return
     if args.action == "confirm-independent":
@@ -2085,7 +2117,7 @@ def run_hint(args):
             code_file=getattr(args, "code_file", None) if meta.get("active") else None, protected=protected_dirs(),
             **code_owner(payload["target"], meta, tracker),
         )
-        pub = hints.public_hint(saved, show_details=args.show_details, blind=(saved["target"]["kind"] == "mashup"))
+        pub = public(saved)
         emit_agent(args, {"hint": pub, "duplicate": dup}, lambda _: hints.hint_document(pub))
         return
 
@@ -2106,7 +2138,7 @@ def run_hint(args):
         except argparse.ArgumentTypeError as error:
             raise training.ValidationError(str(error)) from error
         found = hints.for_problem(found, tracker.problem_by_code(cid, index), tracker.identify)
-    pub_list = [hints.public_hint(h, show_details=args.show_details, blind=(h["target"]["kind"] == "mashup")) for h in found]
+    pub_list = [public(h) for h in found]
     assist = hints.assistance_stats(tracker.practice_sessions(), store, handle, tracker.identify)
     emit_agent(args, {"hints": pub_list, "assistance": assist}, lambda _: hints.hints_document(pub_list, assist))
 

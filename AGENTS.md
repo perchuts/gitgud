@@ -68,7 +68,8 @@ gitgud_digest.py     Pure-Python structured context builder (`gitgud digest`, sc
 gitgud_receiver.py   `gitgud receiver`: receives statements from the userscript on 127.0.0.1. systemd starts it for each
                      connection (nothing keeps running); also installs, checks and removes that service.
 gitgud_mcp.py        Optional stdio MCP server, run by itself (`gitgud_mcp.py [--diagnostics | --info]`), not a gitgud command. Runs
-                     the CLI for each call: refresh, digest, coaching summary / history / review add; probes with --diagnostics.
+                     the CLI for each call: refresh, digest (every scope), coaching summary / history / review add, hint record,
+                     objective propose / evaluate; probes with --diagnostics.
 gitgud_skill.py      Idempotent symlink-first (with copy fallback + drift hash) installer for the
                      canonical Agent Skill in `skills/gitgud/`.
 gitgud_render.py     Documents (heading / para / fields / items / table / verbatim code, with styled, linked spans)
@@ -260,10 +261,13 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   counts, original problem codes/URLs/filenames from every nested object for unsolved/blind problems
   unless `--show-details`/`--show-topics` are explicitly passed. That includes what other agents saved
   (`digest.SpoilerFilter`, for every coaching record any command prints; themes and hypotheses are computed from
-  the filtered store), file names of blind letters
+  the filtered store; for hints only those on a mashup letter, since marking a problem's code in another hint would
+  tell that it is a letter), file names of blind letters
   (`public_link` / `public_snapshot`, also in error messages), `smart_topics` (null without
   `--show-topics`) and the fact that a problem is an open mashup letter. `--refresh` keeps going past mashups
-  that can't be synced; saved results are shown with the reason in `freshness.unavailable`.
+  that can't be synced; saved results are shown with the reason in `freshness.unavailable`. With `--vc` / `--live` it
+  syncs that report (`refresh_contest`, the same `sync_contests` as `gitgud vc`), and without a saved one it fails:
+  exit 3 if the user never took part, 4 if Codeforces didn't answer.
 - **Coaching, hints & code provenance**: Coaching objectives start `proposed` and require explicit
   user agreement (`agreed_by_user` / `--agree`) for every activation, also of a closed one; evidence counts from
   the last one. When the log began after that, a horizon on sessions is unknown (`is_due: null`), not false.
@@ -297,9 +301,11 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   --no-show-topics`, which win over the config, and an empty stdin or the payload, never the server's stdin. No gitgud module
   imports it, and only `build_server` / `call` import the SDK. stdout is the protocol's; errors never quote the config or a URL's query.
 - **MCP tools say what they do**: `gitgud_digest` and the `gitgud_coach_*` reads write nothing (so the digest ignores the
-  statement inbox); syncing, original rounds and the inbox are `gitgud_refresh`, one at a time and 2 s apart (`paced`). A review
-  needs an `idempotency_key` and the mashup's full local ID. No tool activates an objective or confirms an independent solve:
-  an agent's boolean isn't the user's agreement. The probes stay behind `--diagnostics`, on disposable data only. How to
+  statement inbox); syncing, original rounds and the inbox are `gitgud_refresh`, one at a time and 2 s apart (`paced`). Every
+  record needs an `idempotency_key`, and mashups are named by their full local ID. A hint needs an explicit target, never
+  "the active problem", which may be another one by now. No tool changes an objective's status or conclusion or confirms an
+  independent solve: an agent's boolean isn't the user's agreement, so no schema has a field for it, and `check_lifecycle` refuses
+  one anyway. `gitgud_objective_evaluate` only appends (closing is recommended in `follow_up`); the CLI does accept both. The probes stay behind `--diagnostics`, on disposable data only. How to
   coach stays in the skill; tool descriptions only say what a tool is for. Schemas stay below 5,000 bytes, without `$ref`.
 - **The skill installer never destroys what it didn't make**: a copy the user edited (`copied_modified`) needs
   `--force`, an unrelated skill is never uninstalled, and a destination that is, contains or lies in the

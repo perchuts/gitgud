@@ -59,7 +59,7 @@ Look for counterexamples as hard as for confirmation, and record what the eviden
 - **Write falsifiable interventions:** Bad objective: *"get better at DP."* Good objective: *"In the next 3 mashups, before coding any greedy or DP transition on B/C, test it on n<=5 brute force or write down the invariant; target 0 WAs from false transitions."*
 - **Don't prescribe again what didn't work:** before proposing an intervention, check `gitgud coach objectives --all --format json`. If a similar one ended in `no_change` or `regressed`, or was abandoned, propose something else or say what is different this time.
 - **A verdict is about the intervention, not the diagnosis:** `improving` doesn't prove that the hypothesis behind it was right. Record evidence on the hypothesis separately (section 4).
-- **Retire or revise promptly:** When an evaluation horizon is reached (`--due`), evaluate honestly (`improving`, `mixed`, `no_change`, `regressed`, `inconclusive`, `achieved`). Close achieved or obsolete objectives (`completed` / `abandoned` / `superseded`) with a clear `conclusion`.
+- **Retire or revise promptly:** When an evaluation horizon is reached (`--due`), evaluate honestly (`improving`, `mixed`, `no_change`, `regressed`, `inconclusive`, `achieved`). Close achieved or obsolete objectives (`completed` / `abandoned` / `superseded`) with a clear `conclusion`. Through the MCP tools you can't: recommend it in `follow_up`, and the user closes it ([mcp-tools.md](mcp-tools.md)).
 
 ## 6. When to Save a Review
 

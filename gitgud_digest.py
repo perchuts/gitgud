@@ -42,6 +42,7 @@ STALE_SUBMISSIONS_SECONDS = 6 * 3600
 STALE_CATALOG_SECONDS = 24 * 3600
 DEFAULT_OVERVIEW_DAYS = 30
 DEFAULT_LIMIT = 10
+BASELINE_CONTESTS = 10  # rating changes listed with a contest report; all of them would be most of the digest
 
 
 def iso_utc(timestamp):
@@ -159,6 +160,14 @@ class SpoilerFilter:
             return {k: clean(v, k) for k, v in value.items()}
 
         return clean(item)
+
+    def hint(self, hint):
+        """A hint as it may be shown. Only one on a mashup letter can tell which problem that letter is. The others
+        stay as they are: marking a problem's code there would say that it is a letter."""
+        if hint["target"]["kind"] != "mashup":
+            return hint
+        about = {"refs": [{"kind": "mashup", "id": hint["target"]["mashup_id"]}]}
+        return {**hint, **{field: self.record({**about, "text": hint[field]})["text"] for field in ("text", "evaluation_note") if hint.get(field)}}
 
     def store(self, store, handle):
         """The coaching store as the read-only commands see it. Filtering before any query matters: a
@@ -464,8 +473,8 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
     tracker = env["tracker"]
     notebook = env["notebook"]
     records = env["mashup_records"]
-    coach_store = SpoilerFilter(records, handle, tracker, env["user"].get("active"), show_details,
-                                show_topics).store(env["coach_store"], handle) if include_coaching else None
+    shown = SpoilerFilter(records, handle, tracker, env["user"].get("active"), show_details, show_topics)
+    coach_store = shown.store(env["coach_store"], handle) if include_coaching else None
     hint_store = env["hint_store"]
     unavailable = list(unavailable or [])
 
@@ -562,7 +571,7 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
         target_letters = [filter_letter] if filter_letter else letters_all
 
         m_notes = [n for n in notebook.mashup_notes(mid) if not filter_letter or n["letter"] == filter_letter]
-        m_hints = hints.find_hints(hint_store, handle, mashup_id=mid, letter=filter_letter)
+        m_hints = [shown.hint(h) for h in hints.find_hints(hint_store, handle, mashup_id=mid, letter=filter_letter)]
         later = mreport.upsolves(record, report, tracker) if report and report.get("finished") else {"letters": {}, "events": []}
         sources = mashup.source_problems(record, tracker.by_code)
 
@@ -761,9 +770,12 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
     # --- Scope: single contest, virtual or live ---
     if scope in ("vc", "live"):
         kind = "live" if scope == "live" else "virtual"
-        rep = next((r for r in virtual.saved_reports(tracker.data, kind) if r["contestId"] == contest_id), None)
+        rep = next((r for r in virtual.saved_reports(tracker.data, kind) if contest_id in ("latest", r["contestId"])), None)
         if rep is None:
-            raise NotFoundError(f"no saved {kind} contest report for contest {contest_id}; run `gitgud {scope} {contest_id}` first")
+            raise NotFoundError(f"no saved report of {'any' if contest_id == 'latest' else 'this'} {kind} contest ({contest_id}); refresh it first")
+        contest_id = rep["contestId"]
+        baseline = tracker.data.get("baseline", {})
+        history = baseline.get("rating_history", [])
         probs = []
         for pr in rep.get("problems", []):
             probs.append({
@@ -787,7 +799,7 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
                 "performance": rep.get("performance"), "prior_exposure": rep.get("prior_exposure", []),
                 "notes": rep.get("notes", []), "problems": probs,
             },
-            "baseline": tracker.data.get("baseline", {}),
+            "baseline": {**baseline, "rated_contests": len(history), "rating_history": history[-BASELINE_CONTESTS:]},
             **({"live_vs_virtual": virtual.live_vs_virtual(tracker.data, now)} if scope == "live" else {}),
             "coaching": coaching(**{f"{scope}_id": contest_id}),
         }

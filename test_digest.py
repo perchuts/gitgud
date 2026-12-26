@@ -12,6 +12,7 @@ from unittest.mock import patch
 import gitgud
 import gitgud_artifacts as artifacts
 import gitgud_coach as coach
+import gitgud_digest as digest
 import gitgud_hints as hints
 import gitgud_mashup as mashup
 import gitgud_training as training
@@ -237,6 +238,79 @@ class DigestTests(unittest.TestCase):
         # Missing VC exits with code 3
         code, _, _ = self.run_cli(["digest", "--vc", "9999", "--handle", "tester", "--format", "json"])
         self.assertEqual(code, 3)
+
+    # --- refreshing one contest ---
+
+    def contest_api(self, **answers):
+        """Codeforces after the user solved 1975D in a new virtual participation and then the active problem. Returns
+        (what get_json does, when that participation began)."""
+        start = self.now - 3 * 86400
+        party = {"participantType": "VIRTUAL", "members": [{"handle": "tester"}], "startTimeSeconds": start}
+        sent = [{"id": n, "contestId": p["contestId"], "problem": p, "author": author, "verdict": "OK", "passedTestCount": 9,
+                 "creationTimeSeconds": at, **({"relativeTimeSeconds": at - start} if n == 70 else {})}
+                for n, p, author, at in ((71, self.problems[0], {**party, "participantType": "PRACTICE"}, self.now - 50),
+                                         (70, self.problems[1], party, start + 900))]
+        answers = {"user.status": sent, "user.rating": [], "contest.ratingChanges": [],
+                   "contest.standings": {"contest": self.contests[1], "problems": self.problems[1:], "rows": []}, **answers}
+
+        def respond(method, params=None, verbose=False):
+            if isinstance(answers[method], Exception):
+                raise answers[method]
+            return answers[method]
+        return patch.object(gitgud, "get_json", side_effect=respond), start
+
+    def test_refreshing_a_contest_saves_its_report_and_closes_nothing(self):
+        api, start = self.contest_api()
+        for wanted in ("latest", "1975"):
+            with api:
+                shown = self.json_cli("digest", "--vc", wanted, "--refresh")
+            self.assertEqual((shown["scope"]["contest_id"], shown["virtual_contest"]["started_at"]), (1975, start))
+            self.assertEqual(shown["freshness"]["unavailable"], [])
+        self.assertEqual(self.json_cli("digest", "--vc", "latest")["virtual_contest"]["started_at"], start)
+        user = self.user()
+        self.assertEqual((user["active"]["session_id"], user["training"]["sessions"][0]["status"]), (self.active_sid, "active"))
+        self.assertIn("71", user["training"]["submissions"])
+
+    def test_a_contest_that_cannot_be_refreshed_is_not_one_that_was_never_played(self):
+        api, _ = self.contest_api(**{"contest.standings": RuntimeError("Codeforces is down")})
+        with api:
+            shown = self.json_cli("digest", "--vc", "1975", "--refresh")  # an older participation was saved
+            self.assertEqual(shown["virtual_contest"]["performance"]["rating"], 2250)
+            (gap,) = shown["freshness"]["unavailable"]
+            self.assertEqual(gap["component"], "contest_sync:1975")
+            self.assertIn("Codeforces is down", gap["reason"])
+            self.edit_user(lambda user: user["training"].update(virtual_reports={}, submissions={}, live_reports={}))
+            self.edit_user(lambda user: user.pop("last_checked"))
+            for argv, code in ((["--vc", "1975"], 4), (["--vc", "latest"], 4), (["--vc", "1817"], 3), (["--live", "latest"], 3)):
+                got, _, err = self.run_cli(["digest", *argv, "--refresh", "--handle", "tester", "--format", "json"])
+                self.assertEqual(got, code, err)
+            self.assertIn("gitgud vc 1975", self.run_cli(["digest", "--live", "1975", "--refresh", "--handle", "tester"])[2])
+        self.assertIn("70", self.user()["training"]["submissions"], "what was synced is kept")
+
+    def test_a_contest_digest_lists_only_the_last_rating_changes(self):
+        changes = [{"contestId": n, "newRating": 1500 + n, "ratingUpdateTimeSeconds": n} for n in range(172)]
+        self.edit_user(lambda user: user["training"]["baseline"].update(rating_history=changes))
+        baseline = self.json_cli("digest", "--live", "latest")["baseline"]
+        self.assertEqual((baseline["rated_contests"], baseline["rating_history"]), (172, changes[-digest.BASELINE_CONTESTS:]))
+        self.assertEqual(self.user()["training"]["baseline"]["rating_history"], changes)
+
+    def test_hints_never_name_the_original_of_an_open_letter(self):
+        text = "Try 1975E (Chain Queries) on a path first"
+        recorded = self.json_cli("hint", "record", "--level", "1", "--text", text, "--mashup", self.m_fin_id, "--problem", "B")
+        self.json_cli("hint", "evaluate", recorded["hint"]["id"], "--helpful", "--note", "chain queries!")
+        everywhere = [recorded, self.json_cli("hint", "list"), self.json_cli("hint", "show", recorded["hint"]["id"]),
+                      self.json_cli("digest", "--mashup", self.m_fin_id)]
+        for shown in map(json.dumps, everywhere):
+            self.assertIn("B (mashup 11111111)", shown)
+            self.assertNotIn("1975E", shown)
+            self.assertNotIn("chain queries", shown.casefold())
+        code, report, err = self.run_cli(["mashup", "report", "--id", self.m_fin_id, "--offline", "--handle", "tester", "--format", "markdown"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("Try B (mashup 11111111)", report)
+        self.assertNotIn("1975E", report)
+        # In a hint on another problem, changing the code would tell that 1975E is a letter.
+        own = self.json_cli("hint", "record", "--level", "1", "--text", "The trick is as in 1975E", "--session", self.active_sid)
+        self.assertEqual(own["hint"]["text"], "The trick is as in 1975E")
 
     # --- helpers for the regression tests below ---
 

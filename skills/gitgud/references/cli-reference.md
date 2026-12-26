@@ -38,7 +38,8 @@ gitgud digest --mashup a1b2c3d4e5f60708 --format json
 gitgud digest --session 1234567890ab --format json
 gitgud digest --problem 1817C --include-statement --include-code --format json
 gitgud digest --vc 1975 --format json
-gitgud digest --live 1984 --format json
+# the newest live round, with its results read again
+gitgud digest --live latest --refresh --format json
 ```
 
 ### Mashup Selectors

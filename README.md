@@ -264,7 +264,7 @@ Start a new agent session (or run `/skills reload` in Gemini CLI). Then ask natu
 
 What powers it under the hood:
 
-- **Spoiler-safe context (`gitgud digest`):** Read-only JSON or Markdown snapshots (`--current`, `--mashup latest-finished --refresh`, `--days 30`, `--no-coaching`) that strip ratings, tags, and blind mashup IDs—even from text earlier agents saved.
+- **Spoiler-safe context (`gitgud digest`):** Read-only JSON or Markdown snapshots (`--current`, `--mashup latest-finished --refresh`, `--vc latest`, `--days 30`, `--no-coaching`) that strip ratings, tags, and blind mashup IDs—even from text earlier agents saved.
 - **Persistent coaching memory (`gitgud coach`):** Saves reviews that separate facts from hypotheses, tracks recurring themes across distinct events (`gitgud coach patterns`), and keeps training objectives that only activate once you explicitly agree (`--agree`).
 - **Honest hint & code tracking (`gitgud hint`, `gitgud code`):** Logs hints (`1–5`) separately from confirmed independent solves (`gitgud hint confirm-independent`), and snapshots local solution files while warning if a reused file like `sol.cpp` may belong to a different problem.
 - **Statement capture (`gitgud receiver`, `gitgud statement`):** Install [userscripts/gitgud-statement.user.js](userscripts/gitgud-statement.user.js) in Tampermonkey so agents never guess statements from titles. Run `gitgud receiver install` and paste the one-time code into Tampermonkey to save every problem page you open automatically (localhost socket activation, no always-on server). Prefer manual capture? Press **Alt+G** to copy (`gitgud statement save --clipboard`) or **Alt+Shift+G** to download (`--statement-inbox ~/Downloads`). The script never reads sidebar tags or ratings.
@@ -273,7 +273,7 @@ See [skills/gitgud/references/cli-reference.md](skills/gitgud/references/cli-ref
 
 ### Restricted clients (MCP)
 
-Some clients, like ChatGPT Work, run shell commands where `~/.local/share/gitgud` is read-only and Codeforces is unreachable. For them there is an optional local MCP server, [gitgud_mcp.py](gitgud_mcp.py): it lets the agent refresh a mashup, read the evidence and your coaching history, and save a review, through the same code, files and IDs as the CLI. It never shows ratings, tags or original problems. Hints, objectives and other contests still need the CLI.
+Some clients, like ChatGPT Work, run shell commands where `~/.local/share/gitgud` is read-only and Codeforces is unreachable. For them there is an optional local MCP server, [gitgud_mcp.py](gitgud_mcp.py): it lets the agent refresh and read your practice (mashups, virtual and live contests, single problems, the last weeks), save reviews, record the hints it gives, and propose and evaluate objectives, through the same code, files and IDs as the CLI. It never shows ratings, tags or original problems. Activating or closing an objective and confirming an independent solve stay in the terminal: those are your decisions, and an agent can't agree for you.
 
 ```bash
 cd ~/gitgud
@@ -285,7 +285,7 @@ codex mcp add gitgud -- ~/gitgud/.venv/bin/python ~/gitgud/gitgud_mcp.py
 claude mcp add --scope user gitgud -- ~/gitgud/.venv/bin/python ~/gitgud/gitgud_mcp.py
 ```
 
-Restart the client and ask in a new conversation: *"Can you review my latest mashup?"* The first refresh of a mashup also reads the original rounds and can take longer than the 60 seconds Codex waits by default. Asking again works, or add `tool_timeout_sec = 300` under `[mcp_servers.gitgud]` in `~/.codex/config.toml`. Restart the client after updating gitgud, too.
+Restart the client and ask in a new conversation: *"Can you review my latest mashup?"* or *"I'm stuck on my current problem, give me a small hint."* The first refresh of a contest also reads the original rounds and can take longer than the 60 seconds Codex waits by default. Asking again works, or add `tool_timeout_sec = 300` under `[mcp_servers.gitgud]` in `~/.codex/config.toml`. Restart the client after updating gitgud, too.
 
 To remove it: `codex mcp remove gitgud`, `claude mcp remove --scope user gitgud`, `rm -r ~/gitgud/.venv`.
 

@@ -157,6 +157,11 @@ gitgud.main()
 SPOILERS = ("1975E", "Chain Queries", "data structures", "2100", "1975D", "Paint the Tree", "1817C", "Similar Polynomials")
 
 
+def timeless(answer):
+    """A digest without what changes from one second to the next."""
+    return json.loads(json.dumps({**answer, "freshness": None}), object_hook=lambda o: {k: v for k, v in o.items() if k != "elapsed_open_seconds"})
+
+
 class ReviewCase(McpCase):
     """The practice of test_digest: a finished mashup with B still open, whose problems are 1975D and 1975E, a newer
     one that wasn't started, and an active problem. The config asks for every spoiler, which MCP must not follow."""
@@ -195,8 +200,17 @@ class ReviewCase(McpCase):
     def review(self, key="review-1", **fields):
         return {"scope": {"kind": "mashup", "mashup_id": self.done}, "summary": f"Summary of {key}", "idempotency_key": key, **fields}
 
-    def saved(self):
-        return json.loads((self.data / "coaching.json").read_text(encoding="utf-8"))["handles"]["tester"]["reviews"]
+    def objective(self, key="objective-1", **fields):
+        return {"title": f"Title of {key}", "intervention": "Test every greedy on n <= 5", "idempotency_key": key, **fields}
+
+    def hint(self, key="hint-1", **fields):
+        return {"level": 2, "category": "proof", "text": f"Text of {key}", "idempotency_key": key, **fields}
+
+    def saved(self, kind="reviews"):
+        return json.loads((self.data / "coaching.json").read_text(encoding="utf-8"))["handles"]["tester"][kind]
+
+    def hints(self):
+        return json.loads((self.data / "hints.json").read_text(encoding="utf-8"))["handles"]["tester"]
 
     def files(self):
         return {str(p): p.read_bytes() for root in (self.data, self.cache) for p in root.rglob("*") if p.is_file()}
@@ -242,14 +256,21 @@ class ReviewTests(ReviewCase):
         added = self.use("gitgud_coach_review_add", **self.review(
             summary="Skipped 1975E, Chain Queries.", facts=[{"text": "No attempt on CF1975E"}],
             refs=[{"kind": "problem", "id": "1975E", "label": "Chain Queries"}]))
-        shown = [added, self.use("gitgud_digest", include_statement=True, include_code=True, include_coaching=True),
+        hinted = self.use("gitgud_hint_record", **self.hint(text="1975E, Chain Queries: root the path", mashup_id=self.done, letter="B"))
+        about = {"relevant_refs": [{"kind": "mashup", "id": self.done}]}
+        proposed = self.use("gitgud_objective_propose", **self.objective(title="Chain Queries again", evidence=["1975E stayed open"], **about))
+        objective = proposed["objective"]["id"]
+        self.cli("coach", "objective", "update", objective, "--status", "active", "--agree")
+        evaluated = self.use("gitgud_objective_evaluate", objective_id=objective, verdict="mixed", summary="Still avoids 1975E",
+                             facts=[{"text": "Chain Queries: no attempt"}], mashup_refs=[self.done], idempotency_key="e")
+        shown = [hinted, proposed, evaluated, self.use("gitgud_coach_history", objective_id=objective), added, self.use("gitgud_digest", include_statement=True, include_code=True, include_coaching=True),
                  self.use("gitgud_digest", mashup=self.newer), self.use("gitgud_refresh"), self.use("gitgud_coach_summary"),
                  self.use("gitgud_coach_history", mashup_id=self.done), self.use("gitgud_coach_history", review_id=added["review"]["id"]),
                  self.fails("not_available_locally", "gitgud_digest", letter="Z")]
         for answer in shown:
             for spoiler in SPOILERS:
                 self.assertNotIn(spoiler, json.dumps(answer))
-        letter = shown[1]["mashup"]["problems"]["B"]
+        letter = shown[5]["mashup"]["problems"]["B"]
         self.assertEqual(letter["statement"]["statement_markdown"], "Given a tree.")
         self.assertEqual((letter["code"]["current"]["file"], letter["code"]["current"]["text"]), ("B.cpp", "int main() {}\n"))
         self.assertIs(letter["code"]["snapshots"][0]["submission_content_verified"], False)
@@ -301,7 +322,7 @@ class ReviewTests(ReviewCase):
                   "author": {"participantType": "PRACTICE", "members": [{"handle": "tester"}]}}
         self.answer_from(**{**self.native(), "user.status": [solved]})
         found = self.use("gitgud_refresh")
-        self.assertEqual((found["refreshed"], found["mashup_synced"], found["freshness"]["mode"]), (True, True, "refreshed"))
+        self.assertEqual((found["refreshed"], found["contest_synced"], found["freshness"]["mode"]), (True, True, "refreshed"))
         self.assertEqual((found["mashup"]["local_id"], found["mashup"]["contest_id"]), (self.done, 555001))
         self.assertEqual((found["mashup"]["solved_count"], found["mashup"]["score"], found["mashup"]["upsolved_letters"]), (1, 1, ["B"]))
         self.assertNotIn("problems", found["mashup"])
@@ -317,14 +338,14 @@ class ReviewTests(ReviewCase):
     def test_a_mashup_that_cannot_sync_is_said_even_if_the_rest_did(self):
         self.answer_from(**{**self.native(), "gym contest.standings": {"error": "https://x/api/y?apiKey=k&apiSig=s"}})
         found = self.use("gitgud_refresh", mashup=self.done, benchmark=False)
-        self.assertEqual((found["refreshed"], found["mashup_synced"]), (True, False))
+        self.assertEqual((found["refreshed"], found["contest_synced"]), (True, False))
         self.assertIn("showing the results saved", found["freshness"]["unavailable"][0]["reason"])
         self.assertNotIn("apiSig", json.dumps(found))
 
     def test_a_failed_refresh_gives_the_reason_and_the_age_of_what_is_saved(self):
         before = self.files()
         found = self.use("gitgud_refresh")
-        self.assertEqual((found["refreshed"], found["mashup_synced"], found["mashup"]["local_id"]), (False, False, self.done))
+        self.assertEqual((found["refreshed"], found["contest_synced"], found["mashup"]["local_id"]), (False, False, self.done))
         self.assertIn("codeforces.com", found["reason"])
         self.assertNotIn("handle=", found["reason"])
         self.assertEqual(found["freshness"]["mode"], "cached")
@@ -339,6 +360,164 @@ class ReviewTests(ReviewCase):
             with gitgud_mcp.paced():
                 pass
         self.assertAlmostEqual(sleep.call_args.args[0], gitgud.API_REQUEST_INTERVAL_SECONDS, delta=.5)
+
+    # --- other practice than mashups ---
+
+    def test_every_scope_is_the_clis_from_saved_data(self):
+        self.cli("coach", "review", "add", "--json-stdin", payload=self.review(scope={"kind": "general"}, summary="DIAGNOSIS"))
+        before = self.files()
+        for arguments, options in (({"current": True}, ["--current"]), ({"problem": "1817C"}, ["--problem", "1817C"]),
+                                   ({"session_id": "sess_active_001"}, ["--session", "sess_active_001"]), ({"vc": "1975"}, ["--vc", "1975"]),
+                                   ({"live": "latest"}, ["--live", "1975"]), ({"days": 0}, ["--days", "0"]), ({"days": 30}, ["--days", "30"])):
+            with self.subTest(arguments):
+                found = self.use("gitgud_digest", **arguments)
+                same = self.cli("digest", *options, "--no-coaching", "--no-show-details", "--no-show-topics")
+                self.assertEqual(timeless(found), timeless(same))
+                self.assertIsNone(found["coaching"])
+                for spoiler in ("2400", "combinatorics", "1234", "data structures", "DIAGNOSIS"):
+                    self.assertNotIn(spoiler, json.dumps(found))
+        self.assertEqual(self.files(), before)
+        self.assertIn("DIAGNOSIS", json.dumps(self.use("gitgud_digest", days=30, include_coaching=True)))
+        for wrong in ({"vc": "1975", "live": "1975"}, {"current": True, "days": 0}, {"problem": "1817C", "letter": "B"}):
+            self.fails("invalid_input", "gitgud_digest", **wrong)
+        self.fails("not_available_locally", "gitgud_digest", vc="9999")
+        self.fails("not_available_locally", "gitgud_digest", session_id="nothing_like_it")
+
+    def virtual(self):
+        start = self.now - 3 * 86400
+        contest = {"id": 1975, "name": "Codeforces Round 947 (Div. 1 + Div. 2)", "type": "CF", "phase": "FINISHED",
+                   "startTimeSeconds": self.now - 20 * 86400, "durationSeconds": 7200}
+        problem = {"contestId": 1975, "index": "D", "name": "Paint the Tree", "type": "PROGRAMMING", "points": 1500}
+        return {"user.rating": [], "contest.standings": {"contest": contest, "problems": [problem], "rows": []}, "contest.ratingChanges": [],
+                "user.status": [{"id": 70, "contestId": 1975, "problem": problem, "verdict": "OK", "creationTimeSeconds": start + 900,
+                                 "relativeTimeSeconds": 900, "author": {"participantType": "VIRTUAL", "members": [{"handle": "tester"}],
+                                                                        "startTimeSeconds": start}}]}
+
+    def test_a_virtual_contest_is_refreshed_and_its_review_found(self):
+        self.answer_from(**self.virtual())
+        found = self.use("gitgud_refresh", vc="latest")
+        self.assertEqual((found["refreshed"], found["contest_synced"], found["virtual_contest"]["contest_id"]), (True, True, 1975))
+        self.assertEqual(found["virtual_contest"]["started_at"], self.now - 3 * 86400)
+        self.assertNotIn("problems", found["virtual_contest"])
+        self.use("gitgud_coach_review_add", **self.review(scope={"kind": "vc", "contest_id": "1975"}, summary="About the VC", interpretations=[
+            {"text": "x", "tags": ["pace"], "supporting_refs": [{"kind": "vc", "id": "1975"}]}]))
+        related = self.use("gitgud_digest", vc="1975", include_coaching=True)["coaching"]["related_reviews"]
+        self.assertEqual([r["summary"] for r in related], ["About the VC"])
+        self.assertEqual(self.use("gitgud_digest", live="1975", include_coaching=True)["coaching"]["related_reviews"], [])
+        self.assertEqual(self.use("gitgud_coach_summary")["recurring_patterns"][0]["events"], 1)
+        self.assertEqual(self.use("gitgud_coach_history")["reviews"][0]["summary"], "About the VC")
+
+    def test_a_contest_that_did_not_sync_says_so(self):
+        self.answer_from(**{**self.virtual(), "contest.standings": {"error": "https://x/api/y?apiKey=k&apiSig=s"}})
+        found = self.use("gitgud_refresh", vc="1975")
+        self.assertEqual((found["refreshed"], found["contest_synced"]), (True, False))
+        self.assertIn("showing the saved report", found["freshness"]["unavailable"][0]["reason"])
+        self.assertNotIn("apiSig", json.dumps(found))
+        self.assertIn("No solo live contests", self.fails("not_available_locally", "gitgud_refresh", live="1817"))
+        self.fails("invalid_input", "gitgud_refresh", vc="1975", practice=True)
+
+    def test_a_practice_refresh_only_syncs_submissions(self):
+        self.answer_from(**self.virtual())
+        reports = json.loads((self.cache / "solved_cache.json").read_text(encoding="utf-8"))["tester"]["training"]["virtual_reports"]
+        found = self.use("gitgud_refresh", practice=True)
+        self.assertEqual((found["refreshed"], found["active_problem"]["session_id"], found["mashups"]["latest_finished"]),
+                         (True, "sess_active_001", self.done))
+        training_ = json.loads((self.cache / "solved_cache.json").read_text(encoding="utf-8"))["tester"]["training"]
+        self.assertIn("70", training_["submissions"])
+        self.assertEqual((training_["virtual_reports"], training_["sessions"][0]["status"]), (reports, "active"))
+
+    # --- hints ---
+
+    def test_a_hint_counts_once_and_the_same_as_the_clis(self):
+        sent = self.hint(session_id="sess_active_001", source={"agent": "chatgpt"})
+        first, again = (self.use("gitgud_hint_record", **sent) for _ in range(2))
+        self.assertEqual((first["duplicate"], again["duplicate"], again["hint"]["id"]), (False, True, first["hint"]["id"]))
+        (saved,) = self.hints()["hints"]
+        self.assertEqual((saved["level"], saved["category"], saved["phase"], saved["phase_inferred"], saved["source"], saved["target"]["session_id"]),
+                         (2, "proof", "solving", True, {"agent": "chatgpt"}, "sess_active_001"))
+        listed = self.cli("hint", "list")
+        self.assertEqual([h["id"] for h in listed["hints"]], [first["hint"]["id"]])
+        # By its code, the problem is the same session; and the timeline shows the help either way.
+        self.use("gitgud_hint_record", **self.hint("hint-2", problem="1817c", phase="post_solve"))
+        self.assertEqual([(h["target"]["session_id"], h["phase"], h["phase_inferred"]) for h in self.hints()["hints"][1:]],
+                         [("sess_active_001", "post_solve", False)])
+        self.assertIn("Text of hint-2", json.dumps(self.use("gitgud_digest", current=True)))
+
+    def test_a_hint_on_a_letter_is_an_upsolves_after_the_contest(self):
+        self.use("gitgud_hint_record", **self.hint(mashup_id=self.done, letter="b"))
+        (saved,) = self.hints()["hints"]
+        self.assertEqual((saved["target"], saved["phase"]), ({"kind": "mashup", "mashup_id": self.done, "letter": "B"}, "upsolve"))
+        self.assertIn("Text of hint-1", json.dumps(self.use("gitgud_digest", letter="B")))
+
+    def test_a_hint_needs_a_target_that_exists(self):
+        for wrong in ({}, {"letter": "B"}, {"mashup_id": self.done}, {"problem": "1817C", "letter": "B"},
+                      {"problem": "1817C", "session_id": "sess_active_001"}):
+            self.fails("invalid_input", "gitgud_hint_record", **self.hint(**wrong))
+        for missing in ({"mashup_id": self.done, "letter": "Q"}, {"mashup_id": "3" * 16, "letter": "A"}, {"session_id": "nothing_like_it"}):
+            self.fails("not_available_locally", "gitgud_hint_record", **self.hint(**missing))
+        self.assertFalse((self.data / "hints.json").exists())
+        (self.data / "hints.json").write_text("corrupt", encoding="utf-8")
+        self.assertIn("hint records", self.fails("storage", "gitgud_hint_record", **self.hint(problem="1817C")))
+        self.assertEqual((self.data / "hints.json").read_text(encoding="utf-8"), "corrupt")
+
+    # --- objectives ---
+
+    def test_an_objective_lives_across_clients_and_only_the_user_activates_it(self):
+        sent = self.objective(success_criteria="No WA", baseline="3 WAs", horizon={"kind": "mashups", "target_count": 2})
+        first, again = (self.use("gitgud_objective_propose", **sent) for _ in range(2))
+        self.assertEqual((first["duplicate"], again["duplicate"], first["objective"]["status"]), (False, True, "proposed"))
+        objective = first["objective"]["id"]
+        self.assertEqual([o["id"] for o in self.use("gitgud_coach_summary")["proposed_objectives"]], [objective])
+        evaluation = {"objective_id": objective, "verdict": "no_change", "summary": "Same as before", "idempotency_key": "e-1"}
+        self.assertIn("user has to agree", self.fails("invalid_input", "gitgud_objective_evaluate", **evaluation))
+        self.cli("coach", "objective", "update", objective, "--status", "active", "--agree")
+        saved, retry = (self.use("gitgud_objective_evaluate", **evaluation, session_refs=["sess_active_001"]) for _ in range(2))
+        self.assertEqual((saved["duplicate"], retry["duplicate"], retry["evaluation"]), (False, True, saved["evaluation"]))
+        shown = self.use("gitgud_coach_history", objective_id=objective)["objective"]
+        self.assertEqual((shown["status"], len(shown["evaluations"]), shown["progress"]["target"]), ("active", 1, {"count": 0, "of": 2}))
+        self.cli("coach", "objective", "update", objective, "--status", "abandoned", "--conclusion", "Try another way")
+        self.assertNotIn("closed_objectives", self.use("gitgud_coach_summary"))
+        (closed,) = self.use("gitgud_coach_summary", closed_objectives=True)["closed_objectives"]
+        self.assertEqual((closed["id"], closed["status"], closed["conclusion"]), (objective, "abandoned", "Try another way"))
+        self.assertEqual([h["to"] for h in self.saved("objectives")[0]["status_history"]], ["proposed", "active", "abandoned"])
+        self.fails("not_available_locally", "gitgud_objective_evaluate", **{**evaluation, "objective_id": "obj_000000000000"})
+
+    def test_an_mcp_evaluation_never_changes_the_status_or_the_conclusion(self):
+        objective = self.use("gitgud_objective_propose", **self.objective())["objective"]["id"]
+        self.cli("coach", "objective", "update", objective, "--status", "active", "--agree")
+
+        def lifecycle():
+            (saved,) = self.saved("objectives")
+            return {k: v for k, v in saved.items() if k not in ("evaluations", "updated_at")}
+
+        def achieved(key):
+            before, known = lifecycle(), len(self.saved("objectives")[0]["evaluations"])
+            self.use("gitgud_objective_evaluate", objective_id=objective, verdict="achieved", summary="Two clean mashups",
+                     follow_up="Close it as completed", idempotency_key=key)
+            self.assertEqual(lifecycle(), before)
+            self.assertEqual(len(self.saved("objectives")[0]["evaluations"]), known + 1)
+            newest = self.saved("objectives")[0]["evaluations"][-1]
+            self.assertEqual((newest["verdict"], newest["follow_up"]), ("achieved", "Close it as completed"))
+
+        achieved("while-active")
+        self.assertEqual((lifecycle()["status"], lifecycle()["conclusion"]), ("active", None))
+        # The CLI still closes one with its evaluation, and a later one over MCP leaves that alone.
+        self.cli("coach", "objective", "evaluate", objective, "--json-stdin", payload={
+            "verdict": "achieved", "summary": "Done", "new_status": "completed", "conclusion": "It is a habit now"})
+        achieved("while-completed")
+        self.assertEqual((lifecycle()["status"], lifecycle()["conclusion"]), ("completed", "It is a habit now"))
+
+    def test_the_server_refuses_lifecycle_fields_even_past_the_schema(self):
+        objective = self.use("gitgud_objective_propose", **self.objective())["objective"]["id"]
+        self.cli("coach", "objective", "update", objective, "--status", "active", "--agree")
+        before = self.files()
+        for field, value in (("new_status", "completed"), ("new_status", "active"), ("new_status", None), ("status", "abandoned"),
+                             ("conclusion", "Over"), ("conclusion", None), ("agreed_by_user", True)):
+            with self.subTest(field, value=value):
+                self.assertIn("follow_up", self.fails("invalid_input", "gitgud_objective_evaluate", objective_id=objective, verdict="achieved",
+                                                      summary="x", idempotency_key="e", **{field: value}))
+                self.fails("invalid_input", "gitgud_objective_propose", **self.objective("objective-2", **{field: value}))
+        self.assertEqual(self.files(), before)
 
     # --- saving ---
 
@@ -368,9 +547,11 @@ class ReviewTests(ReviewCase):
     def test_a_review_is_never_filed_under_the_gym_id(self):
         gym = {"kind": "mashup", "id": "555001"}
         for wrong in ({"scope": {"kind": "mashup"}}, {"refs": [gym]}, {"interpretations": [{"text": "x", "contradicting_refs": [gym]}]}):
-            self.assertIn("local", self.fails("invalid_input", "gitgud_coach_review_add", **self.review(**wrong)))
+            self.assertRegex(self.fails("invalid_input", "gitgud_coach_review_add", **self.review(**wrong)), "local ID|scope.mashup_id")
+        self.fails("invalid_input", "gitgud_objective_propose", **self.objective(relevant_refs=[gym]))
+        for kind in ("session", "problem", "vc", "live"):
+            self.assertIn("is missing", self.fails("invalid_input", "gitgud_coach_review_add", **self.review(scope={"kind": kind})))
         self.assertFalse((self.data / "coaching.json").exists())
-        self.fails("invalid_input", "gitgud_coach_history")
         self.fails("invalid_input", "gitgud_coach_history", mashup_id=self.done, review_id="rev_000000000000")
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores permissions")
@@ -381,7 +562,7 @@ class ReviewTests(ReviewCase):
         self.data.chmod(0o700)
         (self.data / "coaching.json").write_text("corrupt", encoding="utf-8")
         for name, arguments in (("gitgud_coach_review_add", self.review()), ("gitgud_coach_summary", {}),
-                                ("gitgud_coach_history", {"mashup_id": self.done})):
+                                ("gitgud_coach_history", {"mashup_id": self.done}), ("gitgud_objective_propose", self.objective())):
             self.assertIn("can't read your coaching data", self.fails("storage", name, **arguments))
         self.assertEqual((self.data / "coaching.json").read_text(encoding="utf-8"), "corrupt")
 
@@ -399,6 +580,7 @@ class ReviewTests(ReviewCase):
         slow = (sys.executable, "-c", "import time; time.sleep(30)")
         with patch.object(gitgud_mcp, "CLI", slow), patch.object(gitgud_mcp.run_gitgud, "__kwdefaults__", {"payload": None, "timeout": .2}):
             self.assertIn("may or may not be saved", self.fails("timeout", "gitgud_coach_review_add", **self.review()))
+            self.assertIn("gitgud_digest", self.fails("timeout", "gitgud_hint_record", **self.hint(problem="1817C")))
             self.assertNotIn("saved", self.fails("timeout", "gitgud_coach_summary"))
 
     def test_a_broken_config_or_a_crash_is_reported_without_its_text(self):
@@ -422,7 +604,16 @@ class SchemaTests(unittest.TestCase):
                 self.assertNotIn("$ref", json.dumps(schema))
                 self.assertTrue(all(found["additionalProperties"] is False for found in objects(schema)))
         self.assertEqual({name for name, tool in gitgud_mcp.TOOLS.items() if not tool[3]["read_only_hint"]},
-                         {"gitgud_refresh", "gitgud_coach_review_add"})
+                         {"gitgud_refresh", "gitgud_coach_review_add", "gitgud_hint_record", "gitgud_objective_propose", "gitgud_objective_evaluate"})
+
+    def test_no_schema_lets_an_agent_agree_for_the_user(self):
+        """An agent's word isn't the user's agreement, so there is nothing to pass it in."""
+        schemas = json.dumps([tool[2] for tool in gitgud_mcp.TOOLS.values()])
+        for word in ("agree", '"active"', "independent", "confirm"):
+            self.assertNotIn(word, schemas)
+        for schema in (gitgud_mcp.OBJECTIVE, gitgud_mcp.EVALUATION):
+            self.assertFalse({"status", "new_status", "conclusion"} & set(schema["properties"]))
+        self.assertIn("achieved", gitgud_mcp.EVALUATION["properties"]["verdict"]["enum"])
 
     def test_the_skill_names_only_tools_that_exist(self):
         named = {found for path in (SERVER.parent / "skills" / "gitgud").rglob("*.md")
@@ -480,13 +671,22 @@ class StdioTests(ReviewCase):
                  ("gitgud_coach_review_add", {k: v for k, v in review.items() if k != "idempotency_key"}),
                  ("gitgud_coach_review_add", {**review, "agreed_by_user": True}),
                  ("gitgud_coach_review_add", {**review, "scope": {**review["scope"], "rating": 2100}}),
-                 ("gitgud_coach_review_add", {**review, "interpretations": [{"text": "x", "confidence": "certain"}]}), "gitgud_shell"]
+                 ("gitgud_coach_review_add", {**review, "interpretations": [{"text": "x", "confidence": "certain"}]}),
+                 ("gitgud_digest", {"vc": "--show-details"}), ("gitgud_digest", {"problem": "https://codeforces.com/contest/1817/problem/C"}),
+                 ("gitgud_digest", {"session_id": "../../etc"}), ("gitgud_refresh", {"live": 1975}),
+                 ("gitgud_hint_record", self.hint(problem="1817C", level=6)), ("gitgud_hint_record", self.hint(problem="1817C", elapsed_seconds=5)),
+                 ("gitgud_hint_record", {k: v for k, v in self.hint(problem="1817C").items() if k != "level"}),
+                 ("gitgud_objective_propose", self.objective(status="active", agreed_by_user=True)),
+                 ("gitgud_objective_propose", self.objective(agreed_by_user=True)),
+                 *(("gitgud_objective_evaluate", {"objective_id": "obj_000000000000", "verdict": "achieved", "summary": "x",
+                                                  "idempotency_key": "e", **extra})
+                   for extra in ({"new_status": "active"}, {"new_status": "completed"}, {"conclusion": "Over"})), "gitgud_shell"]
         _, answers = self.talk(calls=wrong)
         for sent, answer in zip(wrong, answers):
             with self.subTest(sent):
                 self.assertTrue(answer.is_error)
                 self.assertEqual(json.loads(answer.content[0].text)["error"], "invalid_input")
-        self.assertFalse((self.data / "coaching.json").exists())
+        self.assertFalse((self.data / "coaching.json").exists() or (self.data / "hints.json").exists())
 
     def test_diagnostics_adds_the_probes_with_their_effects_marked(self):
         before = self.files()

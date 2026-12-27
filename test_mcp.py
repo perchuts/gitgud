@@ -519,7 +519,9 @@ class ReviewTests(ReviewCase):
         round_start = self.now - 100 * 86400
         live = {**context, "id": "b" * 32, "kind": "live", "contest_id": 1817, "started_at": round_start - 60,
                 "notes": [{"at": round_start + 60, "index": "A", "text": "never submitted", "confidence": 5}]}
-        training.save_json(self.data / "notes.json", {"tester": {"contests": [context, live]}})
+        played = self.now - 2 * 86400 + 100
+        training.save_json(self.data / "notes.json", {"tester": {"contests": [context, live], "mashups": {self.done: [
+            {"at": played + 60, "letter": "B", "text": "hld?", "confidence": 60, "correct": False}]}}})
         self.answer_from(**self.virtual())
         synced = self.use("gitgud_refresh", vc="1975")
         self.assertTrue(synced["contest_synced"])
@@ -534,7 +536,9 @@ class ReviewTests(ReviewCase):
                           (900, "D", "AC", None, None), (2000, "E", "no idea", 0, None)])
         self.assertEqual([(e["since_end_seconds"], e["text"]) for e in contest["upsolve_timeline"]], [(100, "it was HLD")])
         self.assertEqual({where: [(b["graded"], b["ungraded"]) for b in buckets] for where, buckets in self.use("gitgud_digest", days=3650)["contest_calibration"].items()},
-                         {"virtual": [(0, 1), (0, 0), (1, 0), (0, 0)], "live": [(0, 1), (0, 0), (0, 0), (0, 0)]})
+                         {"virtual": [(0, 1), (0, 0), (1, 0), (0, 0)], "live": [(0, 1), (0, 0), (0, 0), (0, 0)], "mashup": [(0, 0), (1, 0), (0, 0), (0, 0)]})
+        self.assertEqual(self.use("gitgud_digest", mashup=self.done, letter="B")["mashup"]["contest_timeline"],
+                         [{"at": played + 60, "elapsed_seconds": 60, "letter": "B", "type": "note", "number": 1, "text": "hld?", "confidence": 60, "correct": False}])
         for spoiler in ("1975E", "Chain Queries", "data structures", "2100", "1900", "1234", self.done):
             self.assertNotIn(spoiler, json.dumps(contest))
         unsynced = self.use("gitgud_refresh", live="1817")

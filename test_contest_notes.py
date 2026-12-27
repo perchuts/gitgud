@@ -326,7 +326,7 @@ class WritingTests(ContestNotesCase):
         self.gitgud(60, "vc", "note", "B", "of the contest")
         self.assertEqual({k: v for k, v in self.files().items() if "notes" not in k}, {k: v for k, v in before.items() if "notes" not in k})
         self.assertIn("Note 1 on 100C at", self.gitgud(120, "note", "of the active problem", "70"))
-        self.assertIn("Note 1 on B (30% confident).\nMashup " + "1" * 16, self.gitgud(120, "mashup", "note", "B", "of the mashup", "30"))
+        self.assertIn("Note 2 on B (30% confident).\nMashup " + "1" * 16, self.gitgud(120, "mashup", "note", "B", "of the mashup", "30"))
         saved = json.loads(self.notes_path.read_text(encoding="utf-8"))["tester"]
         self.assertEqual([n["text"] for n in saved["contests"][0]["notes"]], ["of the contest"])
         self.assertEqual([n["text"] for n in saved["mashups"]["1" * 16]], ["older version", "of the mashup"])
@@ -843,10 +843,10 @@ class GradeTests(PlayedCase):
         self.gitgud(2 * HOUR + 300, "vc", "note", "100C", "it was parity", "85")
         self.gitgud(3 * HOUR, "vc", "grade", "1+", "2+", "4-", "7+")     # 1 has no confidence, so it doesn't count
         self.gitgud(3 * HOUR, "live", "grade", "2-")
-        expected = [["virtual contests", "70-89", "1", "0", "80%", "0%"], ["virtual contests", "90-100", "1", "0", "95%", "100%"],
-                    ["virtual contests", "all", "2", "0", "88%", "50%"], ["live rounds", "70-89", "0", "1", "—", "—"],
-                    ["live rounds", "90-100", "1", "0", "95%", "0%"], ["live rounds", "all", "1", "1", "95%", "0%"],
-                    ["upsolving", "70-89", "1", "0", "85%", "100%"]]
+        expected = [["virtual contests", "70-89", "1", "0", "80%", "0%*"], ["virtual contests", "90-100", "1", "0", "95%", "100%*"],
+                    ["virtual contests", "all", "2", "0", "88%", "50%*"], ["live rounds", "70-89", "0", "1", "—", "—"],
+                    ["live rounds", "90-100", "1", "0", "95%", "0%*"], ["live rounds", "all", "1", "1", "95%", "0%*"],
+                    ["upsolving", "70-89", "1", "0", "85%", "100%*"]]
         self.assertEqual(rows(self.gitgud(3 * HOUR, "notes"), "Confidence calibration in contests"), expected, "before any sync")
         for command, _, contest_id in KINDS:
             self.gitgud(3 * HOUR, command, str(contest_id))

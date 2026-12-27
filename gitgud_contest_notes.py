@@ -18,8 +18,8 @@ from collections import Counter, namedtuple
 from uuid import uuid4
 
 from gitgud_hints import for_problem
-from gitgud_notes import (clean, graded_cell, hint_cells, minutes_label, note_cells, plural, sure_label, upsolve_cells,
-                          verdict_label, verdict_span)
+from gitgud_notes import (clean, graded_table, hint_cells, minutes_label, note_cells, plural, record_grades, sure_label,
+                          ungraded, upsolve_cells, verdict_label, verdict_span)
 from gitgud_render import Span, fields, heading, para, table, title
 from gitgud_training import DAY, NotFoundError, ValidationError, duration_label, later_work, local_label
 from gitgud_virtual import KINDS, RESULT_STYLES, clock, participations, saved_reports
@@ -187,20 +187,7 @@ class ContestNotes:
         return contest_id, ordered
 
     def grade(self, contest_id, seen, grades):
-        """Record which ideas were correct: {number: True / False / None} from notes.parse_grades, among the notes the user had
-        `seen`. The answer names the ideas with a confidence that are still ungraded: failed ones are the easiest to leave out,
-        and without them the calibration looks better than it is."""
-        ordered = in_order(self.contexts(contest_id))
-        if [note["at"] for note in ordered[:len(seen)]] != [note["at"] for note in seen]:
-            raise ValidationError(f"your notes on {self.label(contest_id)} changed meanwhile, so nothing was graded. Run it again.")
-        for number, correct in grades.items():
-            ordered[number - 1]["correct"] = correct
-        words = {True: "correct", False: "incorrect", None: "ungraded"}
-        graded = ", ".join(f"{number} ({ordered[number - 1]['index']}) {words[grades[number]]}" for number in sorted(grades))
-        left = ", ".join(f"{number} ({note['index']})" for number, note in enumerate(ordered, 1) if ungraded(note))
-        more = (f"Still ungraded: {left}. Grade the ideas that failed too, or your confidence will look better than it is." if left
-                else "`gitgud notes` compares your confidence with how often you were right.")
-        return f"Graded on {self.label(contest_id)}: {graded}.\n{more}"
+        return record_grades(in_order(self.contexts(contest_id)), seen, grades, self.label(contest_id))
 
     def finish(self, now):
         context = self.require(now)
@@ -366,11 +353,6 @@ def in_order(contexts):
     return sorted((note for context in contexts for note in context["notes"]), key=lambda note: note["at"])
 
 
-def ungraded(note):
-    """An idea with a confidence that the user hasn't called correct or incorrect yet."""
-    return note["confidence"] is not None and note.get("correct") is None
-
-
 # --- What the reports and the digest show -------------------------------------------
 
 def note_event(note, **more):
@@ -447,19 +429,27 @@ def evidence(notebook, tracker, kind, contest_id, report=None, help=()):
                                  for event in split([note_event(n) for n in g["notes"]], g)[0]]}
 
 
-def rated_notes(notebook, tracker, days=0):
-    """{where: the notes there that have a confidence, graded or not} for notes.contest_calibration. "virtual" and "live" are
-    ideas under the clock; those after the end are apart, as "upsolving". `days`: only from the last ones."""
-    found = {**{kind: [] for kind in KINDS}, "upsolving": []}
+def rated_notes(notebook, tracker, mashup_ends, days=0):
+    """{where: the notes there that have a confidence, graded or not} for notes.contest_calibration. "virtual", "live" and
+    "mashup" are ideas under the clock; those after the end are apart, as "upsolving". `mashup_ends` is from
+    gitgud_mashup.contest_ends: until a report has the end of a mashup, its notes are from during it. `days`: only the last ones."""
+    found = {**{kind: [] for kind in KINDS}, "mashup": [], "upsolving": []}
     since = tracker.now - days * DAY if days else 0
+
+    def add(note, where, later):
+        if note.get("confidence") is not None and note["at"] >= since:
+            found["upsolving" if later else where].append(note)
+
     for kind in KINDS:
         mine = ContestNotes(notebook, kind)
         for contest_id in {c["contest_id"] for c in mine.noted()}:
             for context, note, window, phase in placed(mine.contexts(contest_id), list(played(tracker, kind, contest_id))):
-                if note["confidence"] is not None and note["at"] >= since:
-                    # Without a participation to compare it with, a note is from later if it was added to a closed context.
-                    later = phase == "after" if window else note["at"] >= open_time(context).end
-                    found["upsolving" if later else kind].append(note)
+                # Without a participation to compare it with, a note is from later if it was added to a closed context.
+                add(note, kind, phase == "after" if window else note["at"] >= open_time(context).end)
+    for local_id, entries in notebook.data.get("mashups", {}).items():
+        end = mashup_ends.get(local_id)
+        for note in entries:
+            add(note, "mashup", end is not None and note["at"] >= end)
     return {where: rated for where, rated in found.items() if rated}
 
 
@@ -481,19 +471,12 @@ def timing_label(group):
 
 def event_table(events, header, field, listed=False):
     """Timeline events, with the time in `field` under `header`. `listed`: with the number and the local time of each note."""
-    graded = any(event.get("correct") is not None for event in events)
     label = later_label if field == "since_end_seconds" else signed_clock
-
-    def cells(event):
-        if event["type"] == "submission":
-            what, text = verdict_span(event["raw_verdict"]), ""
-        else:
-            what, text = (note_cells if event["type"] == "note" else hint_cells)(event)
-        return [event["index"], what, *([graded_cell(event.get("correct"))] if graded else []), text]
-
-    return table([*([("#", ">"), ("Time", "<")] if listed else []), (header, ">"), ("Problem", "<"), ("Event", "<"),
-                  *([("Graded", "<")] if graded else []), ("Note", "<")],
-                 [[*([str(e["number"]), local_label(e["at"])] if listed else []), label(e[field]), *cells(e)] for e in events])
+    cells = {"note": note_cells, "hint": hint_cells, "submission": lambda event: (verdict_span(event["raw_verdict"]), "", "")}
+    return graded_table([*([("#", ">"), ("Time", "<")] if listed else []), (header, ">"), ("Problem", "<"), ("Event", "<"),
+                         ("Graded", "<"), ("Note", "<")],
+                        [[*([str(e["number"]), local_label(e["at"])] if listed else []), label(e[field]), e["index"],
+                          *cells[e["type"]](e)] for e in events])
 
 
 def blocks(contest, kind, contest_id):

@@ -571,7 +571,9 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
             filter_letter = letter
         target_letters = [filter_letter] if filter_letter else letters_all
 
-        m_notes = [n for n in notebook.mashup_notes(mid) if not filter_letter or n["letter"] == filter_letter]
+        m_notes = [{"at": n["at"], "letter": n["letter"], "type": "note", "text": n["text"], "confidence": n.get("confidence"),
+                    "correct": n.get("correct"), "number": number}
+                   for number, n in enumerate(notebook.mashup_notes(mid), 1) if filter_letter in (None, n["letter"])]
         m_hints = [shown.hint(h) for h in hints.find_hints(hint_store, handle, mashup_id=mid, letter=filter_letter)]
         later = mreport.upsolves(record, report, tracker) if report and report.get("finished") else {"letters": {}, "events": []}
         sources = mashup.source_problems(record, tracker.by_code)
@@ -639,14 +641,10 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
                                          "type": "submission", "verdict": notes.verdict_label(s.get("verdict")),
                                          "submission_id": s.get("id")})
             for n in m_notes:
-                ev = {"at": n["at"], "letter": n["letter"], "type": "note", "text": n["text"],
-                      "confidence": n.get("confidence")}
                 if n["at"] < end:
-                    ev["elapsed_seconds"] = n["at"] - start
-                    contest_timeline.append(ev)
+                    contest_timeline.append({**n, "elapsed_seconds": n["at"] - start})
                 else:
-                    ev["since_end_seconds"] = n["at"] - end
-                    upsolve_timeline.append(ev)
+                    upsolve_timeline.append({**n, "since_end_seconds": n["at"] - end})
             for h in m_hints:
                 ev = {"at": h["created_at"], "letter": h["target"]["letter"], "type": "hint",
                       "id": h["id"], "level": h["level"], "category": h["category"],
@@ -669,9 +667,7 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
             unavailable.append({"component": "mashup_report",
                                 "reason": "mashup has no synced participation report yet",
                                 "recovery": "pass --refresh or run `gitgud mashup report` after starting/finishing"})
-            for n in m_notes:
-                contest_timeline.append({"at": n["at"], "letter": n["letter"], "type": "note",
-                                         "text": n["text"], "confidence": n.get("confidence")})
+            contest_timeline += m_notes
             for h in m_hints:
                 contest_timeline.append({"at": h["created_at"], "letter": h["target"]["letter"], "type": "hint",
                                          "id": h["id"], "level": h["level"], "category": h["category"],
@@ -853,10 +849,11 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
                  "accuracy": round(acc, 4) if acc is not None else None}
                 for label, n, avg, acc in notes.calibration(note_attempts)]
 
-    # Ideas written on contests: how many are still ungraded goes with it, since failed ones are easily left out
+    # Ideas written on contests and mashups: how many are still ungraded goes with it, since failed ones are easily left out
+    rated = contest_notes.rated_notes(notebook, tracker, mashup.contest_ends(records, handle), days)
     contest_cal = {where: [{"bucket": label, "graded": n, "ungraded": left, "avg_confidence": round(avg, 1) if n else None,
                             "accuracy": round(acc, 4) if n else None} for label, n, avg, acc, left in rows]
-                   for where, rows in notes.contest_calibration(contest_notes.rated_notes(notebook, tracker, days)).items()}
+                   for where, rows in notes.contest_calibration(rated).items()}
 
     recent_sessions = [
         serialize_session(s, notebook, tracker, hint_store, handle, show_details=show_details,
@@ -947,6 +944,14 @@ def attachment_blocks(entry, label=""):
         if entry.get(name) and (name == "statement" or entry[name]["current"] or entry[name]["snapshots"]):
             doc += [heading(label + name if label else name.capitalize(), 3), *blocks(entry[name], level=4)]
     return doc
+
+
+def mashup_events(events, header, field):
+    """A timeline of a mashup, with the time in `field` under `header`. The confidence and the grade go with each note."""
+    return notes.graded_table([(header, ">"), ("Letter", "<"), ("Type", "<"), ("Graded", "<"), ("Detail", "<")],
+                              [["—" if e.get(field) is None else duration_label(e[field]), e["letter"],
+                                e["type"] + ("" if e.get("confidence") is None else f" ({e['confidence']}%)"),
+                                notes.graded_cell(e.get("correct")), e.get("text") or e.get("verdict") or ""] for e in events])
 
 
 def exposure_label(report):
@@ -1058,15 +1063,9 @@ def digest_document(data, terminal=False):
                          ac, str(info["rejected"]) if info["rejected"] is not None else "—", up, str(len(info["hints"]))])
         doc.append(table([("Letter", "<"), ("Result", "<"), ("AC", ">"), ("Rej", ">"), ("Upsolve", "<"), ("Hints", ">")], rows))
         if m["contest_timeline"]:
-            doc += [heading("Contest timeline", 3),
-                    table([("Elapsed", ">"), ("Letter", "<"), ("Type", "<"), ("Detail", "<")],
-                          [[duration_label(e.get("elapsed_seconds")) if e.get("elapsed_seconds") is not None else "—",
-                            e["letter"], e["type"], e.get("text") or e.get("verdict") or ""] for e in m["contest_timeline"]])]
+            doc += [heading("Contest timeline", 3), mashup_events(m["contest_timeline"], "Elapsed", "elapsed_seconds")]
         if m["upsolve_timeline"]:
-            doc += [heading("Upsolve timeline", 3),
-                    table([("Since end", ">"), ("Letter", "<"), ("Type", "<"), ("Detail", "<")],
-                          [[duration_label(e.get("since_end_seconds")), e["letter"], e["type"],
-                            e.get("text") or e.get("verdict") or ""] for e in m["upsolve_timeline"]])]
+            doc += [heading("Upsolve timeline", 3), mashup_events(m["upsolve_timeline"], "Since end", "since_end_seconds")]
         return doc + [block for letter, info in m["problems"].items() for block in attachment_blocks(info, f"{letter}: ")]
 
     if kind == "problem":

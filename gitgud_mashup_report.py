@@ -15,7 +15,7 @@ import requests
 import gitgud_notes as notes
 import gitgud_training as training
 from gitgud_mashup import source_problems, task_label
-from gitgud_notes import hint_cells, note_cells, upsolve_cells, verdict_span
+from gitgud_notes import graded_table, hint_cells, note_cells, upsolve_cells, verdict_span
 from gitgud_render import Span, heading, items, para, table, title
 from gitgud_training import local_label
 
@@ -359,6 +359,13 @@ def joined(parts, separator=" · "):
     return line
 
 
+def notes_document(label, entries):
+    """The notes on a mashup with their numbers, for `gitgud mashup grade`. The report has their place in the contest."""
+    return [title(f"Notes on {label}"),
+            graded_table([("#", ">"), ("Time", "<"), ("Problem", "<"), ("Event", "<"), ("Graded", "<"), ("Note", "<")],
+                         [[str(number), local_label(n["at"]), n["letter"], *note_cells(n)] for number, n in enumerate(entries, 1)])]
+
+
 def document(record, report, entries, later, show_details=False, show_topics=False, terminal=False, comparison=(),
              hints=()):
     """The report as a gitgud_render document: `entries` are the mashup notes, `later` is the
@@ -395,14 +402,14 @@ def document(record, report, entries, later, show_details=False, show_topics=Fal
            *time_left(report)]
 
     timeline_blocks = [heading("Timeline")]
-    rows = [(s["at"], [s["letter"], verdict_span(s["verdict"]), ""]) for s in report["submissions"]]
+    rows = [(s["at"], [s["letter"], verdict_span(s["verdict"]), "", ""]) for s in report["submissions"]]
     rows += [(n["at"], [n["letter"], *note_cells(n)]) for n in entries if n["at"] < end]
     rows += [(h["created_at"], [h["target"]["letter"], *hint_cells(h)]) for h in hints if h["created_at"] < end]
     rows.sort(key=lambda row: row[0])  # stable: a submission stays before a note in the same second
     if rows:
-        timeline_blocks.append(table([("Elapsed", ">"), ("Problem", "<"), ("Event", "<"), ("Note", "<")],
-                                     [[elapsed(at - start) if at >= start else local_label(at), *cells]
-                                      for at, cells in rows]))
+        timeline_blocks.append(graded_table([("Elapsed", ">"), ("Problem", "<"), ("Event", "<"), ("Graded", "<"), ("Note", "<")],
+                                            [[elapsed(at - start) if at >= start else local_label(at), *cells]
+                                             for at, cells in rows]))
     else:
         timeline_blocks.append(para("No submissions or notes."))
     doc += comparison or timeline_blocks
@@ -449,14 +456,14 @@ def upsolve_blocks(report, notes_after, later, hints_after=()):
                          tries])
         blocks.append(table([("Problem", "<"), ("Upsolve", "<"), ("Since start", ">"), ("Since end", ">"),
                              ("Submissions", "<")], rows))
-    events = [(s["at"], [s["letter"], s["source"], verdict_span(s["verdict"]), ""]) for s in later["events"]]
+    events = [(s["at"], [s["letter"], s["source"], verdict_span(s["verdict"]), "", ""]) for s in later["events"]]
     events += [(n["at"], [n["letter"], "", *note_cells(n)]) for n in notes_after]
     events += [(h["created_at"], [h["target"]["letter"], "", *hint_cells(h)]) for h in hints_after]
     if events:
         events.sort(key=lambda row: row[0])
-        blocks.append(table([("Since start", ">"), ("Since end", ">"), ("Problem", "<"), ("Where", "<"),
-                             ("Event", "<"), ("Note", "<")],
-                            [[span(at - start), span(at - end), *cells] for at, cells in events]))
+        blocks.append(graded_table([("Since start", ">"), ("Since end", ">"), ("Problem", "<"), ("Where", "<"),
+                                    ("Event", "<"), ("Graded", "<"), ("Note", "<")],
+                                   [[span(at - start), span(at - end), *cells] for at, cells in events]))
     return blocks
 
 

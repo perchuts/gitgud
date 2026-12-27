@@ -35,7 +35,7 @@ LEGACY_PRESETS = {
 VERSION_LABEL = re.compile(r"\s*\([^()]*\bversion\b[^()]*\)\s*$", re.IGNORECASE)
 PREFERRED_ROUND_WEIGHT = 3  # Div. 1 and combined rounds, before the topic overlap discount
 ACTIONS = ("generate", "list", "status", "open", "export", "import", "manual", "attach",
-           "note", "report", "resubmit")
+           "note", "grade", "report", "resubmit")
 
 
 def rating_range(value):
@@ -71,8 +71,8 @@ def add_options(parser):
     parser.usage = "%(prog)s [ACTION [ARGS...]] [options]"
     parser.add_argument("action", nargs="?", choices=ACTIONS, default="generate",
                         help="generate (default), list, status, open, export FILE, import FILE, manual "
-                             "(reveals codes), attach CONTEST_ID, note [CONTEST_ID] LETTER [TEXT [CONFIDENCE]], report "
-                             "or resubmit")
+                             "(reveals codes), attach CONTEST_ID, note [CONTEST_ID] LETTER [TEXT [CONFIDENCE]], "
+                             "grade [CONTEST_ID] [GRADES] (which ideas were correct, like 2+ 5-), report or resubmit")
     parser.add_argument("values", nargs="*", metavar="ARG")
     parser.add_argument("--id", dest="local_id", help="local mashup ID (default: latest for your handle)")
     parser.add_argument("--list", action="store_true", help="list saved mashups")
@@ -127,12 +127,12 @@ def check_options(parser, args):
     action = args.action
     required = {"export": "FILE", "import": "FILE", "attach": "CONTEST_ID"}
     usage, args.gym_id = required.get(action, ""), None
-    if action == "note":
-        # Like `gitgud note`: the text and confidence are optional, and asked for when missing.
-        # gitgud.parse_note checks the words after the letter (and suggests quotes).
+    if action in ("note", "grade"):
+        # Like `gitgud note` and `gitgud vc grade`: what is missing is asked for. gitgud.parse_note checks the words
+        # after the letter (and suggests quotes), gitgud.note_grades the grades.
         if args.values and args.values[0].isascii() and args.values[0].isdigit():
             args.gym_id = int(args.values.pop(0))
-        if not args.values or not re.fullmatch("[A-Za-z]", args.values[0]):
+        if action == "note" and (not args.values or not re.fullmatch("[A-Za-z]", args.values[0])):
             parser.error('usage: gitgud mashup note [CONTEST_ID] LETTER ["TEXT" [CONFIDENCE]]')
         if args.gym_id is not None and args.local_id:
             parser.error("name the mashup by its CONTEST_ID in the Gym or with --id, not both")
@@ -474,6 +474,17 @@ def state(record, handle, synced=True):
         if synced:
             parts.append("synced " + date_label(report["synced_at"]))
     return " · ".join(parts)
+
+
+def label(record):
+    """A mashup in a sentence, by the ID that the user can pass: that of its Gym contest, once it is known."""
+    return f"mashup {record['contest_id'] or record['manifest']['id']}"
+
+
+def contest_ends(records, handle):
+    """{local ID: when that participation of `handle` ended}, of the mashups with a report."""
+    reports = {r["manifest"]["id"]: r["reports"].get(handle.lower()) for r in records}
+    return {local_id: report["started_at"] + report["duration_seconds"] for local_id, report in reports.items() if report}
 
 
 def status(record, handle):

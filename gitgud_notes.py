@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 
 from gitgud_hints import HINT_MARKS, hint_label, of_session, phase_in
 from gitgud_render import Span, fields, heading, items, para, table, title
-from gitgud_training import DAY, NON_PENALIZED, date_label, duration_label, problem_url, session_label
+from gitgud_training import DAY, NON_PENALIZED, ValidationError, date_label, duration_label, problem_url, session_label
 
 # With --notes, plain `gitgud` reminds you to take notes once the active problem has been open
 # this many minutes without any (`--note-reminder MIN`; 0 = never).
@@ -35,8 +35,11 @@ DEFAULT_REMINDER_MINUTES = 15
 DEFAULT_MAX_BREAK_MINUTES = 5
 # The calibration table groups graded conjectures by the confidence written with them.
 CONFIDENCE_BUCKETS = (("<50", 0, 49), ("50-69", 50, 69), ("70-89", 70, 89), ("90-100", 90, 100))
+# A share of correct ideas among fewer graded ones than this is marked, because luck can still move it a lot: someone who is
+# right 80% of the time gets 60% or less from 5 ideas one time in four, and from 20 one time in thirty.
+CALIBRATION_MIN = 20
 # Where the ideas written on contests are from (the keys of gitgud_contest_notes.rated_notes), as the report names it.
-IDEAS_FROM = {"virtual": "virtual contests", "live": "live rounds", "upsolving": "upsolving"}
+IDEAS_FROM = {"virtual": "virtual contests", "live": "live rounds", "mashup": "mashups", "upsolving": "upsolving"}
 # Problem fields copied into a notes entry, so that it stays readable if the caches are deleted.
 PROBLEM_FIELDS = ("contestId", "index", "name", "rating", "tags")
 SHORT_VERDICTS = {"OK": "AC", "WRONG_ANSWER": "WA", "TIME_LIMIT_EXCEEDED": "TLE",
@@ -131,8 +134,9 @@ class Notebook:
     (True / False, or None = ungraded: an abandoned or unverified idea isn't necessarily wrong).
 
     Mashup notes live apart, in {"mashups": {local id: [note]}}: a note there has "at", "letter",
-    "text" and "confidence" (missing in notes from older versions). They are never graded.
-    Those of virtual contests and live rounds are in "contests": see gitgud_contest_notes.
+    "text", "confidence" (missing in notes from older versions) and, once the user graded it, "correct".
+    Its number is its place in that list. Those of virtual contests and live rounds are in "contests":
+    see gitgud_contest_notes.
     """
 
     def __init__(self, data):
@@ -147,8 +151,7 @@ class Notebook:
         start may only be known later, when the report is synced, so no elapsed time is stored."""
         entries = self.data.setdefault("mashups", {}).setdefault(local_id, [])
         entries.append({"at": now, "letter": letter, "text": clean(text), "confidence": confidence})
-        number = sum(entry["letter"] == letter for entry in entries)
-        return f"Note {number} on {letter}{sure_label(confidence)}."
+        return f"Note {len(entries)} on {letter}{sure_label(confidence)}."
 
     @staticmethod
     def new_entry(problem, started_at):
@@ -236,6 +239,28 @@ def ask_grades(notes):
     hint = ("e.g. 1- 3+; 2? ungrades note 2; Enter keeps the grades above" if any(note.get("correct") is not None for note in notes)
             else "e.g. 1- 3+, Enter to skip")
     return ask_valid(f"Which conjectures were correct or incorrect? ({hint}) ", lambda raw: parse_grades(raw, len(notes)))
+
+
+def ungraded(note):
+    """An idea with a confidence that the user hasn't called correct or incorrect yet."""
+    return note.get("confidence") is not None and note.get("correct") is None
+
+
+def record_grades(notes, seen, grades, where):
+    """Store which ideas were correct on the `notes` of a contest or mashup, in the order of their numbers: `grades` is from
+    parse_grades, about those that the user had `seen`. Returns what to print, which names the ideas with a confidence that are
+    still ungraded: failed ones are the easiest to leave out, and without them the calibration looks better than it is."""
+    if [note["at"] for note in notes[:len(seen)]] != [note["at"] for note in seen]:
+        raise ValidationError(f"your notes on {where} changed meanwhile, so nothing was graded. Run it again.")
+    for number, correct in grades.items():
+        notes[number - 1]["correct"] = correct
+    names = {number: f"{number} ({note.get('letter') or note['index']})" for number, note in enumerate(notes, 1)}
+    words = {True: "correct", False: "incorrect", None: "ungraded"}
+    graded = ", ".join(f"{names[number]} {words[grades[number]]}" for number in sorted(grades))
+    left = ", ".join(names[number] for number, note in enumerate(notes, 1) if ungraded(note))
+    more = (f"Still ungraded: {left}. Grade the ideas that failed too, or your confidence will look better than it is." if left
+            else "`gitgud notes` compares your confidence with how often you were right.")
+    return f"Graded on {where}: {graded}.\n{more}"
 
 
 def parse_hint_grades(raw, hints):
@@ -503,10 +528,9 @@ def summary_blocks(found, max_break_minutes, show_details, terminal, in_contests
             para(f"{plural(sum(count for _, count, _, _ in rows), 'graded conjecture')}, of "
                  f"{plural(with_confidence, 'note')} with a confidence (ungraded notes are left out).",
                  style="dim" if terminal else None),
-            table([("Confidence", "<"), ("Graded", ">"), ("Avg. confidence" if terminal else "Average confidence", ">"),
-                   ("Correct", ">")],
-                  [[label, str(count), f"{average:.0f}%" if count else "—", percent(correct) if count else "—"]
-                   for label, count, average, correct in rows]), *in_contests]
+            *calibration_table([("Confidence", "<"), ("Graded", ">")], [([label, str(count)], count, average, correct)
+                                                                        for label, count, average, correct in rows], terminal),
+            *in_contests]
 
     solved = [a for a in found if a["status"] == "solved"]
     timed = [a for a in solved if in_timing(a, max_break_minutes)]
@@ -523,6 +547,21 @@ def summary_blocks(found, max_break_minutes, show_details, terminal, in_contests
     return doc
 
 
+def calibration_table(columns, rows, terminal):
+    """A calibration as blocks. Each row is (its first cells, under `columns`; then how many ideas are graded, their average
+    confidence and the share correct). A share among fewer than CALIBRATION_MIN has a mark, explained below the table."""
+    shown, any_few = [], False
+    for cells, graded, average, correct in rows:
+        few = 0 < graded < CALIBRATION_MIN
+        any_few = any_few or few
+        shown.append([*cells, *([f"{average:.0f}%", percent(correct) + ("*" if few else "")] if graded else ["—", "—"])])
+    doc = [table([*columns, ("Avg. confidence" if terminal else "Average confidence", ">"), ("Correct", ">")], shown)]
+    if any_few:
+        doc.append(para(f"A percentage with * is from fewer than {CALIBRATION_MIN} graded ideas: too few to trust it yet.",
+                        style="dim"))
+    return doc
+
+
 def contest_calibration_blocks(rated, terminal):
     """The calibration of the ideas written on contests, or nothing without one. Ungraded ideas are counted next to the graded
     ones: a failed idea is easy to leave out, and then the confidence looks better than it is."""
@@ -530,16 +569,14 @@ def contest_calibration_blocks(rated, terminal):
     for where, buckets in contest_calibration(rated).items():
         used = [row for row in buckets if row[1] or row[4]]
         for label, count, average, correct, left in [*used, *([calibration_row("all", rated[where])] if len(used) > 1 else [])]:
-            rows.append([IDEAS_FROM[where], label, str(count), str(left), f"{average:.0f}%" if count else "—",
-                         percent(correct) if count else "—"])
+            rows.append(([IDEAS_FROM[where], label, str(count), str(left)], count, average, correct))
     if not rows:
         return []
     return [heading("Confidence calibration in contests", 3),
-            para(["Ideas graded with ", Span("gitgud vc grade", "code"), " or ", Span("gitgud live grade", "code"),
-                  ": what counts is the idea, not the verdict. The ungraded ones may be those that failed, and then your "
-                  "confidence looks better here than it is."], style="dim" if terminal else None),
-            table([("Ideas from", "<"), ("Confidence", "<"), ("Graded", ">"), ("Ungraded", ">"),
-                   ("Avg. confidence" if terminal else "Average confidence", ">"), ("Correct", ">")], rows)]
+            para(["Ideas graded with ", Span("gitgud vc grade", "code"), ", ", Span("gitgud live grade", "code"), " or ",
+                  Span("gitgud mashup grade", "code"), ": what counts is the idea, not the verdict. The ungraded ones may be "
+                  "those that failed, and then your confidence looks better here than it is."], style="dim" if terminal else None),
+            *calibration_table([("Ideas from", "<"), ("Confidence", "<"), ("Graded", ">"), ("Ungraded", ">")], rows, terminal)]
 
 
 # How an attempt ended: the result's style in the terminal.
@@ -576,7 +613,15 @@ def verdict_style(verdict):
     return "good" if verdict == "AC" else ("warn" if verdict == "CE" else "bad")
 
 
-# The cells of a contest's timeline, for mashups, virtual contests and live rounds alike.
+# The timeline of a mashup, a virtual contest or a live round. note_cells and hint_cells give a row's event, grade and words.
+
+def graded_table(columns, rows):
+    """Such a timeline as a table, with a "Graded" column only if the user graded one of its ideas."""
+    at = columns.index(("Graded", "<"))
+    if any(row[at] for row in rows):
+        return table(columns, rows)
+    return table(columns[:at] + columns[at + 1:], [row[:at] + row[at + 1:] for row in rows])
+
 
 def verdict_span(verdict):
     if verdict == "OK":
@@ -591,7 +636,7 @@ def verdict_span(verdict):
 def note_cells(note):
     confidence = note.get("confidence")
     label = "Note" if confidence is None else f"Note ({confidence}%)"
-    return Span(label, "note"), note["text"]
+    return Span(label, "note"), graded_cell(note.get("correct")), note["text"]
 
 
 def graded_cell(correct):
@@ -603,7 +648,7 @@ def hint_cells(hint):
     """A recorded hint as a timeline row: help received, kept apart from the user's own notes."""
     suffix = "" if hint["phase"] == "solving" else ", " + hint["phase"].replace("_", " ")
     graded = f" [{hint['evaluation'].replace('_', ' ')}]" if hint.get("evaluation") else ""
-    return Span(hint_label(hint)[:-1] + suffix + ")", "warn"), hint["text"] + graded
+    return Span(hint_label(hint)[:-1] + suffix + ")", "warn"), "", hint["text"] + graded
 
 
 def upsolve_cells(info):

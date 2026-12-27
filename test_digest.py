@@ -206,6 +206,31 @@ class DigestTests(unittest.TestCase):
         self.assertNotIn("Similar Polynomials", out2)
         self.assertEqual(json.loads(out2)["mashup"]["local_id"], self.m_gen_id)
 
+    def test_the_notes_on_a_mashup_have_their_number_confidence_and_grade(self):
+        start = self.now - 2 * 86400 + 100
+        for at, *note in ((60, "A", "greedy", "80"), (90, "B", "no idea yet"), (120, "B", "hld?", "30"), (6400, "B", "it was hld", "90")):
+            with patch.object(self, "now", start + at):
+                self.assertEqual(self.run_cli(["mashup", "note", *note, "--id", self.m_fin_id, "--handle", "tester"])[0], 0)
+        ungraded = self.text_cli("digest", "--mashup", self.m_fin_id)
+        self.assertIn("| 1m 0s | A | note (80%) | greedy |", ungraded)
+        self.assertIn("| 1m 30s | B | note | no idea yet |", ungraded)
+        self.assertEqual(self.run_cli(["mashup", "grade", "555001", "1+", "3-", "4+", "--handle", "tester"])[0], 0)
+        whole = self.json_cli("digest", "--mashup", self.m_fin_id)["mashup"]
+        events = [e for e in whole["contest_timeline"] + whole["upsolve_timeline"] if e["type"] == "note"]
+        self.assertEqual(events[2], {"at": start + 120, "elapsed_seconds": 120, "letter": "B", "type": "note", "number": 3, "text": "hld?",
+                                     "confidence": 30, "correct": False})
+        self.assertEqual([(e["number"], e["confidence"], e["correct"]) for e in events], [(1, 80, True), (2, None, None), (3, 30, False), (4, 90, True)])
+        self.assertEqual((events[3]["since_end_seconds"], len(whole["upsolve_timeline"])), (100, 1))
+        letter = self.json_cli("digest", "--mashup", self.m_fin_id, "--problem", "B")["mashup"]
+        self.assertEqual([e["number"] for e in letter["contest_timeline"] + letter["upsolve_timeline"]], [2, 3, 4], "the numbers that `grade` takes")
+        text = self.text_cli("digest", "--mashup", self.m_fin_id)
+        for line in ("| Elapsed | Letter | Type | Graded | Detail |", "| 1m 0s | A | note (80%) | correct | greedy |", "| 2m 0s | B | note (30%) | incorrect | hld? |",
+                     "| 20m 0s | A | submission |  | AC |", "| 1m 40s | B | note (90%) | correct | it was hld |"):
+            self.assertIn(line, text)
+        self.assertEqual(self.run_cli(["mashup", "note", "A", "not played yet", "50", "--handle", "tester"])[0], 0)
+        unplayed = self.json_cli("digest", "--mashup", self.m_gen_id)["mashup"]["contest_timeline"]
+        self.assertEqual(unplayed, [{"at": self.now, "letter": "A", "type": "note", "number": 1, "text": "not played yet", "confidence": 50, "correct": None}])
+
     def test_digest_refresh_is_strictly_read_only_never_closes_active_session(self):
         # Even if Codeforces returns an AC on the active problem 1817C, `digest --refresh` MUST NOT close it or pick a new one!
         ac_sub = {"id": 999, "contestId": 1817, "creationTimeSeconds": self.now - 10, "verdict": "OK",

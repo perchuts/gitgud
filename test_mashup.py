@@ -850,7 +850,7 @@ gitgud.main()
         self.now = START + 150
         self.assertIn("Note 2 on B.", self.run_mashup("note", "B", "found a counterexample"))
         self.now = START + 180
-        self.assertIn("Note 1 on C (40% confident).", self.run_mashup("note", "C", "sweep line?", "40%"))
+        self.assertIn("Note 3 on C (40% confident).", self.run_mashup("note", "C", "sweep line?", "40%"), "the number `grade` takes")
         with patch("builtins.input", side_effect=[""]):
             self.assertIn("Nothing recorded.", self.run_mashup("note", "D"))
         with patch("builtins.input", side_effect=AssertionError("nothing may be asked")), \
@@ -872,6 +872,138 @@ gitgud.main()
         self.assertIn("| 2:00 | B | Note (75%) | trying greedy |", output)
         self.assertIn("| 2:30 | B | Note | found a counterexample |", output)
         self.assertIn("| 3:20 | A | Note | from an older version |", output)
+
+    # --- which ideas were correct ----------------------------------------------
+
+    def noted_mashup(self, *args):
+        """prepare_native with notes from before the start until after the end (at 6300), not synced yet."""
+        record = self.prepare_native(*args)
+        for at, *note in ((-60, "A", "reading first"), (120, "B", "trying greedy", "75"), (150, "C", "sweep line", "95"),
+                          (200, "B", "no, flows", "40"), (6700, "D", "it was parity", "85")):
+            self.now = START + at
+            self.run_mashup("note", *note)
+        self.now = START + 9000
+        self.api.assert_not_called()
+        return record
+
+    def grades(self, local_id):
+        return [n.get("correct") for n in json.loads(gitgud.NOTES_FILE.read_text())["tester"]["mashups"][local_id]]
+
+    def exit_code(self, *args):
+        with self.assertRaises(SystemExit) as stopped:
+            self.run_mashup(*args)
+        return stopped.exception.code
+
+    def test_ideas_are_graded_by_their_number_and_the_report_shows_the_grades(self):
+        local_id = self.noted_mashup()["manifest"]["id"]
+        ungraded = self.run_mashup("report", "--no-benchmark")
+        self.assertNotIn("Graded", ungraded)
+        self.api.reset_mock()
+        saved = self.path.read_bytes()
+        self.assertEqual(self.run_mashup("grade", "3+", "2-"), f"Graded on mashup {GYM}: 2 (B) incorrect, 3 (C) correct.\n"
+                         "Still ungraded: 4 (B), 5 (D). Grade the ideas that failed too, or your confidence will look better than it is.\n")
+        self.assertEqual(self.run_mashup("grade", str(GYM), "5+,", "4-"), f"Graded on mashup {GYM}: 4 (B) incorrect, 5 (D) correct.\n"
+                         "`gitgud notes` compares your confidence with how often you were right.\n")
+        self.assertEqual(self.grades(local_id), [None, False, True, False, True])
+        report = self.run_mashup("report", "--no-benchmark")
+        for line in ("| Elapsed | Problem | Event | Graded | Note |", "| 1:00 | A | CE |  |  |", "| 2:00 | B | Note (75%) | incorrect | trying greedy |",
+                     "| 2:30 | C | Note (95%) | correct | sweep line |", "| Since start | Since end | Problem | Where | Event | Graded | Note |",
+                     "| 1:45:00 | 0:00 | B | mashup | AC |  |  |", "| 1:51:40 | 6:40 | D |  | Note (85%) | correct | it was parity |"):
+            self.assertIn(line, report)
+        self.assertIn("4 (B) ungraded, 5 (D) ungraded", self.run_mashup("grade", "2?3? 4? 5?"))
+        self.assertEqual(self.run_mashup("report", "--no-benchmark"), ungraded, "the grades change nothing else")
+        self.assertEqual(self.path.read_bytes(), saved)
+        self.api.assert_not_called()
+
+    def test_without_grades_it_lists_the_notes_of_the_mashup_and_asks(self):
+        local_id = self.noted_mashup()["manifest"]["id"]
+        with patch("builtins.input", side_effect=["7+", "sure", "2- 3+"]) as asked:
+            shown = self.run_mashup("grade")
+        self.assertTrue(shown.startswith(f"# Notes on mashup {local_id}\n"), "it isn't known in the Gym yet")
+        self.assertIn(f"| 2 | {training.local_label(START + 120)} | B | Note (75%) | trying greedy |\n", shown)
+        self.assertIn(f"| 5 | {training.local_label(START + 6700)} | D | Note (85%) | it was parity |\n", shown)
+        for part in ("Judge the idea, not the code", "There is no note 7: the notes are numbered 1 to 5.", "Write note numbers followed by",
+                     f"Graded on mashup {local_id}: 2 (B) incorrect, 3 (C) correct."):
+            self.assertIn(part, shown)
+        self.assertEqual(asked.call_args.args[0], "Which conjectures were correct or incorrect? (e.g. 1- 3+, Enter to skip) ")
+        before = gitgud.NOTES_FILE.read_bytes()
+        for typed in ([""], KeyboardInterrupt, EOFError):
+            with self.subTest(typed), patch("builtins.input", side_effect=typed) as asked:
+                shown = self.run_mashup("grade")
+                self.assertIn("| B | Note (75%) | incorrect | trying greedy |", shown)
+                self.assertIn("Nothing graded.", shown)
+                self.assertIn("Enter keeps the grades above", asked.call_args.args[0])
+        self.assertEqual(gitgud.NOTES_FILE.read_bytes(), before)
+        with patch("builtins.input", side_effect=[""]), patch.dict(os.environ, {"NO_COLOR": "1"}):
+            self.assertRegex(self.cli("mashup", "grade", terminal=True), r"\n  2 +\S+ \S+ +B +Note \(75%\) +incorrect +trying greedy\n")
+        self.api.assert_not_called()
+
+    def test_grades_go_to_the_latest_mashup_with_notes_or_to_the_named_one(self):
+        self.assertEqual(self.exit_code("grade"), "gitgud: no matching mashup for this handle. Run `gitgud mashup --list` or `gitgud mashup`.")
+        older = self.noted_mashup()
+        older_id, source = older["manifest"]["id"], older["manifest"]["problems"][0]
+        self.run_mashup("report", "--no-benchmark")  # finds its contest in the Gym
+        self.api.reset_mock()
+        newer_id = "bc0123456789abcd"
+        path = self.root / "newer.json"
+        path.write_text(json.dumps({"id": newer_id, "v": 1, "name": "gitgud " + newer_id, "durationMinutes": 75,
+                                    "problems": [{"letter": "A", "contestId": source["contestId"], "index": source["index"]}]}))
+        self.run_mashup("import", str(path))
+        self.assertIn(f"Graded on mashup {GYM}: 2 (B) correct.", self.run_mashup("grade", "2+"), "the newer one has no notes")
+        self.assertEqual(self.exit_code("grade", "1+", "--id", newer_id), 3)
+        self.run_mashup("note", "A", "two pointers", "60")
+        self.assertIn(f"Graded on mashup {newer_id}: 1 (A) incorrect.", self.run_mashup("grade", "1-"))
+        self.assertIn("2 (B) incorrect", self.run_mashup("grade", str(GYM), "2-"))
+        self.assertIn("3 (C) correct", self.run_mashup("grade", "3+", "--id", older_id))
+        self.assertEqual((self.grades(newer_id), self.grades(older_id)), ([False], [None, False, True, None, None]))
+        before = gitgud.NOTES_FILE.read_bytes()
+        self.assertIn("none of your mashups is known to be contest 1 in the Gym", self.exit_code("grade", "1", "2+"))
+        for wrong in (["2+"], ["0+"], ["B+"], ["B", "1+"], ["1*"], ["1+", str(GYM)], [str(GYM), "1+", "--id", older_id], ["1+", "--format", "markdown"]):
+            with self.subTest(wrong):
+                self.assertEqual(self.exit_code("grade", *wrong), 2)
+        self.assertEqual(gitgud.NOTES_FILE.read_bytes(), before)
+        self.api.assert_not_called()
+
+    def test_a_grade_never_lands_on_a_note_the_user_did_not_see(self):
+        local_id = self.noted_mashup()["manifest"]["id"]
+
+        def another_terminal(change):
+            def answer(question):
+                store = json.loads(gitgud.NOTES_FILE.read_text())
+                change(store["tester"]["mashups"][local_id])
+                training.save_json(gitgud.NOTES_FILE, store)
+                return "2+"
+            return patch("builtins.input", side_effect=answer)
+
+        with another_terminal(lambda notes: notes.append({"at": START + 8000, "letter": "A", "text": "meanwhile", "confidence": 5})):
+            self.assertIn("2 (B) correct.\nStill ungraded: 3 (C), 4 (B), 5 (D), 6 (A).", self.run_mashup("grade"))
+        with another_terminal(lambda notes: notes.pop(0)):
+            self.assertEqual(self.exit_code("grade"), 2)
+        self.assertEqual(self.grades(local_id), [True, None, None, None, None], "the grade from before, and no other")
+
+    def test_the_calibration_has_mashups_apart_and_upsolving_once_the_end_is_known(self):
+        self.noted_mashup()
+        self.run_mashup("grade", "1+", "2-", "3+", "5+")
+
+        def calibration(*args):
+            text = self.cli("notes", *args)
+            return [line for line in text.splitlines() if line.startswith(("| mashups", "| upsolving"))]
+
+        self.assertEqual(calibration(), ["| mashups | <50 | 0 | 1 | — | — |", "| mashups | 70-89 | 2 | 0 | 80% | 50%* |",
+                                         "| mashups | 90-100 | 1 | 0 | 95% | 100%* |", "| mashups | all | 3 | 1 | 85% | 67%* |"])
+        self.run_mashup("report", "--no-benchmark")
+        expected = ["| mashups | <50 | 0 | 1 | — | — |", "| mashups | 70-89 | 1 | 0 | 75% | 0%* |", "| mashups | 90-100 | 1 | 0 | 95% | 100%* |",
+                    "| mashups | all | 2 | 1 | 85% | 50%* |", "| upsolving | 70-89 | 1 | 0 | 85% | 100%* |"]
+        self.assertEqual(calibration(), expected)
+        self.assertIn("`gitgud mashup grade`", self.cli("notes"))
+        found = json.loads(self.cli("digest", "--format", "json"))["contest_calibration"]
+        self.assertEqual({where: [(b["graded"], b["ungraded"], b["avg_confidence"], b["accuracy"]) for b in buckets] for where, buckets in found.items()},
+                         {"mashup": [(0, 1, None, None), (0, 0, None, None), (1, 0, 75, 0), (1, 0, 95, 1)],
+                          "upsolving": [(0, 0, None, None), (0, 0, None, None), (1, 0, 85, 1), (0, 0, None, None)]})
+        self.now = START + 86400 + 1000
+        self.assertEqual(calibration("--days", "1"), expected[-1:], "only what was written since then")
+        self.now += 86400
+        self.assertEqual(calibration("--days", "1"), [])
 
     def test_terminal_layout_in_a_terminal_and_markdown_when_piped_or_asked(self):
         self.prepare_native()

@@ -898,6 +898,8 @@ def parse_args(argv=None):
         if args.action == "note":
             named = f"{args.gym_id} " if args.gym_id is not None else ""
             args.text, args.confidence = parse_note(ap, args.values[1:], f"gitgud mashup note {named}{args.values[0].upper()}")
+        elif args.action == "grade":
+            args.grades = " ".join(args.values)  # note_grades checks them, knowing how many notes there are
     elif command == "digest":
         if args.refresh and args.offline:
             ap.error("--refresh and --offline can't be used together")
@@ -1318,6 +1320,8 @@ def run_mashup(args, history):
                 # Which mashup, because without its ID the note went to the latest one, maybe not the one it is about.
                 print(f"{notebook.add_mashup(manifest['id'], letter, text, confidence, now_ts())}\nMashup {mashup.status(record, handle)}")
                 training.save_json(NOTES_FILE, store)
+    elif action == "grade":
+        grade_mashup(args, history, record)
     elif action == "attach":
         history.attach(record, int(args.values[0]))
         print(mashup.status(record, handle))
@@ -1358,6 +1362,25 @@ def run_mashup(args, history):
         show_report(args, build)
         if args.benchmark and not final:
             raise RuntimeError("benchmarking is available once the contest finishes (or every problem is solved) and judging ends")
+
+
+def grade_mashup(args, history, record):
+    """`gitgud mashup grade`: the user says which ideas were correct, offline, by the numbers of the notes. Unless a mashup was
+    named, it is the latest one with notes: the next one may have been generated already."""
+    handle = args.handle.lower()
+    notebook = open_notebook(handle)[1]
+    if args.local_id is None and args.gym_id is None:
+        record = next((r for r in reversed(history.for_handle(handle)) if notebook.mashup_notes(r["manifest"]["id"])), record)
+    local_id, label = record["manifest"]["id"], mashup.label(record)
+    seen = notebook.mashup_notes(local_id)
+    if not seen:
+        raise training.NotFoundError(f"you have no notes on {label}.")
+    if not args.grades:
+        show_report(args, lambda _: mashup_report.notes_document(label, seen))
+    grades = note_grades(args.grades, seen)
+    if grades:
+        print(training.update_json_file(NOTES_FILE, notes.load_store, lambda store: notes.record_grades(
+            notes.Notebook(store.setdefault(handle, {})).mashup_notes(local_id), seen, grades, label)))
 
 
 def run(args):
@@ -2503,7 +2526,8 @@ def run_offline(args):
     if args.format == "csv":
         notes.print_csv(found, args.max_break, args.show_details, args.show_topics)
     else:
-        rated = contest_notes.rated_notes(notebook, tracker, args.days)
+        records = mashup.History(data_dir() / "mashups.json").for_handle(args.handle)
+        rated = contest_notes.rated_notes(notebook, tracker, mashup.contest_ends(records, args.handle), args.days)
         show_report(args, lambda terminal: notes.document(found, tracker.now, args.days, args.max_break,
                                                           args.show_details, args.show_topics, terminal, rated))
 
@@ -2588,7 +2612,7 @@ def note_text(args):
 
 
 def note_grades(raw, seen):
-    """{number: True / False / None} for the notes in `seen`: from `raw`, what `gitgud vc grade` was given, else asked for, once
+    """{number: True / False / None} for the notes in `seen`: from `raw`, what a `grade` action was given, else asked for, once
     they have been listed. Says so and returns {} when nothing was graded."""
     if raw:
         try:

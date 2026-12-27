@@ -235,9 +235,31 @@ class ReportTests(unittest.TestCase):
                                                     ("90-100", 2, 97.5, 1)])
         text = markdown(notebook, make_tracker())
         self.assertIn("6 graded conjectures, of 7 notes with a confidence", text)
-        self.assertIn("| <50 | 2 | 35% | 50% |", text)
+        self.assertIn("| <50 | 2 | 35% | 50%* |", text)
         self.assertIn("- Result: Unknown: gitgud's caches no longer have this session", text,
                       "notes outlive the caches")
+
+    def test_a_share_over_few_graded_ideas_is_marked_as_too_early(self):
+        few, enough = notes.CALIBRATION_MIN - 1, notes.CALIBRATION_MIN
+        ideas = [note(80, i % 4 > 0) for i in range(enough)] + [note(80, None)] * 50
+        early = [note(95, i > 0) for i in range(few)] + [note(95, None)] * 50
+        legend = f"A percentage with * is from fewer than {enough} graded ideas: too few to trust it yet."
+
+        def practice(written):
+            return markdown(notes.Notebook({"sessions": {"s1": {"problem": make_problem(), "started_at": START, "notes": written}}}), make_tracker())
+
+        def contests(written):
+            return render.markdown(notes.contest_calibration_blocks({"mashup": written}, False))
+
+        for show, rows in ((practice, ("| 70-89 | 20 | 80% | 75% |", "| 90-100 | 19 | 95% | 95%* |")),
+                           (contests, ("| mashups | 70-89 | 20 | 50 | 80% | 75% |", "| mashups | 90-100 | 19 | 50 | 95% | 95%* |"))):
+            with self.subTest(show.__name__):
+                both = show(ideas + early)
+                for row in rows:
+                    self.assertIn(row, both)
+                self.assertEqual(both.count(legend), 1)
+                self.assertNotIn("*", show(ideas).replace("**", ""), "ungraded ideas don't count, and empty rows need no mark")
+        self.assertIn("| mashups | all | 39 | 100 | 87% | 85% |", contests(ideas + early))
 
     def test_timing_statistics_leave_out_solves_with_long_or_unknown_breaks(self):
         tracker, notebook = make_tracker(), notes.Notebook({})
@@ -287,7 +309,7 @@ class ReportTests(unittest.TestCase):
                      "| 30 | — | TLE | First submission |", "| 50 | — | — | Gave up |",
                      "- What blocked progress: no idea how to bound the answer",
                      "- Result: Skipped without submitting", "| 5 | — | — | Skipped |",
-                     "| 70-89 | 1 | 70% | 0% |", "- Solves counted: 0 of 0"):
+                     "| 70-89 | 1 | 70% | 0%* |", "- Solves counted: 0 of 0"):
             self.assertIn(line, text)
 
     def test_days_keep_attempts_that_ended_recently_or_are_still_open(self):

@@ -47,11 +47,12 @@ gitgud_training.py   Tracker: the stored submission log, practice sessions (acti
                      profile + weighted choice, save_json (atomic writes), shared helpers (attempt_summary, attempt_loss,
                      labels, problem_url). --smart tuning constants are at the top of the file.
 gitgud_notes.py      Practice notes: Notebook (notes per session, reminder, storing postmortem
-                     answers), the postmortem / note prompts, the `notes` report (document, CSV)
-                     with calibration and timing statistics. Its defaults are at the top of the file.
+                     answers), the postmortem / note prompts, storing the grades of contest and mashup ideas
+                     (`record_grades`), the `notes` report (document, CSV) with calibration and timing
+                     statistics. Its defaults are at the top of the file.
 gitgud_contest_notes.py   Notes on virtual contests and live rounds: contexts (start / note / grade / finish / move), which
                      participation each note belongs to, the timeline and the upsolves that the reports and the digest show
-                     (`evidence`), and the ideas for the calibration (`rated_notes`). The two limits are at the top.
+                     (`evidence`), and the ideas for the calibration (`rated_notes`, mashups too). The two limits are at the top.
 gitgud_virtual.py    Contest reports, virtual and live: score reconstruction (CF / ICPC), official results, scoring
                      validation, Elo expected-rank inversion for performance, report documents.
 gitgud_mashup.py     Mashup defaults, selection and exposure, wire format, history, native ID mapping,
@@ -137,8 +138,8 @@ passed into gitgud_virtual (not imported) so tests can mock it.
 - Durable files under `$XDG_DATA_HOME/gitgud/` (default `~/.local/share/gitgud/`) are **not caches**
   and raise on unreadable/corrupted data instead of starting over:
   - `notes.json` (`NOTES_FILE`): practice notes, postmortems, mashup notes, and `contests`: one context per `gitgud vc start` /
-    `gitgud live start`, with its notes at absolute times. Older files lack `contests`. A note there has `correct` only once
-    graded, and a context `upsolving` only if a note on a contest already played made it, not `start`.
+    `gitgud live start`, with its notes at absolute times. Older files lack `contests`. A note there or on a mashup has `correct`
+    only once graded, and a context `upsolving` only if a note on a contest already played made it, not `start`.
   - `mashups.json`: mashup manifests, originals, parameters, native IDs, and saved reports.
   - `coaching.json`: versioned per-handle coaching reviews (`facts` vs `interpretations`) and
     training objectives (`proposed` -> user-agreed `active` -> closed, append-only history & evaluations).
@@ -190,8 +191,8 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   a mashup participation stays hidden (`practice_sessions`). A final report makes no request
   unless `--refresh`, except for original rounds not saved yet; a run that does fetch also syncs public history while a letter is open.
 - Output is built as gitgud_render documents, not printed line by line. Reports
-  (`REPORT_COMMANDS` + `mashup report`, through `show_report`) print the terminal layout when
-  stdout is a terminal, Markdown otherwise (`--format` overrides); other output (the problem
+  (`REPORT_COMMANDS` + `mashup report`, through `show_report`, like the notes that `mashup grade` lists) print the terminal
+  layout when stdout is a terminal, Markdown otherwise (`--format` overrides); other output (the problem
   block, `mashup list`) is always the terminal layout. Builders take `terminal` only to shorten
   headers or leave out links: the terminal shows no URLs (except the problem link) and no Markdown
   syntax. Colors only on a terminal without NO_COLOR; bars use
@@ -258,9 +259,10 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   when the user names its contest (`note 2229 C` or `2229C`, `for_note`): without the ID, one meant for a contest without `start`
   would land in the last one. A contest played without any notes takes them the same way, in a context marked `upsolving`: about the
   last time it had been played, however long ago, and never the reason to call that contest the latest. Something synced has to say
-  that it was played, because 1C typed for C1 must not become a note on contest 1. `mashup note` has no `start` / `finish`, because
-  gitgud knows the mashups: it takes the latest or the named one (`note GYM_ID B`, `--id`), and its confirmation says which. An open
-  context is never replaced silently, and only the user moves notes to another contest (`move`).
+  that it was played, because 1C typed for C1 must not become a note on contest 1. An open context is never replaced silently, and
+  only the user moves notes to another contest (`move`).
+- `mashup note` has no `start` / `finish`, because gitgud knows the mashups: it takes the latest or the named one (`note GYM_ID B`,
+  `--id`), and its confirmation says which. `mashup grade` takes the latest one with notes, since the next may be generated already.
 - A digest never passes notes on an older contest off as the latest one (`without_report`), says when there are later notes than
   what it shows (`contest_report:ID`), and without a report `prior_exposure` is null (unknown), never `[]`.
 - Contest notes, their grades and upsolves are evidence only. `report["notes"]` are gitgud's own remarks, never the user's notes;
@@ -269,10 +271,12 @@ passed into gitgud_virtual (not imported) so tests can mock it.
 - Upsolves of a contest are worked out by `evidence` on every reading, by the rule of a mashup's (`training.later_work`): solo
   practice after the end, on a problem left unsolved, up to the first AC, and only until the user entered that contest again. The
   native submissions of a mashup are never among them: they would tell which problem a letter is.
-- **Only the user grades an idea** (`gitgud vc grade`). `correct` is about the idea, so nothing derives it from a verdict, and no
-  command adds a confidence later, with hindsight. A grade goes to the note the user saw under that number; if the notes changed
-  meanwhile, nothing is saved. The calibration keeps virtual contests, live rounds, upsolving and practice apart and always counts the
-  ungraded ideas: failed ones are the easiest to leave out, and then the confidence looks better than it is.
+- **Only the user grades an idea** (`grade` of `vc`, `live` and `mashup`, all through `notes.record_grades`). `correct` is about the
+  idea, so nothing derives it from a verdict, and no command adds a confidence later, with hindsight. A grade goes to the note the user
+  saw under that number, which counts over the whole contest or mashup; if the notes changed meanwhile, nothing is saved. The
+  calibration keeps virtual contests, live rounds, mashups, upsolving and practice apart and always counts the ungraded ideas: failed
+  ones are the easiest to leave out, and then the confidence looks better than it is. It marks a share among fewer than
+  `CALIBRATION_MIN` graded ideas, in every table. A mashup without a report has no known end, so its notes count as taken during it.
 - `live_vs_virtual` compares medians of rated live rounds and of virtual contests on unseen problems, says how many of each
   it counted, and gives no difference below `COMPARISON_MIN`. It is a gap, not a diagnosis: no output calls it anxiety.
 - Performance estimates are shown only when trustworthy (solo, standard CF/ICPC scoring

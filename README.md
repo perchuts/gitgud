@@ -114,6 +114,7 @@ gitgud mashup --preset four               # 4 problems, 150 min
 gitgud mashup --handles you,teammate      # exclude everyone's seen problems for a shared mashup
 gitgud mashup note B "trying greedy" 60   # take offline notes mid-contest (letter + optional confidence)
 gitgud mashup note 555001 B "it was parity"  # also afterwards, on an older mashup: its Gym contest ID, or --id
+gitgud mashup grade                       # which ideas were right? lists your notes and asks (or at once: grade 2+ 5-)
 gitgud mashup report                      # view results and benchmark
 gitgud mashup report --refresh            # pick up post-contest upsolves without changing the score
 gitgud mashup resubmit --open             # open Gym ACs next to original problem submission pages
@@ -300,7 +301,11 @@ gitgud vc grade 2229 2+ 4+ 5- 7+              # 5 was wrong, the others right ("
 gitgud notes                                  # how often you were right at each confidence
 ```
 
-`gitgud notes` keeps virtual contests, live rounds, upsolving and practice apart, so you can compare your judgment with and without the clock. Only ideas with a confidence count, and you can't add one later, so give it when you write the idea down. Grade the failed ones too: leaving them out makes you look better calibrated than you are, so the table also counts the ungraded.
+`gitgud live grade` and `gitgud mashup grade` do the same for live rounds and [mashups](#blind-codeforces-mashups).
+
+`gitgud notes` keeps virtual contests, live rounds, mashups, upsolving and practice apart, so you can compare your judgment with and without the clock. Only ideas with a confidence count, and you can't add one later, so give it when you write the idea down. Grade the failed ones too: leaving them out makes you look better calibrated than you are, so the table also counts the ungraded.
+
+A `*` marks a percentage from fewer than 20 graded ideas. Don't read much into it yet: even if you are really right 80% of the time, 5 ideas show 60% or less one time in four.
 
 ### Progress
 
@@ -387,8 +392,8 @@ The command always comes first (e.g. `gitgud done 40m --no-progress`). Run `gitg
 | `gitgud vc [CONTEST_ID]` | Virtual contest reports and Elo performance estimates |
 | `gitgud live [CONTEST_ID]` | Live contest reports: official result, rating change, comparison with your VCs |
 | `gitgud vc ACTION`, `gitgud live ACTION` | Notes during a contest or its upsolves: `start CONTEST_ID`, `note [CONTEST_ID] PROBLEM ["TEXT" [CONF]]`, `status`, `notes [CONTEST_ID] [PROBLEM]`, `grade [CONTEST_ID] [GRADES]`, `finish`, `move` |
-| `gitgud mashup [ACTION]` | Generate, recover, note, or report blind mashups |
-| `gitgud notes` | Timeline, confidence calibration (also of your ideas in contests), and postmortem report |
+| `gitgud mashup [ACTION]` | Generate, recover, note, grade, or report blind mashups |
+| `gitgud notes` | Timeline, confidence calibration (also of your ideas in contests and mashups), and postmortem report |
 | `gitgud digest [options]` | Read-only spoiler-safe context for review or AI agents |
 | `gitgud coach [ACTION]` | Coaching reviews, themes, hypotheses, and objectives |
 | `gitgud hint [ACTION]` | Record, evaluate, or confirm assistance while solving |

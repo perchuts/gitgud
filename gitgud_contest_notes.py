@@ -1,0 +1,365 @@
+"""Notes on a virtual contest or a live round, written while it runs: `gitgud vc` / `gitgud live` start, note, status,
+notes, finish and move.
+
+They are written offline, when nobody can tell yet which participation they belong to or when that began: `start` may run
+some minutes before or after the Codeforces clock, and a virtual contest can be played more than once. So the notes file
+has only what is certain: a *context* (the kind of contest, its ID, and when `start` ran by the local clock) with notes at
+absolute times. Which participation a note belongs to is worked out from those times whenever it is shown (`groups`) and
+never stored, so syncing again can't duplicate a note, lose it, or settle a wrong guess.
+
+Matching is conservative: a note that fits no known participation, lies between two, or may be from a try without submissions
+(which Codeforces doesn't show) keeps its local times and is shown apart. The notes are evidence only: the score, the performance, --smart and what counts as seen never read them.
+"""
+
+from collections import Counter, namedtuple
+from uuid import uuid4
+
+from gitgud_notes import clean, minutes_label, note_cells, plural, sure_label, verdict_label, verdict_span
+from gitgud_render import Span, fields, heading, para, table, title
+from gitgud_training import DAY, NotFoundError, ValidationError, local_label
+from gitgud_virtual import KINDS, clock, participations, saved_reports
+
+# Without `finish`, a context closes by itself after this long: by then a note is more likely about another contest.
+CONTEXT_SECONDS = DAY
+# A virtual contest that a context doesn't overlap can still be the one it is about if it is less than this away: `finish` or
+# `start` was typed a little off. Any further, the notes may be on another participation, unseen because nothing was submitted.
+# The same goes for each note: one from this long before the start was for another try, however late `finish` was typed.
+MATCH_SECONDS = 3600
+
+Window = namedtuple("Window", "start end")  # of a participation or of a context: [start, end)
+
+
+class ContestNotes:
+    """One handle's notes on contests of one kind (a key of KINDS), inside the notes file: {"contests": [context]}.
+
+    A context has "id", "kind", "contest_id", "started_at" (when `start` ran), "finished_at" (None until `finish`) and "notes",
+    each with "at", "index", "text" and "confidence" (0-100 or None). Like those of a mashup, the notes are never graded, so
+    they have no part in the calibration of the practice notes. Methods that change something return what to print."""
+
+    def __init__(self, notebook, kind):
+        self.notebook, self.kind, self.command = notebook, kind, KINDS[kind]["command"]
+        self.saved = notebook.data.setdefault("contests", [])
+
+    def label(self, contest_id):
+        return f"{self.kind} contest {contest_id}"
+
+    def about(self, context):
+        return (f"{self.label(context['contest_id'])} (since {local_label(context['started_at'])}, "
+                f"{plural(len(context['notes']), 'note')})")
+
+    def contexts(self, contest_id=None):
+        """The contexts of this kind, or those on one contest, oldest first."""
+        return sorted((c for c in self.saved if c["kind"] == self.kind and contest_id in (None, c["contest_id"])),
+                      key=lambda c: c["started_at"])
+
+    def noted(self, contest_id=None):
+        return [c for c in self.contexts(contest_id) if c["notes"]]
+
+    def latest(self):
+        return next(reversed(self.contexts()), None)
+
+    def without_report(self, tracker, contest_id=None):
+        """The latest context with notes, for a digest of a contest (None: the latest one) that has no saved report. Notes older
+        than the last synced participation, on another contest, aren't about the latest one: then there is None."""
+        newest = next(reversed(self.noted(contest_id)), None)
+        last = next(iter(participations(tracker, self.kind, contest_id)), None)
+        if newest and last and newest["contest_id"] != last[0] and newest["started_at"] < last[1]:
+            return None
+        return newest
+
+    def noted_starts(self, tracker, contest_id):
+        """When the participations in a contest that have notes started, by the Codeforces clock."""
+        found = groups(self.contexts(contest_id), list(played(tracker, self.kind, contest_id)))
+        return [group["started_at"] for group in found if group["official"]]
+
+    def current(self, now):
+        """The context that takes notes now, or None."""
+        return next((c for c in reversed(self.contexts())
+                     if c["finished_at"] is None and now - c["started_at"] < CONTEXT_SECONDS), None)
+
+    def require(self, now):
+        """The context that takes notes now. A note never goes anywhere by guesswork: without one, say how to open it."""
+        context = self.current(now)
+        if context is None:
+            raise NotFoundError(f"you aren't taking notes on a {self.kind} contest. Run `{self.command} start CONTEST_ID` "
+                                f"first.{self.last_closed()}")
+        return context
+
+    def for_note(self, contest_id, now):
+        """The context a new note goes to: the open one, or the latest on the contest that the user named, finished or not. Only
+        by its name does a finished one take notes, so one meant for a contest without `start` never lands in the last one."""
+        if contest_id is None:
+            return self.require(now)
+        context = next(reversed(self.contexts(contest_id)), None)
+        if context is None:
+            raise NotFoundError(f"you have no notes on {self.label(contest_id)}. Run `{self.command} start {contest_id}` first.")
+        return context
+
+    def last_closed(self):
+        """A sentence on the latest context, for when none is open ("" if there never was one)."""
+        context = self.latest()
+        if context is None:
+            return ""
+        closed = (f"finished {local_label(context['finished_at'])}" if context["finished_at"] is not None else
+                  f"started {local_label(context['started_at'])} and never finished, so they closed by themselves after a day")
+        return (f" Your last notes were on {context['contest_id']}: {closed}. `{self.command} note {context['contest_id']} PROBLEM` "
+                "still adds to them.")
+
+    def start(self, contest_id, now):
+        """Open a context. On the contest that already has the open one this changes nothing, and an open context on another
+        contest is never replaced: the error says how to close it, or how to correct a mistyped ID."""
+        context = self.current(now)
+        if context is None:
+            forgotten, before = self.latest(), next(reversed(self.contexts(contest_id)), None)
+            self.saved.append({"id": uuid4().hex, "kind": self.kind, "contest_id": contest_id, "started_at": now,
+                               "finished_at": None, "notes": []})
+            lines = [f"Taking notes on {self.label(contest_id)} since {local_label(now)}. Nothing was started or registered "
+                     "on Codeforces.",
+                     f"`{self.command} note A` adds a note and `{self.command} finish` closes them."]
+            if before:
+                lines.append(f"This counts as playing it again, apart from your notes since {local_label(before['started_at'])}.")
+            if forgotten and forgotten["finished_at"] is None and forgotten["notes"]:
+                lines.append(f"The ones on {self.about(forgotten)} had closed by themselves; "
+                             f"`{self.command} notes {forgotten['contest_id']}` still shows them.")
+            return "\n".join(lines)
+        if context["contest_id"] == contest_id:
+            return (f"Already taking notes on {self.about(context)}. If you are playing it once more, run "
+                    f"`{self.command} finish` first.")
+        raise ValidationError(
+            f"you are still taking notes on {self.about(context)}. Run `{self.command} finish` to close them (nothing is "
+            f"deleted), then `{self.command} start {contest_id}` again. If {context['contest_id']} was a typo, "
+            f"`{self.command} move {context['contest_id']} {contest_id}` corrects it.")
+
+    def add(self, context, index, text, confidence, now):
+        """Add a note to `context`, which was read before the user typed the text. It goes where they meant it even if another
+        terminal finished that context meanwhile, or the file no longer has it. The time is since `start` (see `groups`), or for a
+        context that was already closed, when it began: the user should see which notes they added to."""
+        saved = next((c for c in self.saved if c["id"] == context["id"]), None)
+        if saved is None:
+            self.saved.append(saved := context)
+        saved["notes"].append({"at": now, "index": index, "text": clean(text), "confidence": confidence})
+        number = sum(note["index"] == index for note in saved["notes"])
+        if now >= open_time(context).end:
+            return (f"Note {number} on {saved['contest_id']}{index}{sure_label(confidence)}, added to your notes since "
+                    f"{local_label(saved['started_at'])}.")
+        elapsed = minutes_label(max(0, now - saved["started_at"]) // 60)
+        return f"Note {number} on {saved['contest_id']}{index} at {elapsed}{sure_label(confidence)}."
+
+    def finish(self, now):
+        context = self.require(now)
+        context["finished_at"] = now
+        return (f"Closed your notes on {self.label(context['contest_id'])}: {plural(len(context['notes']), 'note')} saved.\n"
+                f"`{self.command} {context['contest_id']}` syncs with Codeforces and shows the full report, and "
+                f"`{self.command} note {context['contest_id']} PROBLEM` still adds a note.")
+
+    def move(self, contest_id, kind, new_id, now):
+        """File the latest context on a contest under another contest or kind: the way back from a mistyped ID, or from `vc` in
+        a live round. Only the user can tell that it was a mistake, so gitgud never does this by itself."""
+        context, target = next(reversed(self.contexts(contest_id)), None), ContestNotes(self.notebook, kind)
+        if context is None:
+            raise NotFoundError(f"you have no notes on {self.label(contest_id)}.")
+        there = target.current(now)
+        if context is self.current(now) and there is not None and there is not context:
+            raise ValidationError(f"you are also taking notes on {target.about(there)}. Run `{target.command} finish` first.")
+        context.update(kind=kind, contest_id=new_id)
+        return f"Moved your notes from {self.label(contest_id)} to {target.about(context)}."
+
+    def status_document(self, tracker):
+        """`gitgud vc status`. The local start is always there; next to it, Codeforces' own once something synced has it."""
+        now, context = tracker.now, self.current(tracker.now)
+        if context is None:
+            return [para([f"You aren't taking notes on a {self.kind} contest. ", Span(f"{self.command} start CONTEST_ID", "code"),
+                          f" opens them.{self.last_closed()}"])]
+        started, contest_id = context["started_at"], context["contest_id"]
+        official = next(reversed(nearby(context, self.contexts(contest_id), list(played(tracker, self.kind, contest_id)))), None)
+        if official is None:
+            codeforces = "start not synced yet, so its clock may differ"
+        elif now < official.start:
+            codeforces = f"starts {local_label(official.start)}, in {clock(official.start - now)}"
+        else:
+            over = now >= official.end
+            codeforces = (f"started {local_label(official.start)}, "
+                          + (f"over for {clock(now - official.end)}" if over else f"{clock(now - official.start)} elapsed"))
+        counts = Counter(note["index"] for note in context["notes"])
+        by_problem = ", ".join(f"{index} {counts[index]}" for index in sorted(counts, key=lambda i: (i[0], int(i[1:] or 0))))
+        return [title(f"Taking notes on {self.label(contest_id)}"), fields([
+            ("Local start", [local_label(started), " (when you ran ", Span(f"{self.command} start", "code"), ")"]),
+            ("Elapsed", f"{clock(now - started)} since then"), ("Codeforces", codeforces),
+            ("Notes", str(counts.total()) + (f" ({by_problem})" if counts else ""))])]
+
+    def notes_document(self, tracker, contest_id=None, index=None):
+        """`gitgud vc notes`: those of the open context (else the latest), or all on one contest; `index`: only on that problem."""
+        if contest_id is None:
+            chosen = [self.current(tracker.now) or self.latest() or self.require(tracker.now)]
+            contest_id = chosen[0]["contest_id"]
+        else:
+            chosen = self.contexts(contest_id)
+            if not chosen:
+                raise NotFoundError(f"you have no notes on {self.label(contest_id)}.")
+        doc = [title(f"Notes on {self.label(contest_id)}")]
+        wanted = [{**c, "notes": [n for n in c["notes"] if c in chosen and index in (None, n["index"])]} for c in self.contexts(contest_id)]
+        for group in groups(wanted, list(played(tracker, self.kind, contest_id))):
+            events, after = note_events(group)
+            doc.append(para(timing_label(group), style="dim"))
+            if events:
+                doc.append(event_table(events, "Elapsed", "elapsed_seconds", times=True))
+            if after:
+                doc += [heading("After the contest", 3), event_table(after, "Since end", "since_end_seconds", times=True)]
+        if len(doc) == 1:
+            doc.append(para(f"No notes{f' on {index}' if index else ''} yet."))
+        if any(c not in chosen for c in self.noted(contest_id)):
+            doc.append(para(["There are more, from another time you took notes on it: ",
+                             Span(f"{self.command} notes {contest_id}", "code"), "."], style="dim"))
+        return doc
+
+
+# --- Which participation a note belongs to ----------------------------------------
+
+def open_time(context):
+    """When a context took notes. One that is still open can meet its participation until it closes by itself."""
+    closes = context["started_at"] + CONTEXT_SECONDS
+    return Window(context["started_at"], closes if context["finished_at"] is None else min(closes, context["finished_at"]))
+
+
+def played(tracker, kind, contest_id):
+    """{Window: submissions} of every participation in a contest that is known without asking Codeforces, oldest first: those with
+    a saved report or synced submissions.
+
+    A live round has a single one, which starts at once for everybody: at the time in the contest list, submissions or not. A
+    report saved before Codeforces delayed the round has the old time, so it only counts when the list lacks the round."""
+    reports = [r for r in saved_reports(tracker.data, kind) if r["contestId"] == contest_id]
+    submissions = {start: found for _, start, _, found in participations(tracker, kind, contest_id)}
+    contest = tracker.contests.get(contest_id, {})
+    duration, scheduled = contest.get("durationSeconds"), contest.get("startTimeSeconds")
+    starts = list(submissions)
+    if kind == "live" and duration and scheduled:
+        reports, starts = [r for r in reports if r["started_at"] == scheduled], [scheduled]
+    durations = {r["started_at"]: r["duration_seconds"] for r in reports}
+    for start in starts:
+        durations.setdefault(start, duration)
+    return {Window(start, start + durations[start]): submissions.get(start, []) for start in sorted(durations)}
+
+
+def overlap(a, b):
+    return a.start < b.end and b.start < a.end
+
+
+def nearby(context, contexts, windows):
+    """The participations a context can be about, given all the `contexts` on its contest. A live round is played only once; of a
+    virtual contest, those the context overlaps, else those less than MATCH_SECONDS away. The latter only if no other context
+    overlaps them: `finish` and `start` are how the user says that they are playing it again."""
+    if context["kind"] == "live":
+        return windows
+    time = open_time(context)
+    return ([w for w in windows if overlap(time, w)]
+            or [w for w in windows if w.start - time.end < MATCH_SECONDS and time.start - w.end < MATCH_SECONDS
+                and not any(overlap(open_time(c), w) for c in contexts)])
+
+
+def place(at, context, near, windows):
+    """(the participation of a note, "before" / "during" / "after" it), or (None, None) when that can't be told. During one it is
+    certain. Outside, only those `near` its context count, and between two of them the note could be about either; so it could if
+    the contest was played again since, before a note added to a finished context. A note MATCH_SECONDS away or more needs a
+    context that was already open during the participation, as when upsolving that night."""
+    inside = next((w for w in windows if w.start <= at < w.end), None)
+    if inside:
+        return inside, "during"
+    earlier, later = [w for w in near if w.end <= at], [w for w in near if at < w.start]
+    if bool(earlier) == bool(later) or (earlier and earlier[-1] != [w for w in windows if w.end <= at][-1]):
+        return None, None
+    window, phase, away = (earlier[-1], "after", at - earlier[-1].end) if earlier else (later[0], "before", later[0].start - at)
+    followed = phase == "after" and context["started_at"] < window.end
+    return (window, phase) if context["kind"] == "live" or followed or away < MATCH_SECONDS else (None, None)
+
+
+def groups(contexts, windows):
+    """The notes of `contexts`, which are all those on one contest, by participation and oldest first. A group has "official" (its
+    start is Codeforces'), "started_at", "ends_at" and "notes" with their "phase" (see place). Several contexts can share a
+    participation. The notes that can't be placed stay in a group of their context, with its local start and no end or phase."""
+    found = {}
+    for context in contexts:
+        near = nearby(context, contexts, windows)
+        for note in context["notes"]:
+            window, phase = place(note["at"], context, near, windows)
+            group = found.setdefault(window or context["id"], {
+                "official": window is not None, "started_at": window.start if window else context["started_at"],
+                "ends_at": window.end if window else None, "notes": []})
+            group["notes"].append({**note, "phase": phase})
+    for group in found.values():
+        group["notes"].sort(key=lambda note: note["at"])
+    return sorted(found.values(), key=lambda group: group["started_at"])
+
+
+# --- What the reports and the digest show -------------------------------------------
+
+def note_events(group):
+    """(the notes before and during the contest, those after its end) as timeline events."""
+    events = [{"at": n["at"], "elapsed_seconds": n["at"] - group["started_at"], "index": n["index"], "type": "note",
+               "phase": n["phase"], "text": n["text"], "confidence": n.get("confidence")} for n in group["notes"]]
+    return ([e for e in events if e["phase"] != "after"],
+            [{**e, "since_end_seconds": e["at"] - group["ends_at"]} for e in events if e["phase"] == "after"])
+
+
+def evidence(notebook, tracker, kind, contest_id, started_at=None):
+    """The notes on one participation next to its submissions, as plain data: what the digest exports and timeline_blocks shows.
+    `started_at` is the participation's, from its saved report; None (no report) takes the latest one with notes. A live round
+    has only one, even if its report was saved with a start that Codeforces changed later.
+
+    Only what was recorded, with its time: when an idea came or a problem was dropped is for the reader to judge."""
+    known = played(tracker, kind, contest_id)
+    found = groups(ContestNotes(notebook, kind).contexts(contest_id), list(known))
+    if started_at is None:
+        group = found[-1]
+    else:
+        if kind == "live":
+            started_at = next(iter(known)).start
+        group = next((g for g in found if g["official"] and g["started_at"] == started_at),
+                     {"official": True, "started_at": started_at, "ends_at": None, "notes": []})
+    start = group["started_at"]
+    submissions = next((s for w, s in known.items() if group["official"] and w.start == start), [])
+    timeline = [{"at": s["creationTimeSeconds"], "elapsed_seconds": s["creationTimeSeconds"] - start, "index": s["problem"]["index"],
+                 "type": "submission", "phase": "during", "verdict": verdict_label(s.get("verdict")),
+                 "raw_verdict": s.get("verdict"), "submission_id": s.get("id")}
+                for s in sorted(submissions, key=lambda s: (s["creationTimeSeconds"], s.get("id", 0)))]
+    events, after = note_events(group)
+    return {"note_timing": {"source": "official" if group["official"] else "local", "started_at": start},
+            # The sort is stable: a submission stays before a note of the same second.
+            "contest_timeline": sorted(timeline + events, key=lambda event: event["at"]), "post_contest_notes": after,
+            "unassigned_notes": [{**event, "local_started_at": g["started_at"]} for g in found
+                                 if not g["official"] and g is not group for event in note_events(g)[0]]}
+
+
+def signed_clock(seconds):
+    """h:mm:ss from the start, as in the report; negative before it."""
+    return ("-" if seconds < 0 else "") + clock(abs(seconds))
+
+
+def timing_label(group):
+    if group["official"]:
+        return f"Elapsed since the Codeforces start, {local_label(group['started_at'])}."
+    return f"Elapsed since your local start, {local_label(group['started_at'])}: no synced participation matches these notes yet."
+
+
+def event_table(events, header, field, times=False):
+    """Timeline events with the time in `field` under `header`; `times` adds the local date and time."""
+    return table([*([("Time", "<")] if times else []), (header, ">"), ("Problem", "<"), ("Event", "<"), ("Note", "<")],
+                 [[*([local_label(e["at"])] if times else []), signed_clock(e[field]), e["index"],
+                   *(note_cells(e) if e["type"] == "note" else (verdict_span(e["raw_verdict"]), ""))] for e in events])
+
+
+def timeline_blocks(found, kind, contest_id):
+    """The timeline of a contest report, from evidence(). Without notes there is nothing: the report stays as it was."""
+    doc = []
+    timing = found["note_timing"]
+    if any(event["type"] == "note" for event in found["contest_timeline"]):
+        doc.append(heading("Timeline"))
+        if timing["source"] == "local":
+            doc.append(para(timing_label({"official": False, **timing}), style="dim"))
+        doc.append(event_table(found["contest_timeline"], "Elapsed", "elapsed_seconds"))
+    if found["post_contest_notes"]:
+        doc += [heading("After the contest"), event_table(found["post_contest_notes"], "Since end", "since_end_seconds")]
+    if found["unassigned_notes"]:
+        more = plural(len(found["unassigned_notes"]), "more note")
+        doc.append(para([Span(f"{more} on this contest can't be tied to a participation: ", "warn"),
+                         Span(f"{KINDS[kind]['command']} notes {contest_id}", "code"), Span(".", "warn")]))
+    return doc

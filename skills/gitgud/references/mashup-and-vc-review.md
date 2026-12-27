@@ -31,12 +31,16 @@
 
 ## 3. Evidence-Based Postmortem Analysis
 
-Read `mashup.problems`, `mashup.contest_timeline`, `mashup.upsolve_timeline`, and `mashup.benchmark` together:
+Read `mashup.problems`, `mashup.contest_timeline`, `mashup.upsolve_timeline`, and `mashup.benchmark` together. A virtual or live contest has `problems`, `contest_timeline` and `post_contest_notes`:
 
 1. **Separate what the timestamps actually prove from what they cannot prove:**
    - `ac_elapsed_seconds`: cumulative time from contest start.
    - `since_previous_ac_seconds`: time from the latest prior AC (same metric as the benchmark). Remember that switching between problems can distort `since_previous_ac_seconds` (e.g., spending 30m stuck on B, switching to C and solving C in 10m makes C look like 40m).
    - **Never invent reasoning vs. implementation vs. debugging splits without supporting notes or submission timestamps.** When notes exist (e.g. idea noted at 22m, first WA at 35m, AC at 58m), you *can* separate reasoning (0–22m), implementation (22–35m), and debugging (35–58m). When notes are absent, state plainly what is unknown.
+   - **Read the user's notes on a contest for what they are:** a time and their words. The first event on a problem is the latest it can have been opened, not when it was. A gap between a note such as "solution found" and the first submission is implementation time only if nothing on another problem lies between. Notes on another problem show a switch; none on a problem without submissions means unknown, not unread.
+   - Compare the confidence before a submission with its verdict, over several problems: one 95% before a WA is an anecdote.
+   - `note_timing.source: "local"` or `unassigned_notes`: the times don't fit the contest clock, so compare them only with each other. They may be from another try at the same contest.
+   - Few or no notes is no fault. Suggest `gitgud vc start CONTEST_ID` for the next contest only if they would have settled something here.
 2. **Read benchmarks carefully:**
    - Look at `faster_than_solvers`, `ahead_of_everyone`, `solve_rate`, `tried_failed`, and `never_submitted` together.
    - High `never_submitted` inflates `ahead_of_everyone` (entrants may never have reached the problem due to contest order).

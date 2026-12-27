@@ -204,6 +204,11 @@ def date_label(timestamp):
     return datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
+def local_label(timestamp):
+    """A contest is remembered by the local clock, unlike the UTC dates of the training log."""
+    return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
+
+
 def key(problem):
     return f"{problem['contestId']}:{problem['index']}"
 

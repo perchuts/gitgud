@@ -6,7 +6,7 @@ Ratings, tags, and solver counts stay hidden by default so you train like in a r
 - [Blind solo practice & smart picks](#blind-solo-practice) — one unseen problem at a time, biased toward weak topics
 - [Blind Codeforces mashups](#blind-codeforces-mashups) — native Gym contests with speed benchmarks against rated participants
 - [Thought-process notes](#thought-process-notes) — timestamped ideas, confidence calibration, and postmortems
-- [Contests & progress](#contests--progress) — live rounds and virtual contests, reported apart and compared
+- [Contests & progress](#contests--progress) — live rounds and virtual contests, reported apart and compared, with your notes on the timeline
 - [AI coaching](#ai-coaching) — spoiler-safe context, persistent reviews, hint tracking, and statement capture for local agents
 
 ## Quick start
@@ -113,6 +113,7 @@ gitgud mashup                             # generate a trio (105 min) and open t
 gitgud mashup --preset four               # 4 problems, 150 min
 gitgud mashup --handles you,teammate      # exclude everyone's seen problems for a shared mashup
 gitgud mashup note B "trying greedy" 60   # take offline notes mid-contest (letter + optional confidence)
+gitgud mashup note 555001 B "it was parity"  # also afterwards, on an older mashup: its Gym contest ID, or --id
 gitgud mashup report                      # view results and benchmark
 gitgud mashup report --refresh            # pick up post-contest upsolves without changing the score
 gitgud mashup resubmit --open             # open Gym ACs next to original problem submission pages
@@ -208,6 +209,8 @@ Run `gitgud notes` to see your timeline alongside confidence calibration:
 
 Export with `gitgud notes --days 30 > review.md` or `gitgud notes --format csv > notes.csv`. Notes never affect `--smart`.
 
+These are notes on your current practice problem. During a contest, use [`gitgud vc note` or `gitgud live note`](#notes-during-a-contest), and in a mashup `gitgud mashup note`.
+
 ## Contests & progress
 
 After a virtual contest on Codeforces, run `gitgud vc 1975` (or `gitgud vc` for your last 5):
@@ -237,6 +240,48 @@ Solved 5/9 · official score 5230 · rank 640
 `gitgud live --list` ends with your median performance in rated live rounds next to that of your virtual contests on unseen problems, from the saved reports of the last year (at least 3 of each). Agents see the same comparison and can review live rounds apart from virtual ones. Rounds you entered out of competition are listed as unofficial, with a reconstructed score, and stay out of the comparison. Results are re-read for 3 days after a round, since hacks and rating updates can still change them.
 
 Performance estimates appear only when scoring validates against official standings and the field has at least 20 rated opponents. Upsolves don't affect the score. Team contests are left out.
+
+### Notes during a contest
+
+Write down what you think while you play, on any problem, solved or not. Everything here but the last command works offline and does nothing on Codeforces, where you still start the contest yourself:
+
+```bash
+gitgud vc start 2229                          # a little before or after you start it on Codeforces
+gitgud vc note C1                             # asks for the note and how sure you are
+gitgud vc note B "exchange argument works" 80 # or all at once
+gitgud vc notes                               # what you wrote so far (`notes B`: on one problem)
+gitgud vc finish                              # optional
+gitgud vc 2229                                # sync, and the report with your notes
+```
+
+```text
+Timeline
+   Elapsed  Problem  Event       Note
+  -0:01:30  A        Note        reading everything first
+   0:04:12  A        Note (95%)  implementation ready
+   0:07:31  A        AC
+   0:09:45  B        Note        sort by deadline?
+   0:18:20  B        Note (80%)  exchange argument works
+   0:24:11  B        WA
+   0:27:42  B        AC
+   0:31:02  C1       Note        looks like a recurrence
+   0:48:55  C1       Note        stuck, switching to D
+
+After the contest
+  Since end  Problem  Event  Note
+    0:14:00  C1       Note   it was just parity
+```
+
+`gitgud live start 2302`, `gitgud live note A` and the rest do the same in a live round, apart from your virtual contests.
+
+- **`start` and `finish`** say which contest your notes are for, since gitgud can't see what you play until you sync. (It made your mashups, so those need neither.) `finish` is optional, unless you want to `start` another contest, or the same one again, within a day.
+- **Times:** until you sync, they count from `start`; then from the official start, so it doesn't matter if you ran `start` some minutes off. `gitgud vc status` shows both.
+- **The same contest again:** run `finish`, then `start`. Each participation keeps its own notes. The ones that fit none, such as those of a try without submissions, stay in `gitgud vc notes 2229` with their local times, and the report says so.
+- **After the contest:** `gitgud vc note 2229 C1 "it was parity"` adds a note at any time, also once it is finished. (Without the ID, `note` needs an open contest, so that a note on a new one never lands in the last.) Another `start` counts as playing it again.
+- **Wrong contest:** `gitgud vc move 2230 2229` (or `gitgud vc move 2229 live`) files your latest notes on it where they belong.
+- An open contest closes by itself after a day. Notes never change a score, a performance estimate or a pick.
+
+### Progress
 
 - `gitgud stats` — practice sessions, completion rate (skips excluded), difficulty feelings, and reported work vs. time open including breaks.
 - `gitgud solved` — all your Codeforces solves by year, month, and rating (shared Div. 1/2 tasks counted once).
@@ -320,6 +365,7 @@ The command always comes first (e.g. `gitgud done 40m --no-progress`). Run `gitg
 | `gitgud topics` | Weak-topic profile used by `--smart` |
 | `gitgud vc [CONTEST_ID]` | Virtual contest reports and Elo performance estimates |
 | `gitgud live [CONTEST_ID]` | Live contest reports: official result, rating change, comparison with your VCs |
+| `gitgud vc ACTION`, `gitgud live ACTION` | Notes during a contest: `start CONTEST_ID`, `note [CONTEST_ID] PROBLEM ["TEXT" [CONF]]`, `status`, `notes [CONTEST_ID] [PROBLEM]`, `finish`, `move` |
 | `gitgud mashup [ACTION]` | Generate, recover, note, or report blind mashups |
 | `gitgud notes` | Timeline, confidence calibration, and postmortem report |
 | `gitgud digest [options]` | Read-only spoiler-safe context for review or AI agents |
@@ -371,7 +417,7 @@ Command-specific flags (CLI only): `--show`/`--path` (`config`), `--days N` (`st
 
 - **Config:** `~/.config/gitgud/config` (and optional `codeforces.json` API credentials).
 - **Caches (`~/.cache/gitgud/` or `$XDG_CACHE_HOME/gitgud/`):** problem catalog, submission history, active problem & sessions, cached VC standings, and captured statements.
-- **Durable data (`~/.local/share/gitgud/` or `$XDG_DATA_HOME/gitgud/`):** notes & postmortems (`notes.json`), mashups (`mashups.json`), coaching memory (`coaching.json`), hints (`hints.json`), and solution snapshots (`code.json`, `code_snapshots/`). Survives clearing the cache.
+- **Durable data (`~/.local/share/gitgud/` or `$XDG_DATA_HOME/gitgud/`):** notes, also those on contests, & postmortems (`notes.json`), mashups (`mashups.json`), coaching memory (`coaching.json`), hints (`hints.json`), and solution snapshots (`code.json`, `code_snapshots/`). Survives clearing the cache.
 
 Multiple terminals can run `gitgud` concurrently—each run merges only what it changed. Public API requests are spaced at least 2 seconds apart.
 

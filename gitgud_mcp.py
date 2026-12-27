@@ -46,6 +46,8 @@ CALL_TIMEOUT_SECONDS = 60
 REFRESH_TIMEOUT_SECONDS = 600  # the first benchmark of a mashup reads up to two pages per original round, 2 s apart
 MAX_HISTORY = 20               # reviews in one answer
 USER_ONLY_FIELDS = ("status", "new_status", "conclusion", "agreed_by_user")  # of an objective or its evaluation
+# What of a contest a refresh leaves out, since gitgud_digest has it.
+DIGEST_EVIDENCE = ("problems", "contest_timeline", "upsolve_timeline", "post_contest_notes", "unassigned_notes", "benchmark")
 MAX_ERROR_CHARS = 600
 PROBE_PREFIX = ".gitgud-mcp-probe-"
 QUIET = threading.Lock()       # redirect_stderr is process-wide, and each tool call runs in its own thread
@@ -173,7 +175,7 @@ def refresh(mashup=None, vc=None, live=None, practice=False, benchmark=True):
     shown = found[kind]
     unsynced = f"mashup_sync:{shown['local_id']}" if kind == "mashup" else f"contest_sync:{value}"
     return {**answer, "contest_synced": failure is None and not any(u["component"] == unsynced for u in unavailable),
-            kind: {k: v for k, v in shown.items() if k not in ("problems", "contest_timeline", "upsolve_timeline", "benchmark")},
+            kind: {k: v for k, v in shown.items() if k not in DIGEST_EVIDENCE},
             **({"mashups": found["mashups"]["pointers"]} if kind == "mashup" else {}), "freshness": found["freshness"]}
 
 

@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 
 from gitgud_hints import HINT_MARKS, hint_label, of_session, phase_in
 from gitgud_render import Span, fields, heading, items, para, table, title
-from gitgud_training import DAY, date_label, duration_label, problem_url, session_label
+from gitgud_training import DAY, NON_PENALIZED, date_label, duration_label, problem_url, session_label
 
 # With --notes, plain `gitgud` reminds you to take notes once the active problem has been open
 # this many minutes without any (`--note-reminder MIN`; 0 = never).
@@ -113,6 +113,11 @@ def plural(count, word):
     return f"{count} {word}{'' if count == 1 else 's'}"
 
 
+def sure_label(confidence):
+    """How the confirmation of a new note repeats its confidence, if it has one."""
+    return f" ({confidence}% confident)" if confidence is not None else ""
+
+
 class Notebook:
     """One handle's notes inside the notes file: {"sessions": {session id: entry}}.
 
@@ -125,6 +130,7 @@ class Notebook:
 
     Mashup notes live apart, in {"mashups": {local id: [note]}}: a note there has "at", "letter",
     "text" and "confidence" (missing in notes from older versions). They are never graded.
+    Those of virtual contests and live rounds are in "contests": see gitgud_contest_notes.
     """
 
     def __init__(self, data):
@@ -140,8 +146,7 @@ class Notebook:
         entries = self.data.setdefault("mashups", {}).setdefault(local_id, [])
         entries.append({"at": now, "letter": letter, "text": clean(text), "confidence": confidence})
         number = sum(entry["letter"] == letter for entry in entries)
-        sure = f" ({confidence}% confident)" if confidence is not None else ""
-        return f"Note {number} on {letter}{sure}."
+        return f"Note {number} on {letter}{sure_label(confidence)}."
 
     @staticmethod
     def new_entry(problem, started_at):
@@ -157,9 +162,8 @@ class Notebook:
         elapsed = max(0, now - active["picked_at"])
         entry["notes"].append({"text": clean(text), "confidence": confidence, "at": now,
                                "elapsed_seconds": elapsed, "correct": None})
-        sure = f" ({confidence}% confident)" if confidence is not None else ""
         return (f"Note {len(entry['notes'])} on {active['contestId']}{active['index']} "
-                f"at {minutes_label(elapsed // 60)}{sure}.")
+                f"at {minutes_label(elapsed // 60)}{sure_label(confidence)}.")
 
     def reminder(self, active, now, minutes):
         """What plain `gitgud` prints once the active problem has been open `minutes` minutes
@@ -537,6 +541,24 @@ def time_label(a):
 
 def verdict_style(verdict):
     return "good" if verdict == "AC" else ("warn" if verdict == "CE" else "bad")
+
+
+# The cells of a contest's timeline, for mashups, virtual contests and live rounds alike.
+
+def verdict_span(verdict):
+    if verdict == "OK":
+        style = "good"
+    elif verdict in NON_PENALIZED:  # still judging, compilation errors and the like
+        style = "warn"
+    else:
+        style = "bad"
+    return Span(verdict_label(verdict), style)
+
+
+def note_cells(note):
+    confidence = note.get("confidence")
+    label = "Note" if confidence is None else f"Note ({confidence}%)"
+    return Span(label, "note"), note["text"]
 
 
 def timeline_table(a, terminal):

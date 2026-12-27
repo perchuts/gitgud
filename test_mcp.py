@@ -509,6 +509,39 @@ class ReviewTests(ReviewCase):
         self.assertEqual(self.use("gitgud_coach_summary")["recurring_patterns"][0]["events"], 1)
         self.assertEqual(self.use("gitgud_coach_history")["reviews"][0]["summary"], "About the VC")
 
+    def test_the_notes_on_a_contest_come_with_its_digest(self):
+        start = self.now - 3 * 86400
+        context = {"id": "a" * 32, "kind": "virtual", "contest_id": 1975, "started_at": start - 120, "finished_at": None, "notes": [
+            {"at": start - 60, "index": "D", "text": "Read it first", "confidence": None},
+            {"at": start + 300, "index": "D", "text": "root it, then *greedy* | 1975D", "confidence": 85},
+            {"at": start + 2000, "index": "E", "text": "no idea", "confidence": 0},
+            {"at": start + 7300, "index": "E", "text": "it was HLD", "confidence": None}]}
+        round_start = self.now - 100 * 86400
+        live = {**context, "id": "b" * 32, "kind": "live", "contest_id": 1817, "started_at": round_start - 60,
+                "notes": [{"at": round_start + 60, "index": "A", "text": "never submitted", "confidence": 5}]}
+        training.save_json(self.data / "notes.json", {"tester": {"contests": [context, live]}})
+        self.answer_from(**self.virtual())
+        synced = self.use("gitgud_refresh", vc="1975")
+        self.assertTrue(synced["contest_synced"])
+        self.assertEqual(synced["virtual_contest"]["note_timing"], {"source": "official", "started_at": start})
+        self.assertNotIn("greedy", json.dumps(synced), "a refresh leaves the evidence to the digest")
+        before = self.files()
+        found = self.use("gitgud_digest", vc="1975")
+        self.assertEqual(timeless(found), timeless(self.cli("digest", "--vc", "1975", "--no-coaching", "--no-show-details", "--no-show-topics")))
+        contest = found["virtual_contest"]
+        self.assertEqual([(e["elapsed_seconds"], e["phase"], e["index"], e.get("text", e.get("verdict")), e.get("confidence")) for e in contest["contest_timeline"]],
+                         [(-60, "before", "D", "Read it first", None), (300, "during", "D", "root it, then *greedy* | 1975D", 85),
+                          (900, "during", "D", "AC", None), (2000, "during", "E", "no idea", 0)])
+        self.assertEqual([(e["since_end_seconds"], e["text"]) for e in contest["post_contest_notes"]], [(100, "it was HLD")])
+        for spoiler in ("1975E", "Chain Queries", "data structures", "2100", "1900", "1234", self.done):
+            self.assertNotIn(spoiler, json.dumps(contest))
+        unsynced = self.use("gitgud_refresh", live="1817")
+        self.assertEqual((unsynced["refreshed"], unsynced["contest_synced"]), (True, False))
+        saved = self.use("gitgud_digest", live="1817")
+        self.assertEqual([(e["elapsed_seconds"], e["text"], e["confidence"]) for e in saved["live_contest"]["contest_timeline"]], [(60, "never submitted", 5)])
+        self.assertIsNone(saved["live_contest"]["score"])
+        self.assertEqual({k: v for k, v in self.files().items() if "/data/" in k}, {k: v for k, v in before.items() if "/data/" in k})
+
     def test_a_contest_that_did_not_sync_says_so(self):
         self.answer_from(**{**self.virtual(), "contest.standings": {"error": "https://x/api/y?apiKey=k&apiSig=s"}})
         found = self.use("gitgud_refresh", vc="1975")

@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 
 import gitgud_artifacts as artifacts
 import gitgud_coach as coach
+import gitgud_contest_notes as contest_notes
 import gitgud_hints as hints
 import gitgud_mashup as mashup
 import gitgud_mashup_report as mreport
@@ -771,9 +772,39 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
     if scope in ("vc", "live"):
         kind = "live" if scope == "live" else "virtual"
         rep = next((r for r in virtual.saved_reports(tracker.data, kind) if contest_id in ("latest", r["contestId"])), None)
+        mine, wanted = contest_notes.ContestNotes(notebook, kind), None if contest_id == "latest" else contest_id
+        newest, synced = mine.without_report(tracker, wanted), virtual.participations(tracker, kind, wanted)
+        if rep is None and newest is None:
+            which = f"this {kind} contest ({contest_id})"
+            if wanted is None:
+                which = f"your latest {kind} contest ({synced[0][0]})" if synced else f"any {kind} contest (latest)"
+            raise NotFoundError(f"no saved report of {which}; refresh it first")
+        contest_id = rep["contestId"] if rep else newest["contest_id"]
+        noted = contest_notes.evidence(notebook, tracker, kind, contest_id, rep["started_at"] if rep else None)
+        shown_at = noted["note_timing"]["started_at"]
+        # Later notes must not go unmentioned: on this contest, played again since, or on another one. Without a report, nor must
+        # a later participation, because then what is shown is only the latest one with notes.
+        later = [(start, contest_id) for start in mine.noted_starts(tracker, contest_id)]
+        if newest and newest["contest_id"] != contest_id:
+            later.append((newest["started_at"], newest["contest_id"]))
         if rep is None:
-            raise NotFoundError(f"no saved report of {'any' if contest_id == 'latest' else 'this'} {kind} contest ({contest_id}); refresh it first")
-        contest_id = rep["contestId"]
+            later += [(start, cid) for cid, start, _, _ in synced]
+        start, cid = max(later, default=(shown_at, contest_id))
+        if start > shown_at:
+            unavailable.append({"component": f"contest_report:{cid}",
+                                "reason": f"{mine.label(cid)}, {date_label(start)}, is later than what is shown here and has no saved report",
+                                "recovery": f"pass --refresh; `{mine.command} notes {cid}` shows any notes on it"})
+        if rep is None:
+            unavailable.append({"component": "contest_report", "reason": f"no saved report of {mine.label(contest_id)}, only the notes on it",
+                                "recovery": f"pass --refresh or run `{mine.command} {contest_id}` once there is a submission"})
+            # None, not []: nobody has checked yet which problems the user had seen.
+            rep = {"contestId": contest_id, "name": tracker.contests.get(contest_id, {}).get("name"), "prior_exposure": None,
+                   "started_at": shown_at if noted["note_timing"]["source"] == "official" else None}
+        if noted["unassigned_notes"]:
+            unavailable.append({"component": "contest_notes",
+                                "reason": f"{notes.plural(len(noted['unassigned_notes']), 'note')} on this contest can't be tied to a participation (unassigned_notes)",
+                                "recovery": "pass --refresh if the contest was played again since the last sync"})
+        note_counts = Counter(e["index"] for e in noted["contest_timeline"] + noted["post_contest_notes"] if e["type"] == "note")
         baseline = tracker.data.get("baseline", {})
         history = baseline.get("rating_history", [])
         probs = []
@@ -786,18 +817,19 @@ def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAUL
                 "first_submission_at": pr.get("first_submission_at"),
                 "solved_elapsed_seconds": pr.get("solved_elapsed_seconds"),
                 "points": pr.get("points"),
+                "note_count": note_counts[pr["problem"]["index"]],
             })
         return {
             **make_header({"kind": scope, "contest_id": contest_id}),
             f"{kind}_contest": {
                 "contest_id": rep["contestId"], "name": rep["name"],
                 "started_at": rep["started_at"], "started_at_iso": iso_utc(rep["started_at"]),
-                "duration_seconds": rep["duration_seconds"], "finished": rep["finished"],
-                "score": rep["score"], "penalty": rep["penalty"], "scoring_validated": rep.get("scoring_validated"),
+                "duration_seconds": rep.get("duration_seconds"), "finished": rep.get("finished"),
+                "score": rep.get("score"), "penalty": rep.get("penalty"), "scoring_validated": rep.get("scoring_validated"),
                 **(virtual.live_fields(rep) if scope == "live" else {}),
                 "rank": rep.get("rank"), "field_size": rep.get("field_size"),
                 "performance": rep.get("performance"), "prior_exposure": rep.get("prior_exposure", []),
-                "notes": rep.get("notes", []), "problems": probs,
+                "notes": rep.get("notes", []), "problems": probs, **noted,  # `notes` are gitgud's remarks, not the user's
             },
             "baseline": {**baseline, "rated_contests": len(history), "rating_history": history[-BASELINE_CONTESTS:]},
             **({"live_vs_virtual": virtual.live_vs_virtual(tracker.data, now)} if scope == "live" else {}),
@@ -912,8 +944,11 @@ def attachment_blocks(entry, label=""):
 
 
 def exposure_label(report):
-    """Next to every performance: an estimate on problems seen before doesn't measure a fresh contest."""
-    seen = report.get("prior_exposure") or []
+    """Next to every performance: an estimate on problems seen before doesn't measure a fresh contest. Without a report
+    (None) nobody has checked, which isn't the same as "none"."""
+    seen = report.get("prior_exposure", [])
+    if seen is None:
+        return "unknown"
     return f"{', '.join(map(str, seen))} attempted before" if seen else "none"
 
 
@@ -1039,12 +1074,13 @@ def digest_document(data, terminal=False):
     if kind in ("vc", "live"):
         vc = data["live_contest" if kind == "live" else "virtual_contest"]
         perf = vc.get("performance")
-        doc += [heading(f"{'Live' if kind == 'live' else 'Virtual'} contest {vc['contest_id']} · {vc['name']}"),
+        doc += [heading(f"{'Live' if kind == 'live' else 'Virtual'} contest {vc['contest_id']}" + (f" · {vc['name']}" if vc["name"] else "")),
                 fields([("Performance", f"{perf['bound']}{perf['rating']}" if perf else "unavailable"),
-                        ("Score / Penalty", f"{vc['score']} / {vc['penalty']}"),
+                        ("Score / Penalty", f"{vc['score']} / {vc['penalty']}" if vc["score"] is not None else "unavailable"),
                         *([("Rating", virtual.rating_label(vc))] if kind == "live" else []),
                         ("Prior exposure", exposure_label(vc))])]
         doc += virtual.comparison_blocks(data["live_vs_virtual"]) if kind == "live" else []
-        return doc + ([items(vc["notes"], style="dim")] if vc["notes"] else [])
+        doc += [items(vc["notes"], style="dim")] if vc["notes"] else []
+        return doc + contest_notes.timeline_blocks(vc, "live" if kind == "live" else "virtual", vc["contest_id"])
 
     return doc

@@ -919,6 +919,38 @@ gitgud.main()
                                       "problems": [{"index": "Z"}, p], "rows": rows},
                 "contest.ratingChanges": changes}
 
+    def test_a_note_says_which_mashup_it_went_to_and_can_name_an_older_one(self):
+        older = self.prepare_native()
+        older_id, source = older["manifest"]["id"], older["manifest"]["problems"][0]
+        self.now = START + 9000
+        self.run_mashup("report", "--no-benchmark")           # finds its contest in the Gym
+        gym = next(r for r in self.records() if r["manifest"]["id"] == older_id)["contest_id"]
+        newer_id = "bc0123456789abcd"
+        path = self.root / "newer.json"
+        path.write_text(json.dumps({"id": newer_id, "v": 1, "name": "gitgud " + newer_id, "durationMinutes": 75,
+                                    "problems": [{"letter": "A", "contestId": source["contestId"], "index": source["index"]}]}))
+        self.run_mashup("import", str(path))
+        self.api.reset_mock()
+        self.assertRegex(self.run_mashup("note", "A", "on the new one"), rf"Note 1 on A\.\nMashup {newer_id} · .* · awaiting attachment\n")
+        self.assertRegex(self.run_mashup("note", str(gym), "b", "it was parity", "90"),
+                         rf"Note 1 on B \(90% confident\)\.\nMashup {older_id} · .* · Gym {gym} · finished")
+        self.run_mashup("note", "B", "by its local ID", "--id", older_id)
+        with patch("builtins.input", side_effect=["asked for", ""]):
+            self.run_mashup("note", str(gym), "B")
+        notes = json.loads(gitgud.NOTES_FILE.read_text())["tester"]["mashups"]
+        self.assertEqual({k: [n["text"] for n in v] for k, v in notes.items()},
+                         {newer_id: ["on the new one"], older_id: ["it was parity", "by its local ID", "asked for"]})
+        with self.assertRaisesRegex(SystemExit, "none of your mashups is known to be contest 1 in the Gym"):
+            self.run_mashup("note", "1", "B", "x")
+        for args in (["note", str(gym)], ["note", str(gym), "B", "x", "--id", older_id], ["note", "0", "B", "x"],
+                     ["note", str(gym), "Z", "x"], ["note", str(gym), "B", "not", "quoted", "60"]):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                self.run_mashup(*args)
+        self.assertEqual(json.loads(gitgud.NOTES_FILE.read_text())["tester"]["mashups"], notes)
+        self.api.assert_not_called()
+        report = self.run_mashup("report", "--offline", "--no-benchmark", "--id", older_id)
+        self.assertIn("it was parity", report.split("After the end, so")[1])
+
     def test_final_reports_compare_by_default_and_cache_both_methods(self):
         record = self.prepare_native()
         self.save_catalog()

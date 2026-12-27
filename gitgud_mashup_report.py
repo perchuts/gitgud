@@ -9,7 +9,6 @@ Only an explicit benchmark reads original-round standings and prior ratings.
 import math
 import statistics
 from collections import defaultdict
-from datetime import datetime
 
 import requests
 
@@ -17,7 +16,9 @@ import gitgud_notes as notes
 import gitgud_training as training
 from gitgud_hints import hint_label
 from gitgud_mashup import source_problems, task_label
+from gitgud_notes import note_cells, verdict_span
 from gitgud_render import Span, heading, items, para, table, title
+from gitgud_training import local_label
 
 MODES = ("CONTESTANT", "VIRTUAL", "OUT_OF_COMPETITION")
 MIN_SAMPLE = 4  # fewer people than this say nothing about quartiles or a whole rating range
@@ -304,30 +305,9 @@ def elapsed(seconds):
     return f"{hours}:{rest // 60:02}:{rest % 60:02}" if hours else f"{rest // 60}:{rest % 60:02}"
 
 
-def local_label(timestamp):
-    """A contest is remembered by the local clock, unlike the UTC dates of the training log."""
-    return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
-
-
 def span(seconds):
     """Upsolves can come days later: h:mm:ss within a day, then days and hours."""
     return elapsed(seconds) if seconds < training.DAY else training.duration_label(seconds)
-
-
-def verdict_span(verdict):
-    if verdict == "OK":
-        style = "good"
-    elif verdict in training.NON_PENALIZED:  # still judging, compilation errors and the like
-        style = "warn"
-    else:
-        style = "bad"
-    return Span(notes.verdict_label(verdict), style)
-
-
-def note_cells(note):
-    confidence = note.get("confidence")
-    label = "Note" if confidence is None else f"Note ({confidence}%)"
-    return Span(label, "note"), note["text"]
 
 
 def ac_cell(p, start):

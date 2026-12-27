@@ -21,6 +21,7 @@ import requests
 
 import gitgud_artifacts as artifacts
 import gitgud_coach as coach
+import gitgud_contest_notes as contest_notes
 import gitgud_digest as digest
 import gitgud_hints as hints
 import gitgud_mashup as mashup
@@ -558,8 +559,8 @@ COMMANDS = {
     "stats": "your gitgud sessions: times, feelings, completion rate",
     "solved": "all your Codeforces solves by year, month and rating",
     "topics": "what --smart has learned about your weak topics",
-    "vc": "virtual contest reports",
-    "live": "live contest reports: official result, rating change, and how you do compared with virtual contests",
+    "vc": "virtual contest reports, and your notes while you play one (start, note, notes, finish)",
+    "live": "live contest reports (official result, comparison with virtual contests), and your notes during a round",
     "mashup": "generate a blind native Codeforces mashup or review its results",
     "notes": "your practice notes and postmortems, to read or to save as Markdown or CSV (e.g. for an LLM)",
     "digest": "export structured training context for review or external AI agents (Markdown or JSON)",
@@ -577,6 +578,15 @@ PICKING_COMMANDS = ("next", "start")
 # (`--format` overrides; `mashup report` has its own). Other output is always the terminal layout.
 REPORT_COMMANDS = ("stats", "solved", "topics", "vc", "live", "notes")
 CONTEST_COMMANDS = {"vc": "virtual", "live": "live"}  # -> gitgud_virtual.KINDS
+# What `gitgud vc` and `gitgud live` can do with the notes of a contest (see gitgud_contest_notes): action -> (arguments, help).
+CONTEST_ACTIONS = {
+    "start": ("CONTEST_ID", "open your notes on a contest, a little before or after it begins"),
+    "note": ('[CONTEST_ID] PROBLEM ["TEXT" [CONF]]', "add one on problem A, C1... (it asks for what is missing); CONTEST_ID: also if finished"),
+    "status": ("", "which contest is open, since when, and the notes per problem"),
+    "notes": ("[CONTEST_ID] [PROBLEM]", "show them: the open contest's, else the latest one's"),
+    "finish": ("", "close them (optional: reports have the notes anyway, and nothing is deleted)"),
+    "move": ("CONTEST_ID NEW_ID|vc|live", "file your latest notes on a contest under another one, after a mistake"),
+}
 REPORT_FORMATS = ("terminal", "markdown")
 AGENT_FORMATS = ("terminal", "markdown", "json")
 # Commands that only use the local files and never contact Codeforces (see run_offline; `digest --refresh` syncs read-only).
@@ -847,8 +857,12 @@ def command_parser(command):
                         help="leave solves whose time open exceeds your reported working time by more than MIN "
                              f"minutes out of the timing statistics (default: {notes.DEFAULT_MAX_BREAK_MINUTES})")
     if command in CONTEST_COMMANDS:
-        ap.add_argument("contest_id", nargs="?", type=int, metavar="CONTEST_ID",
-                        help=f"analyze your latest {CONTEST_COMMANDS[command]} participation in this contest (default: your recent ones)")
+        ap.usage = "%(prog)s [CONTEST_ID] [options]\n       %(prog)s ACTION [ARGS...] [options]"
+        ap.description += "\n\nactions on your notes (all offline; nothing happens on Codeforces):\n" + "\n".join(
+            f"  {f'{action} {arguments}':<42} {text}" for action, (arguments, text) in CONTEST_ACTIONS.items())
+        ap.add_argument("words", nargs="*", metavar="CONTEST_ID | ACTION",
+                        help=f"analyze your latest {CONTEST_COMMANDS[command]} participation in this contest (default: your recent ones); "
+                             "or an action, see above")
         ap.add_argument("--limit", type=int, default=5, help=f"recent {CONTEST_COMMANDS[command]} contests to analyze (default: 5)")
         ap.add_argument("--list", action="store_true", help="list saved reports instead")
     add_common_options(ap)
@@ -881,7 +895,8 @@ def parse_args(argv=None):
     if command == "mashup":
         mashup.check_options(ap, args)
         if args.action == "note":
-            args.text, args.confidence = parse_note(ap, args.values[1:], "gitgud mashup note B")
+            named = f"{args.gym_id} " if args.gym_id is not None else ""
+            args.text, args.confidence = parse_note(ap, args.values[1:], f"gitgud mashup note {named}{args.values[0].upper()}")
     elif command == "digest":
         if args.refresh and args.offline:
             ap.error("--refresh and --offline can't be used together")
@@ -911,10 +926,12 @@ def parse_args(argv=None):
         ap.error("--count must be at least 1")
     if args.training_window < 0 or getattr(args, "days", 0) < 0:
         ap.error("--training-window and --days must be nonnegative")
-    if command in CONTEST_COMMANDS and (args.limit < 1 or (args.contest_id is not None and args.contest_id < 1)):
-        ap.error("--limit and CONTEST_ID must be positive")
-    if command in CONTEST_COMMANDS and args.list and args.contest_id is not None:
-        ap.error("--list shows saved reports; it doesn't take a CONTEST_ID")
+    if command in CONTEST_COMMANDS:
+        if args.limit < 1:
+            ap.error("--limit must be positive")
+        if args.list and args.words:
+            ap.error("--list shows saved reports; it doesn't take a CONTEST_ID or an action")
+        parse_contest_words(ap, args)
     if args.note_reminder < 0 or getattr(args, "max_break", 0) < 0:
         ap.error("--note-reminder and --max-break must be nonnegative")
     if command in ("done", "log"):
@@ -944,6 +961,55 @@ def parse_note(ap, words, command="gitgud note"):
         return text, notes.parse_confidence(words[1])
     except ValueError as error:
         ap.error(f"{error}; if it's part of the note, {quote}")
+
+
+def parse_contest_words(ap, args):
+    """What `gitgud vc` / `gitgud live` is asked for: a report (args.action is None) on args.contest_id or on the recent
+    contests, or one of CONTEST_ACTIONS with its arguments."""
+    words = list(args.words)
+    args.action = words.pop(0) if words and words[0] in CONTEST_ACTIONS else None
+    args.contest_id = args.index = args.text = args.confidence = args.moved_to = None
+    command = f"gitgud {args.command}" + (f" {args.action}" if args.action else "")
+
+    def contest(word):
+        if not word.isascii() or not word.isdigit() or int(word) < 1:
+            ap.error(f"{word!r} isn't a CONTEST_ID, the number in the contest's address"
+                     + ("" if args.action else f", nor an action ({', '.join(CONTEST_ACTIONS)})"))
+        return int(word)
+
+    def problem(word):
+        if not word.isascii() or not mashup.ORIGINAL_INDEX.fullmatch(word.upper()):
+            ap.error(f"{word!r} isn't a problem of the contest: write only its letter, and its number if it has one, like C or D1")
+        return word.upper()
+
+    def expect(counts):
+        if len(words) not in counts:
+            ap.error(f"usage: {command} {CONTEST_ACTIONS[args.action][0] if args.action else '[CONTEST_ID]'}".rstrip())
+
+    if args.action == "note":
+        if words and words[0].isdigit():
+            args.contest_id = contest(words.pop(0))
+        if not words:
+            expect((1,))
+        args.index = problem(words[0])
+        named = f"{args.contest_id} " if args.contest_id else ""
+        args.text, args.confidence = parse_note(ap, words[1:], f"{command} {named}{args.index}")
+    elif args.action == "notes":
+        if words and words[0].isdigit():
+            args.contest_id = contest(words.pop(0))
+        if words:
+            args.index = problem(words.pop(0))
+        expect((0,))
+    elif args.action == "move":
+        expect((2,))
+        args.contest_id = contest(words[0])
+        args.moved_to = ((CONTEST_COMMANDS[words[1]], args.contest_id) if words[1] in CONTEST_COMMANDS
+                         else (CONTEST_COMMANDS[args.command], contest(words[1])))
+    elif args.action in ("status", "finish"):
+        expect((0,))
+    else:
+        expect((1,) if args.action == "start" else (0, 1))
+        args.contest_id = contest(words[0]) if words else None
 
 
 def parse_report(ap, words):
@@ -1217,7 +1283,7 @@ def run_mashup(args, history):
         print(mashup.status(record, handle))
         return
 
-    record = history.find(handle, args.local_id)
+    record = history.find(handle, args.local_id, args.gym_id)
     manifest = record["manifest"]
     if action == "open":
         open_creator(record)
@@ -1240,7 +1306,8 @@ def run_mashup(args, history):
         if text:
             with training.file_lock(NOTES_FILE):
                 store, notebook = open_notebook(handle)
-                print(notebook.add_mashup(manifest["id"], letter, text, confidence, now_ts()))
+                # Which mashup, because without its ID the note went to the latest one, maybe not the one it is about.
+                print(f"{notebook.add_mashup(manifest['id'], letter, text, confidence, now_ts())}\nMashup {mashup.status(record, handle)}")
                 training.save_json(NOTES_FILE, store)
     elif action == "attach":
         history.attach(record, int(args.values[0]))
@@ -1290,6 +1357,9 @@ def run(args):
     `args.command`. Offline commands stop before any sync."""
     if args.command in OFFLINE_COMMANDS:
         run_offline(args)
+        return
+    if args.command in CONTEST_COMMANDS and args.action:
+        run_contest_notes(args)
         return
     history = mashup.History(Path(NOTES_FILE).with_name("mashups.json"))
     if args.command == "mashup":
@@ -1411,14 +1481,21 @@ def run(args):
         show_report(args, lambda terminal: virtual.history_document(tracker.data, CONTEST_COMMANDS[command], tracker.now))
     elif command in CONTEST_COMMANDS:
         progress("analyzing contests; the first sync can take tens of seconds", verbose)
-        reports = virtual.sync_contests(tracker, args.handle, get_json, os.path.dirname(USER_CACHE), CONTEST_COMMANDS[command],
+        kind = CONTEST_COMMANDS[command]
+        reports = virtual.sync_contests(tracker, args.handle, get_json, os.path.dirname(USER_CACHE), kind,
                                          contest_id=args.contest_id, limit=args.limit, verbose=verbose)
+        notebook = notebook_for_report(args.handle)
         for i, report in enumerate(reports):
             if i:
                 print()
+            noted = contest_notes.evidence(notebook, tracker, kind, report["contestId"], report["started_at"])
             show_report(args, lambda terminal: virtual.report_document(
                 report, tracker.data.get("baseline", {}), args.show_topics, args.show_details, terminal,
-                virtual.live_vs_virtual(tracker.data, tracker.now)))
+                virtual.live_vs_virtual(tracker.data, tracker.now))
+                + contest_notes.timeline_blocks(noted, kind, report["contestId"]))
+        if not reports and args.contest_id is not None and contest_notes.ContestNotes(notebook, kind).noted(args.contest_id):
+            print(f"Your notes on it are saved: `gitgud {command} notes {args.contest_id}`. If it isn't the contest you played, "
+                  f"`gitgud {command} move {args.contest_id} CONTEST_ID` corrects it.")
 
     user["active"] = active
     save_cache(cache, read)
@@ -1480,6 +1557,16 @@ def open_notebook(handle):
     """(the whole notes file, the Notebook of `handle` in it); save the former with save_json."""
     store = notes.load_store(NOTES_FILE)
     return store, notes.Notebook(store.setdefault(handle.lower(), {}))
+
+
+def notebook_for_report(handle):
+    """The Notebook of `handle` for a contest report, which doesn't depend on it: if the notes file can't be read, say so and go
+    on without the notes."""
+    try:
+        return open_notebook(handle)[1]
+    except (RuntimeError, OSError) as error:  # damaged, or it can't be opened
+        print(f"gitgud: {error}. The report is shown without your notes.", file=sys.stderr)
+        return notes.Notebook({})
 
 
 def run_postmortem(handle, session, identify=None):
@@ -1735,19 +1822,21 @@ def refresh_mashups(args, history, records, tracker):
              "recovery": "verify Codeforces API credentials and that a timed participation was started"} for r in relevant]
 
 
-def refresh_contest(args, tracker):
+def refresh_contest(args, tracker, notebook):
     """`digest --vc / --live CONTEST --refresh`: bring that report up to date, as `gitgud vc` / `gitgud live` do, but
-    without closing a solved active problem. Returns what couldn't be synced, if an older report can be shown. Without
-    one it raises, and "you didn't take part" isn't the same error as "Codeforces didn't answer"."""
+    without closing a solved active problem. Returns what couldn't be synced, if an older report or notes on the contest (see
+    ContestNotes.without_report) can be shown. Without either it raises, and "you didn't take part" isn't the same error as
+    "Codeforces didn't answer"."""
     kind, wanted = ("virtual", args.vc_contest_id) if args.vc_contest_id is not None else ("live", args.live_contest_id)
     said, contest_id = [], None if wanted == "latest" else wanted
     if virtual.sync_contests(tracker, args.handle, get_json, os.path.dirname(USER_CACHE), kind, contest_id, limit=1,
                              verbose=not args.no_progress, say=said.append):
         return []
-    if not any(wanted in ("latest", r["contestId"]) for r in virtual.saved_reports(tracker.data, kind)):
+    saved = any(wanted in ("latest", r["contestId"]) for r in virtual.saved_reports(tracker.data, kind))
+    if not saved and not contest_notes.ContestNotes(notebook, kind).without_report(tracker, contest_id):
         failed = virtual.participations(tracker, kind, contest_id)
         raise (training.ApiError if failed else training.NotFoundError)(" ".join(said))
-    return [{"component": f"contest_sync:{wanted}", "reason": " ".join(said) + " (showing the saved report)",
+    return [{"component": f"contest_sync:{wanted}", "reason": " ".join(said) + f" (showing {'the saved report' if saved else 'your notes'})",
              "recovery": "check the connection and the contest ID, then retry"}]
 
 
@@ -1784,7 +1873,7 @@ def run_digest(args):
             cache, read, user, tracker = sync_tracker(args, handle, problemset, contest_by_id, records)
             try:
                 if args.vc_contest_id is not None or args.live_contest_id is not None:
-                    unavailable += refresh_contest(args, tracker)
+                    unavailable += refresh_contest(args, tracker, notebook)
             finally:
                 save_cache(cache, read)  # the submissions are news, whatever became of the contest
         except (requests.RequestException, RuntimeError, ValueError) as error:
@@ -2391,15 +2480,11 @@ def run_offline(args):
     if args.command == "code":
         run_code(args)
         return
-    user = load_cache()[0].get(args.handle.lower(), {})
     store, notebook = open_notebook(args.handle)
     if args.command == "note":
-        add_note(args, user.get("active"), store, notebook)
+        add_note(args, load_cache()[0].get(args.handle.lower(), {}).get("active"), store, notebook)
         return
-    catalog = load_json(CATALOG_CACHE)
-    contest_by_id = index_contests(catalog.get("contests", []))
-    tracker = training.Tracker(user.get("training", {}), catalog.get("problemset", {}).get("problems", []), contest_by_id,
-                               lambda p: problem_identity(p, contest_by_id), now_ts())
+    tracker = offline_tracker(args.handle)
     hint_store = hints.load_store(hints_file())
     found = notes.attempts(notebook, tracker, args.days, hints=hints.mine(hint_store, args.handle)["hints"])
     if args.format == "csv":
@@ -2407,6 +2492,15 @@ def run_offline(args):
     else:
         show_report(args, lambda terminal: notes.document(found, tracker.now, args.days, args.max_break,
                                                           args.show_details, args.show_topics, terminal))
+
+
+def offline_tracker(handle):
+    """A Tracker on the caches alone, as they are (missing ones are empty). Unlike load_offline_state, without the mashups."""
+    catalog = load_json(CATALOG_CACHE)
+    contest_by_id = index_contests(catalog.get("contests", []))
+    user = load_cache()[0].get(handle.lower(), {})
+    return training.Tracker(user.get("training", {}), catalog.get("problemset", {}).get("problems", []), contest_by_id,
+                            lambda p: problem_identity(p, contest_by_id), now_ts())
 
 
 def add_note(args, active, store, notebook):
@@ -2427,9 +2521,35 @@ def add_note(args, active, store, notebook):
         )
 
 
+def run_contest_notes(args):
+    """`gitgud vc` / `gitgud live` start, note, status, notes, finish and move. All offline, and what writes reads nothing but the
+    notes file: it is quick, and works whatever state the caches are in."""
+    kind, handle = CONTEST_COMMANDS[args.command], args.handle.lower()
+
+    def mine(store):
+        return contest_notes.ContestNotes(notes.Notebook(store.setdefault(handle, {})), kind)
+
+    if args.action in ("status", "notes"):
+        saved, tracker = mine(notes.load_store(NOTES_FILE)), offline_tracker(handle)
+        document = (saved.status_document(tracker) if args.action == "status"
+                    else saved.notes_document(tracker, args.contest_id, args.index))
+        show_report(args, lambda _: document)
+        return
+    if args.action == "note":
+        context = mine(notes.load_store(NOTES_FILE)).for_note(args.contest_id, now_ts())  # checked first: nobody types a note in vain
+        text, confidence = note_text(args)
+        if not text:
+            return
+    change = {"start": lambda saved: saved.start(args.contest_id, now_ts()),
+              "note": lambda saved: saved.add(context, args.index, text, confidence, now_ts()),
+              "finish": lambda saved: saved.finish(now_ts()),
+              "move": lambda saved: saved.move(args.contest_id, *args.moved_to, now_ts())}[args.action]
+    print(training.update_json_file(NOTES_FILE, notes.load_store, lambda store: change(mine(store))))
+
+
 def note_text(args):
-    """(text, confidence) from the command line, else asked for, as `gitgud note` and
-    `gitgud mashup note` both do. Says so and returns ("", None) when nothing was written."""
+    """(text, confidence) from the command line, else asked for, as `gitgud note`, `gitgud mashup note` and
+    `gitgud vc note` all do. Says so and returns ("", None) when nothing was written."""
     if args.text is not None:
         return args.text, args.confidence
     try:

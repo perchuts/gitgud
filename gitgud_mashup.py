@@ -71,7 +71,7 @@ def add_options(parser):
     parser.usage = "%(prog)s [ACTION [ARGS...]] [options]"
     parser.add_argument("action", nargs="?", choices=ACTIONS, default="generate",
                         help="generate (default), list, status, open, export FILE, import FILE, manual "
-                             "(reveals codes), attach CONTEST_ID, note LETTER [TEXT [CONFIDENCE]], report "
+                             "(reveals codes), attach CONTEST_ID, note [CONTEST_ID] LETTER [TEXT [CONFIDENCE]], report "
                              "or resubmit")
     parser.add_argument("values", nargs="*", metavar="ARG")
     parser.add_argument("--id", dest="local_id", help="local mashup ID (default: latest for your handle)")
@@ -126,12 +126,16 @@ def check_options(parser, args):
         args.action = "list"
     action = args.action
     required = {"export": "FILE", "import": "FILE", "attach": "CONTEST_ID"}
-    usage = required.get(action, "")
+    usage, args.gym_id = required.get(action, ""), None
     if action == "note":
         # Like `gitgud note`: the text and confidence are optional, and asked for when missing.
         # gitgud.parse_note checks the words after the letter (and suggests quotes).
+        if args.values and args.values[0].isascii() and args.values[0].isdigit():
+            args.gym_id = int(args.values.pop(0))
         if not args.values or not re.fullmatch("[A-Za-z]", args.values[0]):
-            parser.error('usage: gitgud mashup note LETTER ["TEXT" [CONFIDENCE]]')
+            parser.error('usage: gitgud mashup note [CONTEST_ID] LETTER ["TEXT" [CONFIDENCE]]')
+        if args.gym_id is not None and args.local_id:
+            parser.error("name the mashup by its CONTEST_ID in the Gym or with --id, not both")
     elif len(args.values) != len(usage.split()):
         parser.error(f"usage: gitgud mashup {action} {usage}".rstrip())
     if action == "attach" and (not args.values[0].isascii() or not args.values[0].isdigit()
@@ -429,10 +433,14 @@ class History:
     def for_handle(self, handle):
         return [r for r in self.records if handle.lower() in r["handles"]]
 
-    def find(self, handle, local_id=None):
+    def find(self, handle, local_id=None, gym_id=None):
+        """The mashup with a local ID or a contest ID in the Gym, else the latest one."""
         for record in reversed(self.for_handle(handle)):
-            if not local_id or record["manifest"]["id"] == local_id:
+            if (not local_id or record["manifest"]["id"] == local_id) and gym_id in (None, record["contest_id"]):
                 return record
+        if gym_id is not None:  # known only once the mashup is attached, by hand or by its first sync
+            raise RuntimeError(f"none of your mashups is known to be contest {gym_id} in the Gym. `gitgud mashup list` shows their "
+                               "IDs, for --id.")
         raise RuntimeError("no matching mashup for this handle. Run `gitgud mashup --list` or `gitgud mashup`.")
 
     def import_manifest(self, manifest, handle, now):

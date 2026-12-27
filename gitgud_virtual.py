@@ -409,7 +409,11 @@ def sync_contests(tracker, handle, get_json, cache_directory, kind, contest_id=N
             report = analyze_virtual(tracker, cid, start, submissions, standings, changes, handle, mode)
             if rating_error:
                 report["notes"].append(f"Rating changes unavailable: {rating_error}")
-            tracker.data[KINDS[kind]["store"]][f"{cid}:{start}"] = report
+            store = tracker.data[KINDS[kind]["store"]]
+            if kind == "live":  # played only once: a report with another start is from before Codeforces delayed the round
+                for key in [key for key, saved in store.items() if saved["contestId"] == cid]:
+                    del store[key]
+            store[f"{cid}:{start}"] = report
             reports.append(report)
         except Exception as error:
             say(f"Unable to analyze {kind} contest {cid}: {error}")

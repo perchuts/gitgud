@@ -5,12 +5,14 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout  # the builtin one only since Python 3.11
+from contextlib import suppress
 from pathlib import Path
 from unittest.mock import patch
 
@@ -52,16 +54,116 @@ class McpCase(unittest.TestCase):
         return subprocess.run([sys.executable, str(SERVER), *args], env=self.env, cwd=self.home / "elsewhere",
                               capture_output=True, text=True, timeout=60, **kwargs)
 
+    def copy_source(self):
+        """A copy of gitgud's modules, for tests that change them."""
+        source = self.home / "source"
+        source.mkdir()
+        for path in SERVER.parent.glob("gitgud*.py"):
+            shutil.copy(path, source)
+        return source
+
+    def raw(self, request, read=2, server=(str(SERVER),), timeout=30):
+        """(answers read, what came after them, stderr) of a client that sends one request after the plain handshake
+        clients use today, reads `read` answers and leaves.
+
+        A pipe can block at every step, and only the end of the process unblocks it. So the whole exchange runs in a thread, and
+        when `timeout` is over, the server is killed with whatever it started, and the failure says how far it got."""
+        messages = [{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                                                 "clientInfo": {"name": "test", "version": "1"}}},
+                    {"method": "notifications/initialized"}, request]
+        log, answers = self.home / "server.log", []  # stderr in a file can't fill a pipe, and is there after a kill
+
+        def exchange():
+            process.stdin.write(b"".join(json.dumps({"jsonrpc": "2.0", **m}).encode() + b"\n" for m in messages))
+            for _ in range(read):
+                answers.append(process.stdout.readline().decode())
+            process.stdin.close()
+            rest = process.stdout.read().decode()
+            process.wait()
+            return rest
+
+        # Unbuffered, so that closing the pipe of a killed server has nothing left to write.
+        with open(log, "wb") as stderr, subprocess.Popen(
+                [sys.executable, *server], env=self.env, cwd=self.home / "elsewhere", bufsize=0, start_new_session=True,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr) as process, ThreadPoolExecutor(1) as pool:
+            try:
+                rest = pool.submit(exchange).result(timeout)
+            except (FutureTimeout, BrokenPipeError) as error:
+                state = "still running" if process.poll() is None else f"ended with {process.returncode}"
+                self.fail(f"{type(error).__name__} (the limit is {timeout} s): the server is {state} after {len(answers)} of {read} "
+                          f"answers\nanswers: {answers}\nstderr: {log.read_text(encoding='utf-8', errors='replace')}")
+            finally:
+                if process.poll() is None:
+                    with suppress(ProcessLookupError):  # it can still end by itself just now
+                        os.killpg(process.pid, signal.SIGKILL)
+        errors = log.read_text(encoding="utf-8")
+        self.assertEqual(process.returncode, 0, errors)
+        return [json.loads(answer) for answer in answers], rest, errors
+
+
+# Answers as many requests as it is told to, and then neither reads, answers nor ends, even when its input does. It ends
+# after a while so that a client without a deadline fails its test instead of hanging.
+STALLED_SERVER = """
+import sys, time
+for n in range(int(sys.argv[1])):
+    sys.stdin.readline()
+    print('{"id": %d}' % n, flush=True)
+print("stalled on purpose", file=sys.stderr, flush=True)
+time.sleep(30)
+"""
+
+
+class ExchangeTests(McpCase):
+    def test_a_server_that_stalls_is_killed_at_the_deadline_and_the_failure_says_where(self):
+        script, real, started = self.home / "stalled.py", subprocess.Popen, []
+        script.write_text(STALLED_SERVER, encoding="utf-8")
+
+        def start(*args, **kwargs):
+            started.append(real(*args, **kwargs))
+            return started[-1]
+        # More than a pipe holds, so that writing it stalls; then reading an answer; then the end after the last one.
+        for answered, request in ((0, {"id": 2, "padding": "x" * 1_000_000}), (1, {"id": 2}), (2, {"id": 2})):
+            with self.subTest(answered=answered), patch.object(subprocess, "Popen", side_effect=start):
+                since = time.monotonic()
+                with self.assertRaises(AssertionError) as failure:
+                    self.raw(request, server=("-IS", str(script), str(answered)), timeout=2)
+                self.assertLess(time.monotonic() - since, 15)
+                for shown in ("2 s", "still running", f"{answered} of 2 answers", "stalled on purpose", '{"id": 0}' if answered else "[]"):
+                    self.assertIn(shown, str(failure.exception))
+                self.assertEqual(started[-1].returncode, -signal.SIGKILL)  # known only once it is reaped
+        self.assertEqual(len(started), 3)
+
+    def test_a_server_that_crashes_shows_why(self):
+        script = self.home / "crashed.py"
+        script.write_text("raise SystemExit('no such module')", encoding="utf-8")
+        with self.assertRaisesRegex(AssertionError, "no such module"):
+            self.raw({"id": 2}, server=(str(script),))
+
 
 class ReportTests(McpCase):
     def test_ping_names_the_handle_and_folders_the_cli_uses(self):
         report = gitgud_mcp.ping_report()
         self.assertEqual(report["handle"], "Tester")
-        self.assertEqual(report["build"], gitgud_mcp.source_build())
+        self.assertEqual((report["build"], report["disk_build"], report["restart_required"]), (gitgud_mcp.BUILD, gitgud_mcp.BUILD, False))
         found = self.data.stat()
         self.assertEqual(report["data"], {"path": str(self.data), "exists": True, "folder_id": f"{found.st_dev}:{found.st_ino}"})
         self.assertEqual((report["config"]["path"], report["cache"]["path"]), (str(self.config), str(self.cache)))
         self.assertNotIn("handle_problem", report)
+
+    def test_a_source_change_is_detected_and_pings_still_answer(self):
+        source = self.copy_source()
+        with patch.object(gitgud_mcp, "HERE", source):
+            gitgud_mcp.check_build()
+            (source / "gitgud_coach.py").write_text("# newer", encoding="utf-8")
+            report = gitgud_mcp.ping_report()
+            self.assertEqual((report["build"], report["disk_build"], report["restart_required"], report["handle"]),
+                             (gitgud_mcp.BUILD, gitgud_mcp.source_build(), True, "Tester"))
+            self.assertNotEqual(report["build"], report["disk_build"])
+            with self.assertRaisesRegex(gitgud_mcp.ToolFailure, "restart the client") as refused:
+                gitgud_mcp.check_build()
+            self.assertEqual(refused.exception.kind, "restart_required")
+            shutil.copy(SERVER.parent / "gitgud_coach.py", source)  # undone: this process is the current version again
+            self.assertFalse(gitgud_mcp.ping_report()["restart_required"])
 
     def test_ping_follows_the_profile_and_works_without_a_usable_handle(self):
         self.config.write_text("--profile duo\n[duo]\n--handle Other\n", encoding="utf-8")
@@ -628,17 +730,17 @@ class SchemaTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_SDK, "needs requirements-mcp.txt")
 class StdioTests(ReviewCase):
-    def talk(self, *args, calls=()):
+    def talk(self, *args, calls=(), server=SERVER):
         """(tools by name, results of the calls: a name or (name, arguments)) over a real stdio connection, started
-        from an unrelated folder."""
+        from an unrelated folder. A function among the calls runs between them."""
         from mcp import Client, StdioServerParameters
 
         async def session():
-            server = StdioServerParameters(command=sys.executable, args=[str(SERVER), *args], env=self.env,
-                                           cwd=self.home / "elsewhere")
-            async with Client(server) as client:
+            process = StdioServerParameters(command=sys.executable, args=[str(server), *args], env=self.env,
+                                            cwd=self.home / "elsewhere")
+            async with Client(process) as client:
                 tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-                return tools, [await client.call_tool(*(c if isinstance(c, tuple) else (c, {}))) for c in calls]
+                return tools, [c() if callable(c) else await client.call_tool(*(c if isinstance(c, tuple) else (c, {}))) for c in calls]
         return asyncio.run(asyncio.wait_for(session(), 60))
 
     def test_probes_are_not_offered_by_default(self):
@@ -660,6 +762,47 @@ class StdioTests(ReviewCase):
         self.assertEqual({"id": saved["id"], "duplicate": True},
                          {"id": json.loads(retry.content[0].text)["review"]["id"], "duplicate": json.loads(retry.content[0].text)["duplicate"]})
         self.assertEqual([r["id"] for r in self.cli("coach", "history", "--mashup", self.done)["reviews"]], [saved["id"]])
+
+    def test_a_server_older_than_the_source_only_reads_until_a_restart(self):
+        source, before = self.copy_source(), self.files()
+
+        def update():
+            with open(source / "gitgud_coach.py", "a", encoding="utf-8") as module:
+                module.write("# a newer version\n")
+        evaluation = {"objective_id": "obj_000000000000", "verdict": "mixed", "summary": "x", "idempotency_key": "e"}
+        writes = {"gitgud_refresh": {}, "gitgud_coach_review_add": self.review(), "gitgud_hint_record": self.hint(problem="1817C"),
+                  "gitgud_objective_propose": self.objective(), "gitgud_objective_evaluate": evaluation}
+        self.assertEqual(set(writes), {name for name, tool in gitgud_mcp.TOOLS.items() if not tool[3]["read_only_hint"]})
+        # A field that only the newer version might know is a reason to restart, too, not a mistake of the caller.
+        refused = [*writes.items(), ("gitgud_coach_review_add", {**self.review(), "new_field": 1})]
+        reads = ["gitgud_digest", "gitgud_coach_summary", "gitgud_coach_history", "gitgud_test_write", "gitgud_test_network"]
+        _, answers = self.talk("--diagnostics", calls=["gitgud_ping", update, "gitgud_ping", *reads, *refused], server=source / SERVER.name)
+        current, stale = (json.loads(answers[n].content[0].text) for n in (0, 2))
+        self.assertEqual((current["build"], current["disk_build"], current["restart_required"]), (gitgud_mcp.BUILD, gitgud_mcp.BUILD, False))
+        self.assertEqual((stale["build"], stale["restart_required"]), (gitgud_mcp.BUILD, True))
+        self.assertNotEqual(stale["disk_build"], stale["build"])
+        self.assertEqual([a.is_error for a in answers[3:]], [False] * len(reads) + [True] * len(refused))
+        for (name, _), answer in zip(refused, answers[3 + len(reads):]):
+            with self.subTest(name):
+                failure = json.loads(answer.content[0].text)
+                self.assertEqual(failure["error"], "restart_required")
+                self.assertIn("restart the client", failure["message"])
+        self.assertEqual(self.files(), before)
+        _, answers = self.talk(calls=["gitgud_ping", "gitgud_refresh", ("gitgud_coach_review_add", self.review())], server=source / SERVER.name)
+        self.assertEqual([a.is_error for a in answers], [False] * 3)
+        fresh, _, added = (json.loads(a.content[0].text) for a in answers)
+        self.assertEqual((fresh["build"], fresh["restart_required"], added["duplicate"]), (stale["disk_build"], False, False))
+        self.assertEqual([r["id"] for r in self.saved()], [added["review"]["id"]])
+
+    def test_an_outdated_server_runs_no_command_to_write(self):
+        with patch.object(gitgud_mcp, "source_build", return_value="newer"), patch.object(gitgud_mcp, "run_gitgud", return_value={}) as run:
+            for name, (_, _, _, effects) in gitgud_mcp.TOOLS.items():
+                if not effects["read_only_hint"]:
+                    answer, failed = gitgud_mcp.call(gitgud_mcp.TOOLS, name, {})
+                    self.assertEqual((name, failed, answer["error"]), (name, True, "restart_required"))
+            run.assert_not_called()
+            self.assertEqual(gitgud_mcp.call(gitgud_mcp.TOOLS, "gitgud_digest", {}), ({}, False))
+            run.assert_called_once()
 
     def test_arguments_outside_the_schema_never_reach_gitgud(self):
         review = self.review()
@@ -697,22 +840,6 @@ class StdioTests(ReviewCase):
         self.assertTrue(all(root["ok"] for root in json.loads(written.content[0].text).values()))
         self.assertEqual(json.loads(reached.content[0].text), {"ok": False, "failure": "ProxyError"})
         self.assertEqual(self.files(), before)
-
-    def raw(self, request, read=2):
-        """(answers read, what came after them, stderr) of a client that sends one request after the plain handshake
-        clients use today, reads `read` answers and leaves."""
-        process = subprocess.Popen([sys.executable, str(SERVER)], env=self.env, cwd=self.home / "elsewhere", text=True,
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.addCleanup(process.kill)
-        for message in ({"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {},
-                                                                     "clientInfo": {"name": "test", "version": "1"}}},
-                        {"method": "notifications/initialized"}, request):
-            process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
-        process.stdin.flush()
-        answers = [json.loads(process.stdout.readline()) for _ in range(read)]
-        rest, errors = process.communicate(timeout=30)
-        self.assertEqual(process.returncode, 0, errors)
-        return answers, rest, errors
 
     def test_stdout_carries_only_the_protocol(self):
         """With a broken config, which makes argparse complain."""

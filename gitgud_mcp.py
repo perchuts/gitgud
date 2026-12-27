@@ -6,6 +6,9 @@ what it prints. So the spoiler rules, validation, locks and merging are the CLI'
 files, and an exit code says what kind of failure it was. MCP grants no permissions by itself: the server has
 whatever the client that starts it gives it. How to coach isn't decided here but in the skill (skills/gitgud/).
 
+The commands run gitgud as it is on disk, but the schemas and checks here are those this process started with. Once the
+two differ, everything that writes is refused until the client restarts the server (check_build).
+
 The caller only fills in the arguments that TOOLS describes, checked against its schemas first: never a flag, path,
 URL, handle or command. The handle and folders come from the user's config, as in a terminal.
 
@@ -261,6 +264,14 @@ def source_build():
 BUILD = source_build()  # of the code this process loaded: a server started before an edit keeps the older one
 
 
+def check_build():
+    """Refuse to write with older schemas and checks than those of the gitgud that would do it."""
+    if source_build() != BUILD:
+        raise ToolFailure("restart_required", "gitgud changed on disk after this MCP server started, so this call did nothing. "
+                                              "The user has to restart the client (or only this server, if the client can) so that "
+                                              "it loads the new version; then repeat the call. Reading saved data still works")
+
+
 def configured_handle():
     """The handle the CLI would use, or None. Asking the CLI's own parser keeps profiles working the same; what it
     prints about a broken config can quote that file, so it is dropped."""
@@ -282,9 +293,9 @@ def folder_report(path):
 
 
 def ping_report():
-    handle = configured_handle()
-    report = {"build": BUILD, "handle": handle, "config": folder_report(Path(gitgud.CONFIG_FILE)),
-              "data": folder_report(gitgud.data_dir()), "cache": folder_report(gitgud.cache_dir())}
+    handle, disk_build = configured_handle(), source_build()
+    report = {"build": BUILD, "disk_build": disk_build, "restart_required": disk_build != BUILD, "handle": handle,
+              "config": folder_report(Path(gitgud.CONFIG_FILE)), "data": folder_report(gitgud.data_dir()), "cache": folder_report(gitgud.cache_dir())}
     if handle is None:
         report["handle_problem"] = "no usable handle in the config; run `gitgud show` in a terminal to see why"
     return report
@@ -430,7 +441,8 @@ WRITES = {"read_only_hint": False, "destructive_hint": False, "idempotent_hint":
 SAVES = {**WRITES, "open_world_hint": False}
 TOOLS = {  # name: (function, description, input schema, annotations)
     "gitgud_ping": (ping_report, "Check that gitgud, the user's Codeforces training log, is reachable: its build, the configured "
-                    "handle and the folders it uses. Reads no training data.", obj(), READS),
+                    "handle and the folders it uses. With `restart_required`, gitgud was updated since this server started, and the "
+                    "tools that write refuse until the client restarts it. Reads no training data.", obj(), READS),
     "gitgud_refresh": (refresh, "Sync the user's Codeforces submissions and one contest: a practice mashup (default: the latest finished), "
                        "a virtual contest or a live round; or only the submissions (`practice`). Use it first when the user asks about "
                        "something recent. Returns the contest's ID and state and how fresh the data is; if `refreshed` or "
@@ -495,12 +507,14 @@ def call(tools, name, arguments):
 
     if name not in tools:
         return {"error": "invalid_input", "message": f"no tool {name!r}"}, True
-    function, _, schema, _ = tools[name]
-    wrong = best_match(extend(Draft202012Validator, {"pattern": whole})(schema).iter_errors(arguments))
-    if wrong is not None:
-        where = ".".join(map(str, wrong.absolute_path))
-        return {"error": "invalid_input", "message": f"{where + ': ' if where else ''}{wrong.message[:MAX_ERROR_CHARS]}"}, True
+    function, _, schema, effects = tools[name]
     try:
+        if name not in DIAGNOSTICS and not effects["read_only_hint"]:
+            check_build()  # before the schema, which may be the outdated part
+        wrong = best_match(extend(Draft202012Validator, {"pattern": whole})(schema).iter_errors(arguments))
+        if wrong is not None:
+            where = ".".join(map(str, wrong.absolute_path))
+            return {"error": "invalid_input", "message": f"{where + ': ' if where else ''}{wrong.message[:MAX_ERROR_CHARS]}"}, True
         return function(**arguments), False
     except ToolFailure as error:
         return {"error": error.kind, "message": str(error)}, True

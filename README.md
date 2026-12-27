@@ -285,7 +285,7 @@ codex mcp add gitgud -- ~/gitgud/.venv/bin/python ~/gitgud/gitgud_mcp.py
 claude mcp add --scope user gitgud -- ~/gitgud/.venv/bin/python ~/gitgud/gitgud_mcp.py
 ```
 
-Restart the client and ask in a new conversation: *"Can you review my latest mashup?"* or *"I'm stuck on my current problem, give me a small hint."* The first refresh of a contest also reads the original rounds and can take longer than the 60 seconds Codex waits by default. Asking again works, or add `tool_timeout_sec = 300` under `[mcp_servers.gitgud]` in `~/.codex/config.toml`. Restart the client after updating gitgud, too.
+Restart the client and ask in a new conversation: *"Can you review my latest mashup?"* or *"I'm stuck on my current problem, give me a small hint."* The first refresh of a contest also reads the original rounds and can take longer than the 60 seconds Codex waits by default. Asking again works, or add `tool_timeout_sec = 300` under `[mcp_servers.gitgud]` in `~/.codex/config.toml`. Restart the client after updating gitgud, too: until then its tools still read your saved practice, but refuse to refresh or save anything (`restart_required`).
 
 To remove it: `codex mcp remove gitgud`, `claude mcp remove --scope user gitgud`, `rm -r ~/gitgud/.venv`.
 
@@ -296,7 +296,7 @@ MCP gives no permissions of its own: the server has whatever the client that sta
 
 > Use only the registered gitgud MCP tools for this check. Call gitgud_ping and gitgud_test_write. Report the configured handle, whether you can access the intended data and cache locations, and whether the disposable lock, write, readback and cleanup succeeded in each. If a tool is unavailable, say which one. Do not run shell commands, contact Codeforces or save a coaching review.
 
-Compare the answer with `python3 gitgud_mcp.py --info`: the handle, paths and each `folder_id` must match (another ID means another folder at the same path), and so must `build` (another one means that the client still runs older code: restart it).
+Compare the answer with `python3 gitgud_mcp.py --info`: the handle, paths and each `folder_id` must match (another ID means another folder at the same path), and so must `build`. `restart_required: true` in the client's answer means that its server still runs older code than what is on disk (`disk_build`): restart the client.
 
 </details>
 

@@ -23,6 +23,7 @@ User docs: README.md. Only dependency: `requests` (the optional `gitgud_mcp.py` 
   agreement-gate / skill conflict, `3` target or local data unavailable, `4` Codeforces API/auth.
 - Tests: `python3 -m unittest` — mocked API, temp caches, no network. Keep it that way. The stdio tests of `test_mcp.py` are
   skipped without the MCP SDK: also run `.venv/bin/python -m unittest test_mcp` (`requirements-mcp.txt`) when you change it.
+  Tests that talk to a process need a deadline for the whole exchange, not just for its end (`McpCase.raw`).
 - Don't touch the user's real caches in `~/.cache/gitgud/` or notes in `~/.local/share/gitgud/`
   while experimenting; tests patch those paths (`USER_CACHE`, `CATALOG_CACHE`, `CONFIG_FILE`,
   `NOTES_FILE`), and so should any manual experiment. Prompts call `input()` at call time, so
@@ -300,6 +301,9 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   takes a handle, path, flag, URL or command, and its schema refuses unknown fields. `run_gitgud` always passes `--no-show-details
   --no-show-topics`, which win over the config, and an empty stdin or the payload, never the server's stdin. No gitgud module
   imports it, and only `build_server` / `call` import the SDK. stdout is the protocol's; errors never quote the config or a URL's query.
+- **An outdated MCP server only reads**: it runs the CLI from disk with the schemas and checks it started with, so once `source_build()` differs from
+  `BUILD`, `call` refuses every tool without `read_only_hint` before looking at its arguments (`check_build`, error `restart_required`). `gitgud_ping`, the
+  other reads and the `--diagnostics` probes keep working. There is no version number to maintain: any change in `gitgud*.py` counts.
 - **MCP tools say what they do**: `gitgud_digest` and the `gitgud_coach_*` reads write nothing (so the digest ignores the
   statement inbox); syncing, original rounds and the inbox are `gitgud_refresh`, one at a time and 2 s apart (`paced`). Every
   record needs an `idempotency_key`, and mashups are named by their full local ID. A hint needs an explicit target, never

@@ -4,7 +4,7 @@ Some clients (ChatGPT Work, for example) run shell commands where gitgud's files
 
 | Tool | Same as |
 |---|---|
-| `gitgud_ping` | which handle, folders and version the server uses |
+| `gitgud_ping` | which handle, folders and version the server uses, and whether it is older than the gitgud on disk (`restart_required`) |
 | `gitgud_refresh` | `gitgud digest --refresh` for one contest (`mashup`, `vc`, `live`) or only the submissions (`practice: true`), without the evidence itself |
 | `gitgud_digest` | `gitgud digest --no-coaching --format json`, always from saved data. One scope: `mashup` (with an optional `letter`), `current`, `problem`, `session_id`, `vc`, `live` or `days` |
 | `gitgud_coach_summary` | `gitgud coach --format json`; with `closed_objectives: true` also what was tried before |
@@ -58,4 +58,5 @@ A failed call returns `{"error": KIND, "message": ...}`:
 - `invalid_input`: fix the arguments. `not_available_locally`: the ID is wrong or the data isn't there; a refresh may help.
 - `codeforces`: network, key or API trouble. Continue on saved data and say so.
 - `storage`: gitgud's files can't be read or written. gitgud never starts over from an empty file, so don't work around it: tell the user.
+- `restart_required`: gitgud was updated after the server started, so refreshing and saving are off, and this call did nothing. Ask the user to restart the client, and then repeat the call with the same `idempotency_key`. Until then you can still read saved data: say how old it is, and that nothing new is saved.
 - `setup`: the user's config doesn't work; they can run `gitgud show` to see why. `timeout`, `internal`: see above, or tell the user.

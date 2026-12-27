@@ -513,7 +513,7 @@ class ReviewTests(ReviewCase):
         start = self.now - 3 * 86400
         context = {"id": "a" * 32, "kind": "virtual", "contest_id": 1975, "started_at": start - 120, "finished_at": None, "notes": [
             {"at": start - 60, "index": "D", "text": "Read it first", "confidence": None},
-            {"at": start + 300, "index": "D", "text": "root it, then *greedy* | 1975D", "confidence": 85},
+            {"at": start + 300, "index": "D", "text": "root it, then *greedy* | 1975D", "confidence": 85, "correct": True},
             {"at": start + 2000, "index": "E", "text": "no idea", "confidence": 0},
             {"at": start + 7300, "index": "E", "text": "it was HLD", "confidence": None}]}
         round_start = self.now - 100 * 86400
@@ -529,10 +529,12 @@ class ReviewTests(ReviewCase):
         found = self.use("gitgud_digest", vc="1975")
         self.assertEqual(timeless(found), timeless(self.cli("digest", "--vc", "1975", "--no-coaching", "--no-show-details", "--no-show-topics")))
         contest = found["virtual_contest"]
-        self.assertEqual([(e["elapsed_seconds"], e["phase"], e["index"], e.get("text", e.get("verdict")), e.get("confidence")) for e in contest["contest_timeline"]],
-                         [(-60, "before", "D", "Read it first", None), (300, "during", "D", "root it, then *greedy* | 1975D", 85),
-                          (900, "during", "D", "AC", None), (2000, "during", "E", "no idea", 0)])
-        self.assertEqual([(e["since_end_seconds"], e["text"]) for e in contest["post_contest_notes"]], [(100, "it was HLD")])
+        self.assertEqual([(e["elapsed_seconds"], e["index"], e.get("text", e.get("verdict")), e.get("confidence"), e.get("correct")) for e in contest["contest_timeline"]],
+                         [(-60, "D", "Read it first", None, None), (300, "D", "root it, then *greedy* | 1975D", 85, True),
+                          (900, "D", "AC", None, None), (2000, "E", "no idea", 0, None)])
+        self.assertEqual([(e["since_end_seconds"], e["text"]) for e in contest["upsolve_timeline"]], [(100, "it was HLD")])
+        self.assertEqual({where: [(b["graded"], b["ungraded"]) for b in buckets] for where, buckets in self.use("gitgud_digest", days=3650)["contest_calibration"].items()},
+                         {"virtual": [(0, 1), (0, 0), (1, 0), (0, 0)], "live": [(0, 1), (0, 0), (0, 0), (0, 0)]})
         for spoiler in ("1975E", "Chain Queries", "data structures", "2100", "1900", "1234", self.done):
             self.assertNotIn(spoiler, json.dumps(contest))
         unsynced = self.use("gitgud_refresh", live="1817")

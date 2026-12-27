@@ -35,6 +35,8 @@ DEFAULT_REMINDER_MINUTES = 15
 DEFAULT_MAX_BREAK_MINUTES = 5
 # The calibration table groups graded conjectures by the confidence written with them.
 CONFIDENCE_BUCKETS = (("<50", 0, 49), ("50-69", 50, 69), ("70-89", 70, 89), ("90-100", 90, 100))
+# Where the ideas written on contests are from (the keys of gitgud_contest_notes.rated_notes), as the report names it.
+IDEAS_FROM = {"virtual": "virtual contests", "live": "live rounds", "upsolving": "upsolving"}
 # Problem fields copied into a notes entry, so that it stays readable if the caches are deleted.
 PROBLEM_FIELDS = ("contestId", "index", "name", "rating", "tags")
 SHORT_VERDICTS = {"OK": "AC", "WRONG_ANSWER": "WA", "TIME_LIMIT_EXCEEDED": "TLE",
@@ -229,6 +231,13 @@ def note_line(number, note, core):
     return f"  {number}. [{', '.join(details)}] {note['text']}{' (core idea)' if number == core else ''}"
 
 
+def ask_grades(notes):
+    """{note number: True / False / None} for the numbered `notes` that were just listed, or SKIP."""
+    hint = ("e.g. 1- 3+; 2? ungrades note 2; Enter keeps the grades above" if any(note.get("correct") is not None for note in notes)
+            else "e.g. 1- 3+, Enter to skip")
+    return ask_valid(f"Which conjectures were correct or incorrect? ({hint}) ", lambda raw: parse_grades(raw, len(notes)))
+
+
 def parse_hint_grades(raw, hints):
     """{hint id: verdict or None} from "h1+ h2-" (+ helpful, - unhelpful, ! too revealing, ? clears)."""
     if HINT_GRADE.sub("", raw).replace(",", " ").strip():
@@ -280,11 +289,7 @@ def ask_postmortem(session, entry, hints=(), confirm_independent=False):
             if answer is not SKIP:
                 answers["core_note"] = answer
         if any(note.get("confidence") is not None for note in notes):
-            graded = any(note.get("correct") is not None for note in notes)
-            hint = ("e.g. 1- 3+; 2? ungrades note 2; Enter keeps the grades above" if graded
-                    else "e.g. 1- 3+, Enter to skip")
-            answer = ask_valid(f"Which conjectures were correct or incorrect? ({hint}) ",
-                               lambda raw: parse_grades(raw, len(notes)))
+            answer = ask_grades(notes)
             if answer is not SKIP:
                 answers["grades"] = answer
         field, question = (("lesson", "What could you have noticed or asked yourself earlier?") if solved
@@ -425,18 +430,27 @@ def in_timing(attempt, max_break_minutes):
             and attempt["away_minutes"] <= max_break_minutes)
 
 
+def calibration_row(label, notes):
+    """(label, how many are graded, their average confidence, the share correct, how many aren't) of notes with a confidence; the
+    averages are None without a graded one."""
+    graded = [note for note in notes if note.get("correct") is not None]
+    return (label, len(graded), statistics.mean(note["confidence"] for note in graded) if graded else None,
+            statistics.mean(note["correct"] for note in graded) if graded else None, len(notes) - len(graded))
+
+
 def calibration(found):
     """(bucket label, count, average confidence, share correct) per CONFIDENCE_BUCKETS, over the
     graded notes that have a confidence; the averages are None for an empty bucket."""
-    graded = [(note["confidence"], note["correct"]) for a in found for note in a["notes"]
-              if note.get("confidence") is not None and note.get("correct") is not None]
-    rows = []
-    for label, low, high in CONFIDENCE_BUCKETS:
-        bucket = [(confidence, correct) for confidence, correct in graded if low <= confidence <= high]
-        rows.append((label, len(bucket),
-                     statistics.mean(c for c, _ in bucket) if bucket else None,
-                     statistics.mean(ok for _, ok in bucket) if bucket else None))
-    return rows
+    rated = [note for a in found for note in a["notes"] if note.get("confidence") is not None]
+    return [calibration_row(label, [note for note in rated if low <= note["confidence"] <= high])[:4]
+            for label, low, high in CONFIDENCE_BUCKETS]
+
+
+def contest_calibration(rated):
+    """{where: a calibration_row per CONFIDENCE_BUCKETS} over the ideas written on contests, from
+    gitgud_contest_notes.rated_notes: apart from practice, and from each other, because the clock and the stakes differ."""
+    return {where: [calibration_row(label, [note for note in ideas if low <= note["confidence"] <= high])
+                    for label, low, high in CONFIDENCE_BUCKETS] for where, ideas in rated.items()}
 
 
 def timing_rows(timed, by_rating, terminal=False):
@@ -468,7 +482,7 @@ def median_cell(values, terminal):
     return f"{median} n={len(values)}" if terminal else f"{median} (n={len(values)})"
 
 
-def summary_blocks(found, max_break_minutes, show_details, terminal):
+def summary_blocks(found, max_break_minutes, show_details, terminal, in_contests=()):
     counts = Counter(a["status"] for a in found)
     submitted = [a for a in found if a["first_accepted"] is not None]
     accepted = sum(a["first_accepted"] for a in submitted)
@@ -492,7 +506,7 @@ def summary_blocks(found, max_break_minutes, show_details, terminal):
             table([("Confidence", "<"), ("Graded", ">"), ("Avg. confidence" if terminal else "Average confidence", ">"),
                    ("Correct", ">")],
                   [[label, str(count), f"{average:.0f}%" if count else "—", percent(correct) if count else "—"]
-                   for label, count, average, correct in rows])]
+                   for label, count, average, correct in rows]), *in_contests]
 
     solved = [a for a in found if a["status"] == "solved"]
     timed = [a for a in solved if in_timing(a, max_break_minutes)]
@@ -507,6 +521,25 @@ def summary_blocks(found, max_break_minutes, show_details, terminal):
             table([("Rating", "<"), ("Solves", ">")] + [(name, ">") for name in names],
                   [[label, str(count), *cells] for label, count, cells in timing_rows(timed, show_details, terminal)])]
     return doc
+
+
+def contest_calibration_blocks(rated, terminal):
+    """The calibration of the ideas written on contests, or nothing without one. Ungraded ideas are counted next to the graded
+    ones: a failed idea is easy to leave out, and then the confidence looks better than it is."""
+    rows = []
+    for where, buckets in contest_calibration(rated).items():
+        used = [row for row in buckets if row[1] or row[4]]
+        for label, count, average, correct, left in [*used, *([calibration_row("all", rated[where])] if len(used) > 1 else [])]:
+            rows.append([IDEAS_FROM[where], label, str(count), str(left), f"{average:.0f}%" if count else "—",
+                         percent(correct) if count else "—"])
+    if not rows:
+        return []
+    return [heading("Confidence calibration in contests", 3),
+            para(["Ideas graded with ", Span("gitgud vc grade", "code"), " or ", Span("gitgud live grade", "code"),
+                  ": what counts is the idea, not the verdict. The ungraded ones may be those that failed, and then your "
+                  "confidence looks better here than it is."], style="dim" if terminal else None),
+            table([("Ideas from", "<"), ("Confidence", "<"), ("Graded", ">"), ("Ungraded", ">"),
+                   ("Avg. confidence" if terminal else "Average confidence", ">"), ("Correct", ">")], rows)]
 
 
 # How an attempt ended: the result's style in the terminal.
@@ -561,6 +594,27 @@ def note_cells(note):
     return Span(label, "note"), note["text"]
 
 
+def graded_cell(correct):
+    """What the user judged an idea to be, or "" for one they haven't graded."""
+    return "" if correct is None else Span("correct" if correct else "incorrect", "good" if correct else "bad")
+
+
+def hint_cells(hint):
+    """A recorded hint as a timeline row: help received, kept apart from the user's own notes."""
+    suffix = "" if hint["phase"] == "solving" else ", " + hint["phase"].replace("_", " ")
+    graded = f" [{hint['evaluation'].replace('_', ' ')}]" if hint.get("evaluation") else ""
+    return Span(hint_label(hint)[:-1] + suffix + ")", "warn"), hint["text"] + graded
+
+
+def upsolve_cells(info):
+    """(how the later work on a problem went, its submissions) from training.later_work, with a "source" in a mashup."""
+    if info["solved_at"] is not None:
+        status = Span("upsolved" + (f" ({info['source']})" if info.get("source") else ""), "upsolve")
+    else:
+        status = Span("judging", "warn") if info["pending"] else Span("not yet", "dim")
+    return status, str(info["attempts"]) + (f" ({info['failed_attempts']} rejected)" if info["failed_attempts"] else "")
+
+
 def timeline_table(a, terminal):
     """Markdown keeps one column per kind of fact. The terminal follows `mashup report`: an Event
     column ("Note (60%)" or the verdict), how the note was graded, and the words."""
@@ -573,8 +627,7 @@ def timeline_table(a, terminal):
             verdict = {True: "Correct", False: "Incorrect", None: "—"}[row["correct"]]
             thought = words = row["text"] + (" (core idea)" if row["core"] else "")
             event = Span("Note" if row["confidence"] is None else f"Note ({confidence})", "note")
-            if row["correct"] is not None:
-                graded = Span(verdict.lower(), "good" if row["correct"] else "bad")
+            graded = graded_cell(row["correct"])
         elif row["type"] == "submission":
             verdict = row["verdict"]
             thought = "First submission" if first else "Resubmission"
@@ -634,15 +687,17 @@ def attempt_blocks(a, show_details, show_topics, terminal):
     return doc + ([fields(after)] if after else [])
 
 
-def document(found, now, window_days, max_break_minutes, show_details=False, show_topics=False, terminal=False):
+def document(found, now, window_days, max_break_minutes, show_details=False, show_topics=False, terminal=False, rated=None):
     """The `gitgud notes` report as a gitgud_render document: a summary, then every attempt oldest
     first. Ratings and tags only appear with show_details / show_topics (no spoilers). `terminal`
-    shortens headers and leaves out links for the terminal layout; Markdown is for pasting."""
+    shortens headers and leaves out links for the terminal layout; Markdown is for pasting. `rated`
+    are the ideas written on contests: only their calibration is here, the notes are in the reports."""
+    in_contests = contest_calibration_blocks(rated or {}, terminal)
     scope = f"from the last {window_days} days" if window_days else "all time"
     doc = [title("gitgud practice notes")]
     if not found:
         return doc + [para(["No attempts with notes ({}). While you work on a problem, write down a thought with "
-                            .format(scope), Span('gitgud note "your idea" 60', "code"), "."])]
+                            .format(scope), Span('gitgud note "your idea" 60', "code"), "."])] + in_contests
     explained = ["Minutes count from when gitgud suggested the problem and include breaks.",
                  "\"Reported\" time is the solver's own estimate of how long they worked.",
                  "Confidence (0-100%) was written down with each idea. Verdicts were graded after the attempt; "
@@ -654,7 +709,7 @@ def document(found, now, window_days, max_break_minutes, show_details=False, sho
     kinds = "notes, a postmortem or hints" if any(a["hints"] for a in found) else "notes or a postmortem"
     doc += [para(f"Exported {date_label(now)}: {plural(len(found), 'attempt')} with {kinds} ({scope})."),
             items(explained, style="dim")]
-    doc += summary_blocks(found, max_break_minutes, show_details, terminal) + [heading("Attempts")]
+    doc += summary_blocks(found, max_break_minutes, show_details, terminal, in_contests) + [heading("Attempts")]
     for a in found:
         doc += attempt_blocks(a, show_details, show_topics, terminal)
     return doc

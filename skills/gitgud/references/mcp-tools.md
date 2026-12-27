@@ -19,7 +19,7 @@ Some clients (ChatGPT Work, for example) run shell commands where gitgud's files
 - close one: `gitgud coach objective update ID --status completed --conclusion "..."` (or `abandoned`, `superseded`)
 - confirm that a solve was independent: `gitgud hint confirm-independent --problem 1817C`
 
-Notes (also those the user takes during a contest, which `gitgud_digest` shows), `done`, picking problems and importing a pasted statement also need the CLI. The tools never show ratings, tags or original problems; a user who asks for them can run the CLI with `--show-details`.
+Notes and their grades (also those the user takes on a contest, which `gitgud_digest` shows), `done`, picking problems and importing a pasted statement also need the CLI. The tools never show ratings, tags or original problems; a user who asks for them can run the CLI with `--show-details`.
 
 ## Reviewing a Contest
 

@@ -47,7 +47,7 @@ REFRESH_TIMEOUT_SECONDS = 600  # the first benchmark of a mashup reads up to two
 MAX_HISTORY = 20               # reviews in one answer
 USER_ONLY_FIELDS = ("status", "new_status", "conclusion", "agreed_by_user")  # of an objective or its evaluation
 # What of a contest a refresh leaves out, since gitgud_digest has it.
-DIGEST_EVIDENCE = ("problems", "contest_timeline", "upsolve_timeline", "post_contest_notes", "unassigned_notes", "benchmark")
+DIGEST_EVIDENCE = ("problems", "contest_timeline", "upsolve_timeline", "unassigned_notes", "benchmark")
 MAX_ERROR_CHARS = 600
 PROBE_PREFIX = ".gitgud-mcp-probe-"
 QUIET = threading.Lock()       # redirect_stderr is process-wide, and each tool call runs in its own thread

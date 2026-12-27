@@ -14,9 +14,8 @@ import requests
 
 import gitgud_notes as notes
 import gitgud_training as training
-from gitgud_hints import hint_label
 from gitgud_mashup import source_problems, task_label
-from gitgud_notes import note_cells, verdict_span
+from gitgud_notes import hint_cells, note_cells, upsolve_cells, verdict_span
 from gitgud_render import Span, heading, items, para, table, title
 from gitgud_training import local_label
 
@@ -252,14 +251,9 @@ def upsolves(record, report, tracker):
             by_letter[letter].append(s)
     letters, events = {}, []
     for letter in unsolved:
-        ordered = sorted(by_letter[letter], key=lambda s: (s["creationTimeSeconds"], s.get("id", 0)))
-        summary = training.attempt_summary(ordered)
-        solved_at = summary["solved_at"]
-        kept = [s for s in ordered if solved_at is None or s["creationTimeSeconds"] <= solved_at]
+        summary, kept = training.later_work(by_letter[letter])
         accepted = next((s for s in kept if s.get("verdict") == "OK"), None)
-        letters[letter] = {"solved_at": solved_at, "attempts": len(kept),
-                           "failed_attempts": summary["failed_attempts"], "pending": summary["pending"],
-                           "source": None if accepted is None else source_label(accepted)}
+        letters[letter] = {**summary, "source": None if accepted is None else source_label(accepted)}
         events += [{**event(s, letter), "source": source_label(s)} for s in kept]
     return {"letters": letters, "events": sorted(events, key=lambda s: (s["at"], s["id"]))}
 
@@ -365,13 +359,6 @@ def joined(parts, separator=" · "):
     return line
 
 
-def hint_cells(hint):
-    """A recorded hint as a timeline row: help received, kept apart from the user's own notes."""
-    suffix = "" if hint["phase"] == "solving" else ", " + hint["phase"].replace("_", " ")
-    graded = f" [{hint['evaluation'].replace('_', ' ')}]" if hint.get("evaluation") else ""
-    return Span(hint_label(hint)[:-1] + suffix + ")", "warn"), hint["text"] + graded
-
-
 def document(record, report, entries, later, show_details=False, show_topics=False, terminal=False, comparison=(),
              hints=()):
     """The report as a gitgud_render document: `entries` are the mashup notes, `later` is the
@@ -457,11 +444,7 @@ def upsolve_blocks(report, notes_after, later, hints_after=()):
         rows = []
         for letter, info in letters.items():
             at = info["solved_at"]
-            if at is None:
-                status = Span("judging", "warn") if info["pending"] else Span("not yet", "dim")
-            else:
-                status = Span(f"upsolved ({info['source']})", "upsolve")
-            tries = str(info["attempts"]) + (f" ({info['failed_attempts']} rejected)" if info["failed_attempts"] else "")
+            status, tries = upsolve_cells(info)
             rows.append([letter, status, "—" if at is None else span(at - start), "—" if at is None else span(at - end),
                          tries])
         blocks.append(table([("Problem", "<"), ("Upsolve", "<"), ("Since start", ">"), ("Since end", ">"),

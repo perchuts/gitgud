@@ -53,11 +53,14 @@ gitgud digest --live latest --refresh --format json
 ### Fields worth knowing
 - `mashups.pointers` (overview and `--mashup`): the local IDs of the latest generated, started and finished mashups, to notice a newer one than the one shown.
 - `freshness.submissions_last_checked`: when gitgud last synced; `newest_submission_at`: when the user last submitted.
-- `virtual_contest` / `live_contest`: `contest_timeline` has the user's notes (`type: "note"`: `text`, `confidence` or `null`, `phase` `before` or `during`) and submissions (`type: "submission"`) by `elapsed_seconds`; `post_contest_notes` counts `since_end_seconds`; `problems` has a `note_count` each. `notes` holds gitgud's own remarks, not the user's.
+- `virtual_contest` / `live_contest`: `contest_timeline` has the user's notes (`type: "note"`: `text`, `confidence` or `null`, `phase` `before` or `during`, `number`), submissions (`type: "submission"`) and recorded hints (`type: "hint"`, with a `phase` of their own) by `elapsed_seconds`; `problems` has a `note_count` each. `notes` holds gitgud's own remarks, not the user's.
+  - `upsolve_timeline` has what came after, by `since_end_seconds`: later notes, hints, and practice submissions on problems left unsolved, up to the first AC. `problems[].upsolve` sums those submissions up (`null` without any; `solved_at` is `null` until there is an AC). `problems[].status` and `attempts` are always about the contest itself. A note with a `session_id` was taken in a practice session.
+  - `correct` is the user's own judgment of the idea (`gitgud vc grade`), not a verdict: `true`, `false`, or `null` when they haven't graded it, which says nothing about the idea.
   - `note_timing.source` is `official` (times count from the Codeforces start) or `local` (from when the user ran `gitgud vc start CONTEST_ID`, because no participation is synced: `phase` is `null`).
   - `unassigned_notes` are on the same contest but fit no known participation. Don't merge them into this one.
   - Notes without a saved report still give a digest: score, timing and `prior_exposure` are `null` (unknown, not "none"), and `freshness.unavailable` has `contest_report`.
   - `contest_report:ID` in `freshness.unavailable`: there are later notes, or a later participation, than what is shown. Don't review the older one as the latest: refresh, or tell the user.
+- `contest_calibration` (overview): the ideas graded on contests by confidence `bucket`, apart for `virtual`, `live` and `upsolving` (after the end); each only if it has ideas with a confidence. `practice.confidence_calibration` has those of practice. Read `ungraded` first: failed ideas are the easiest to leave ungraded.
 - `smart_topics` is `null` without `--show-topics`, and `coaching` is `null` with `--no-coaching` (left out, not empty).
 - `revised_by` (every listed review): IDs of later reviews that revise it.
 - `recurring_patterns` / `patterns`: `reviews` counts discussion, `events` distinct training events, and `hypotheses` has each claim with its `id`, `status` and evidence (`supporting`, `contradicting`, `inconclusive`, `unclassified`). See [coaching.md](coaching.md), section 3. `gitgud coach` shows the first 3 hypotheses of a theme, out of `hypothesis_count`.
@@ -77,7 +80,18 @@ gitgud vc finish
 gitgud vc 1975
 ```
 
-`gitgud live start 1984`, `gitgud live note A "..." 90` and the rest do the same for a live round. `start` exits `2` while another contest is open, and `note` exits `3` when none is. With its ID, `gitgud vc note 1975 B "..."` adds a note to a contest that is already finished; another `start` counts as playing it again. In a mashup it is `gitgud mashup note B "..."`, without `start` or `finish`: on the latest one, or on the one named by its Gym contest ID (`gitgud mashup note 555001 B "..."`) or `--id`. If the contest or the kind was a mistake, `gitgud vc move 1975 1984` or `gitgud vc move 1975 live` corrects it: only after the user confirms it.
+`gitgud live start 1984`, `gitgud live note A "..." 90` and the rest do the same for a live round. `start` exits `2` while another contest is open, and `note` exits `3` when none is. In a mashup it is `gitgud mashup note B "..."`, without `start` or `finish`: on the latest one, or on the one named by its Gym contest ID (`gitgud mashup note 555001 B "..."`) or `--id`. If the contest or the kind was a mistake, `gitgud vc move 1975 1984` or `gitgud vc move 1975 live` corrects it: only after the user confirms it.
+
+Afterwards, also offline:
+
+```bash
+# a note while upsolving, even days later: it names the contest and needs no start, which would count as playing it again
+gitgud vc note 1975 E "it was parity" 70
+# which ideas were correct, by the numbers of `gitgud vc notes`; without grades it lists the notes and asks
+gitgud vc grade 1975 3+ 4-
+```
+
+Only the user knows whether an idea was correct. Suggest `grade`, or run it with the grades they told you; never grade from a verdict or from your own reading of the note.
 
 ## Persistent Coaching Memory (`gitgud coach`)
 

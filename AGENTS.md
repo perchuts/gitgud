@@ -4,7 +4,7 @@ CLI training buddy for Codeforces: keeps one **active problem** (unsolved, match
 filters) until it's Accepted, logs practice sessions, can bias picks toward weak topics
 (`--smart`), keeps opt-in practice notes with postmortems (`--notes`, `gitgud note` / `notes`)
 and reports virtual (`gitgud vc`) and live (`gitgud live`) contests with a score + estimated performance, next to the notes taken
-while they ran (`gitgud vc start` / `note` / `finish`). `gitgud mashup` separately
+while they ran (`gitgud vc start` / `note` / `finish`) and what was upsolved later. `gitgud mashup` separately
 builds blind practice contests for the native Codeforces Gym editor.
 User docs: README.md. Only dependency: `requests` (the optional `gitgud_mcp.py` also needs `requirements-mcp.txt`).
 
@@ -49,8 +49,9 @@ gitgud_training.py   Tracker: the stored submission log, practice sessions (acti
 gitgud_notes.py      Practice notes: Notebook (notes per session, reminder, storing postmortem
                      answers), the postmortem / note prompts, the `notes` report (document, CSV)
                      with calibration and timing statistics. Its defaults are at the top of the file.
-gitgud_contest_notes.py   Notes on virtual contests and live rounds: contexts (start / note / finish / move), which participation
-                     each note belongs to, and the timeline of the reports and the digest. The two limits are at the top.
+gitgud_contest_notes.py   Notes on virtual contests and live rounds: contexts (start / note / grade / finish / move), which
+                     participation each note belongs to, the timeline and the upsolves that the reports and the digest show
+                     (`evidence`), and the ideas for the calibration (`rated_notes`). The two limits are at the top.
 gitgud_virtual.py    Contest reports, virtual and live: score reconstruction (CF / ICPC), official results, scoring
                      validation, Elo expected-rank inversion for performance, report documents.
 gitgud_mashup.py     Mashup defaults, selection and exposure, wire format, history, native ID mapping,
@@ -90,7 +91,7 @@ test_mashup.py       End-to-end CLI tests with temporary files and mocked public
 test_gitgud.py       CLI-level behaviour (picking, filters, identity, config, caches, notes commands).
 test_training.py     Tracker sessions, --smart profile, virtual reports.
 test_notes.py        Notes, postmortems and the notes report, on sessions played through Tracker.
-test_contest_notes.py   Contest notes through the CLI at chosen times: writing offline, matching, reports, digest.
+test_contest_notes.py   Contest notes through the CLI at chosen times: writing offline, matching, upsolves, grades, reports, digest.
 test_render.py       The renderer: wrapping, alignment, colors, Markdown, when to wrap and color.
 test_coach.py        Coaching reviews, hypotheses and their evidence, objectives, agreement gate, due horizons, locks,
                      corruption checks.
@@ -136,7 +137,8 @@ passed into gitgud_virtual (not imported) so tests can mock it.
 - Durable files under `$XDG_DATA_HOME/gitgud/` (default `~/.local/share/gitgud/`) are **not caches**
   and raise on unreadable/corrupted data instead of starting over:
   - `notes.json` (`NOTES_FILE`): practice notes, postmortems, mashup notes, and `contests`: one context per `gitgud vc start` /
-    `gitgud live start`, with its notes at absolute times. Older files lack `contests`.
+    `gitgud live start`, with its notes at absolute times. Older files lack `contests`. A note there has `correct` only once
+    graded, and a context `upsolving` only if a note on a contest already played made it, not `start`.
   - `mashups.json`: mashup manifests, originals, parameters, native IDs, and saved reports.
   - `coaching.json`: versioned per-handle coaching reviews (`facts` vs `interpretations`) and
     training objectives (`proposed` -> user-agreed `active` -> closed, append-only history & evaluations).
@@ -253,14 +255,24 @@ passed into gitgud_virtual (not imported) so tests can mock it.
   far from it or more counts only if its context was already open during the participation. The others keep local times and are
   always mentioned (`unassigned_notes`). A live round has one start, the contest list's, whatever its saved reports say
   (Codeforces delays rounds), and one saved report: saving it drops those with another start. A finished context takes notes only
-  when the user names its contest (`note 2229 C`, `for_note`): without the ID, one meant for a contest without `start` would land
-  in the last one. `mashup note` has no `start` / `finish`, because gitgud knows the mashups: it takes the latest or the named one
-  (`note GYM_ID B`, `--id`), and its confirmation says which. An open context is never replaced silently, and only the user moves notes to another contest (`move`).
+  when the user names its contest (`note 2229 C` or `2229C`, `for_note`): without the ID, one meant for a contest without `start`
+  would land in the last one. A contest played without any notes takes them the same way, in a context marked `upsolving`: about the
+  last time it had been played, however long ago, and never the reason to call that contest the latest. Something synced has to say
+  that it was played, because 1C typed for C1 must not become a note on contest 1. `mashup note` has no `start` / `finish`, because
+  gitgud knows the mashups: it takes the latest or the named one (`note GYM_ID B`, `--id`), and its confirmation says which. An open
+  context is never replaced silently, and only the user moves notes to another contest (`move`).
 - A digest never passes notes on an older contest off as the latest one (`without_report`), says when there are later notes than
   what it shows (`contest_report:ID`), and without a report `prior_exposure` is null (unknown), never `[]`.
-- Contest notes are evidence only. `report["notes"]` are gitgud's own remarks, never the user's notes; reports are computed and
-  saved without them, `timeline_blocks` adds nothing to one without notes, and scores, performance, exposure and --smart
-  never read them. The digest exports events and times, never conclusions such as "idea found at".
+- Contest notes, their grades and upsolves are evidence only. `report["notes"]` are gitgud's own remarks, never the user's notes;
+  reports are computed and saved without them, `blocks` adds nothing to a report without notes and later work, and scores,
+  performance, exposure and --smart never read them. The digest exports events and times, never conclusions such as "idea found at".
+- Upsolves of a contest are worked out by `evidence` on every reading, by the rule of a mashup's (`training.later_work`): solo
+  practice after the end, on a problem left unsolved, up to the first AC, and only until the user entered that contest again. The
+  native submissions of a mashup are never among them: they would tell which problem a letter is.
+- **Only the user grades an idea** (`gitgud vc grade`). `correct` is about the idea, so nothing derives it from a verdict, and no
+  command adds a confidence later, with hindsight. A grade goes to the note the user saw under that number; if the notes changed
+  meanwhile, nothing is saved. The calibration keeps virtual contests, live rounds, upsolving and practice apart and always counts the
+  ungraded ideas: failed ones are the easiest to leave out, and then the confidence looks better than it is.
 - `live_vs_virtual` compares medians of rated live rounds and of virtual contests on unseen problems, says how many of each
   it counted, and gives no difference below `COMPARISON_MIN`. It is a gap, not a diagnosis: no output calls it anxiety.
 - Performance estimates are shown only when trustworthy (solo, standard CF/ICPC scoring

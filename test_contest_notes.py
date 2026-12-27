@@ -1,5 +1,6 @@
-"""Notes on virtual contests and live rounds (gitgud_contest_notes): writing them offline, which participation they belong to, and
-what the reports and the digest show. The commands run at chosen times, on temporary files and a Codeforces of fixtures."""
+"""Notes on virtual contests and live rounds (gitgud_contest_notes): writing them offline, which participation they belong to, what
+happened after the end, which ideas were correct, and what the reports and the digest show. The commands run at chosen times, on
+temporary files and a Codeforces of fixtures."""
 import copy
 import io
 import json
@@ -30,6 +31,7 @@ class ContestNotesCase(unittest.TestCase):
         self.root = Path(directory.name)
         self.notes_path, self.user_path = self.root / "data" / "notes.json", self.root / "cache" / "solved_cache.json"
         self.now, self.submissions, self.down, self.round_start = START, [], False, START
+        self.parallel = []  # IDs of contests with the problems of ROUND, at the same time
         for name, value in (("CONFIG_FILE", self.root / "config"), ("NOTES_FILE", self.notes_path), ("USER_CACHE", self.user_path),
                             ("CATALOG_CACHE", self.root / "cache" / "catalog_cache.json")):
             self.patch(gitgud, name, str(value))
@@ -46,7 +48,8 @@ class ContestNotesCase(unittest.TestCase):
         if self.down:
             raise RuntimeError("Codeforces doesn't answer")
         standings, changes = make_standings()
-        rounds = {100: standings["contest"], ROUND: {**standings["contest"], "id": ROUND, "name": "Codeforces Round 200", "startTimeSeconds": self.round_start}}
+        rounds = {100: standings["contest"], **{i: {**standings["contest"], "id": i, "name": f"Codeforces Round {i}",
+                                                    "startTimeSeconds": self.round_start} for i in (ROUND, *self.parallel)}}
         if method == "user.status":
             newest_first = sorted(self.submissions, key=lambda s: -s["creationTimeSeconds"])
             return copy.deepcopy(newest_first[params["from"] - 1:params["from"] - 1 + params["count"]])
@@ -67,18 +70,25 @@ class ContestNotesCase(unittest.TestCase):
         self.submissions.append({**make_submission(len(self.submissions) + 1, at, verdict, make_problem(index, contest_id=contest_id), mode, start),
                                  "contestId": contest_id, "passedTestCount": 3})
 
+    def practice(self, at, index, verdict="OK", contest_id=100, **author):
+        """A submission outside any participation, which is how Codeforces has the upsolves."""
+        self.submissions.append({**make_submission(len(self.submissions) + 1, at, verdict, make_problem(index, contest_id=contest_id), "PRACTICE"),
+                                 "contestId": contest_id, "passedTestCount": 3})
+        self.submissions[-1]["author"] = {"participantType": "PRACTICE", "members": [{"handle": "tester"}], **author}
+
     def gitgud(self, at, *args, code=0, typed=(), handle="tester"):
         """What a command prints when it runs `at` seconds after START (its error, if it should exit with `code`). `typed`: the
         answers to its questions, or what to do instead."""
-        self.now, output, self.errors, found = START + at, io.StringIO(), io.StringIO(), 0
-        with redirect_stdout(output), redirect_stderr(self.errors), \
+        self.now, output, errors, found = START + at, io.StringIO(), io.StringIO(), 0
+        with redirect_stdout(output), redirect_stderr(errors), \
                 patch("builtins.input", side_effect=typed or AssertionError("it asked something")) as self.asked:
             try:
                 gitgud.main([*args, "--handle", handle, "--no-progress"])
             except SystemExit as error:  # Python itself prints a text and exits with 1
-                found = error.code if isinstance(error.code, int) else print(error.code, file=self.errors) or 1
-        self.assertEqual(found, code, output.getvalue() + self.errors.getvalue())
-        return output.getvalue() if code == 0 else self.errors.getvalue()
+                found = error.code if isinstance(error.code, int) else print(error.code, file=errors) or 1
+        self.errors = errors.getvalue()  # set last: an answer to a question can be another command
+        self.assertEqual(found, code, output.getvalue() + self.errors)
+        return output.getvalue() if code == 0 else self.errors
 
     def digest(self, at, *args):
         return json.loads(self.gitgud(at, "digest", *args, "--format", "json"))
@@ -90,10 +100,16 @@ class ContestNotesCase(unittest.TestCase):
         return {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob("*") if p.is_file() and not p.name.endswith(".lock")}
 
 
-def rows(text, heading):
-    """The cells of the Markdown table under a heading of a report."""
+def tables(text, heading):
+    """The cells of each Markdown table under a heading of a report, without its header."""
     section = text.split(f"## {heading}\n")[1].split("\n#")[0]
-    return [[cell.strip() for cell in line[1:-1].split("|")] for line in section.splitlines() if line.startswith("|")][2:]
+    return [[[cell.strip() for cell in line[1:-1].split("|")] for line in block.splitlines()][2:]
+            for block in section.strip().split("\n\n") if block.startswith("|")]
+
+
+def rows(text, heading):
+    """The timeline under a heading: the last table there."""
+    return tables(text, heading)[-1]
 
 
 class WritingTests(ContestNotesCase):
@@ -112,11 +128,11 @@ class WritingTests(ContestNotesCase):
                 shown = self.gitgud(70 * MINUTE, command, "notes")
                 self.assertIn("Elapsed since your local start", shown)
                 at = [training.local_label(START + minutes * MINUTE) for minutes in (4, 9, 65)]
-                self.assertEqual(rows("## all\n" + shown, "all"), [[at[0], "0:04:00", "A", "Note", "greedy?"], [at[1], "0:09:00", "A", "Note (85%)", "proved it"],
-                                                                   [at[2], "1:05:00", "D2", "Note", "never opened before"]])
-                only = self.gitgud(70 * MINUTE, command, "notes", "A")
-                self.assertIn("greedy?", only)
-                self.assertNotIn("never opened", only)
+                self.assertEqual(rows("## all\n" + shown, "all"), [["1", at[0], "0:04:00", "A", "Note", "greedy?"], ["2", at[1], "0:09:00", "A", "Note (85%)", "proved it"],
+                                                                   ["3", at[2], "1:05:00", "D2", "Note", "never opened before"]])
+                only = self.gitgud(70 * MINUTE, command, "notes", "d2")
+                self.assertEqual([(row[0], row[-1]) for row in rows("## all\n" + only, "all")], [("3", "never opened before")], "the numbers stay")
+                self.assertEqual(self.gitgud(70 * MINUTE, command, "notes", f"{contest_id}D2"), only)
                 self.assertIn("No notes on B yet.", self.gitgud(70 * MINUTE, command, "notes", "b"))
                 closed = self.gitgud(121 * MINUTE, command, "finish")
                 self.assertIn("3 notes saved", closed)
@@ -152,7 +168,7 @@ class WritingTests(ContestNotesCase):
         self.assertEqual([(n["index"], n["confidence"]) for n in self.saved()[0]["notes"]], [("A", 0), ("B", 100), ("C1", 7), ("D2", 50), ("E3", 99), ("F10", 1)])
         self.assertIn("Notes: 6 (A 1, B 1, C1 1, D2 1, E3 1, F10 1)", self.gitgud(60, "vc", "status"))
         before = self.files()
-        for wrong in ("100C", "1C", "", "C123", "AB", "C-1", "é", "Ç", "C 1"):
+        for wrong in ("100CD", "100é", "", "C123", "AB", "C-1", "é", "Ç", "C 1"):
             with self.subTest(index=wrong):
                 self.assertIn("isn't a problem of the contest", self.gitgud(60, "vc", "note", wrong, "x", code=2))
                 self.gitgud(60, "vc", "notes", wrong, code=2)
@@ -162,8 +178,12 @@ class WritingTests(ContestNotesCase):
         self.assertIn("put the note in quotes, e.g. gitgud vc note B", self.gitgud(60, "vc", "note", "b", "idea", "found", "85", code=2))
         self.assertIn("gitgud vc note 100 B", self.gitgud(60, "vc", "note", "100", "b", "idea", "found", "85", code=2))
         self.assertIn("the note is empty", self.gitgud(60, "vc", "note", "A", " ", code=2))
-        self.assertIn("usage: gitgud vc note [CONTEST_ID] PROBLEM", self.gitgud(60, "vc", "note", code=2))
-        for wrong in (["start"], ["start", "x"], ["start", "0"], ["start", "1", "2"], ["finish", "1"], ["note", "100"], ["note", "0", "A", "x"], ["note", "100", "100", "x"], ["status", "A"], ["notes", "A", "B"], ["move", "1"], ["stop"], ["100", "A"]):
+        self.assertIn("gitgud vc note 100 B", self.gitgud(60, "vc", "note", "100b", "idea", "found", "85", code=2))
+        for args in (["note"], ["note", "100"]):
+            self.assertIn("usage: gitgud vc note [CONTEST_ID] PROBLEM", self.gitgud(60, "vc", *args, code=2))
+        for wrong in (["start"], ["start", "x"], ["start", "0"], ["start", "1", "2"], ["finish", "1"], ["note", "0", "A", "x"], ["note", "0A", "x"],
+                      ["note", "100", "100", "x"], ["note", "100", "100A", "x"], ["status", "A"], ["notes", "A", "B"], ["notes", "0A"], ["move", "1"],
+                      ["stop"], ["100", "A"], ["100A"]):
             with self.subTest(wrong):
                 self.gitgud(60, "vc", *wrong, code=2)
         self.assertEqual(self.files(), before)
@@ -194,15 +214,17 @@ class WritingTests(ContestNotesCase):
         self.assertIn("`gitgud vc note 100 PROBLEM` still adds to them", self.gitgud(3 * HOUR, "vc", "note", "A", "y", code=3))
         since = f"added to your notes since {training.local_label(START)}.\n"
         self.assertEqual(self.gitgud(3 * HOUR, "vc", "note", "100", "a", "y", "70"), f"Note 2 on 100A (70% confident), {since}")
-        self.assertEqual(self.gitgud(5 * DAY, "vc", "note", "100", "B", typed=["asked for", ""]), f"Note 1 on 100B, {since}")
+        self.assertEqual(self.gitgud(5 * DAY, "vc", "note", "100", "B", typed=["asked for", ""]), f"Note 3 on 100B, {since}")
         self.gitgud(5 * DAY, "vc", "start", "101")            # another open contest neither takes nor blocks them
         self.gitgud(5 * DAY + 60, "vc", "note", "100", "C", "z")
         self.assertEqual(self.gitgud(5 * DAY + 60, "vc", "note", "101", "C", "w"), "Note 1 on 101C at 1m.\n", "naming the open one changes nothing")
         self.assertEqual([(c["contest_id"], c["finished_at"], [n["text"] for n in c["notes"]]) for c in self.saved()],
                          [(100, START + 2 * HOUR, ["x", "y", "asked for", "z"]), (101, None, ["w"])])
         before = self.files()
-        for args in (["vc", "note", "102", "A", "x"], ["vc", "note", "102", "A"], ["live", "note", "100", "A", "x"]):
-            self.assertIn(f"Run `gitgud {args[0]} start {args[2]}` first.", self.gitgud(5 * DAY, *args, code=3))
+        for args in (["note", "102", "A", "x"], ["note", "1C"]):  # it asks for no text that it couldn't save
+            refused = self.gitgud(5 * DAY, "vc", *args, code=3)
+            self.assertIn(f"nothing here says that you played virtual contest {args[1].rstrip('C')}. Run `gitgud vc start", refused)
+        self.assertIn("It was a virtual contest for you: `gitgud vc note 100 A`.", self.gitgud(5 * DAY, "live", "note", "100", "A", "x", code=3))
         self.assertEqual(self.files(), before)
         self.gitgud(5 * DAY + 90, "vc", "finish")
         self.assertIn(f"playing it again, apart from your notes since {training.local_label(START)}", self.gitgud(5 * DAY + 90, "vc", "start", "100"))
@@ -265,7 +287,7 @@ class WritingTests(ContestNotesCase):
         for process in [start("vc", "note", index, f"on {index}", "85") for index in ("A", "B", "C1", "D")]:
             finish(process)
         shown = finish(start("vc", "notes"))
-        self.assertEqual(sorted(row[2:] for row in rows("## all\n" + shown, "all")), [[i, "Note (85%)", f"on {i}"] for i in ("A", "B", "C1", "D")])
+        self.assertEqual(sorted(row[3:] for row in rows("## all\n" + shown, "all")), [[i, "Note (85%)", f"on {i}"] for i in ("A", "B", "C1", "D")])
         self.assertEqual([p.name for p in (self.root / "d" / "gitgud").iterdir() if not p.name.endswith(".lock")], ["notes.json"])
         self.assertFalse((self.root / "k").exists(), "taking notes needs no cache")
 
@@ -318,7 +340,7 @@ class WritingTests(ContestNotesCase):
             self.assertIn("notes.json", self.gitgud(0, "vc", *args, code=1))
         self.submit(600, "A")
         self.assertIn("Solved 1/3", self.gitgud(HOUR, "vc", "100"))
-        self.assertIn("The report is shown without your notes.", self.errors.getvalue())
+        self.assertIn("The report is shown without your notes.", self.errors)
         self.assertEqual(self.notes_path.read_text(encoding="utf-8"), "{")
 
     def test_a_notes_file_that_cannot_be_opened_costs_no_report(self):
@@ -326,7 +348,7 @@ class WritingTests(ContestNotesCase):
         self.submit(600, "A")
         for command, contest_id in (("vc", "100"), ("live", str(ROUND))):
             self.gitgud(HOUR, command, contest_id)
-            self.assertIn("The report is shown without your notes.", self.errors.getvalue())
+            self.assertIn("The report is shown without your notes.", self.errors)
         self.assertIn("Solved 1/3", self.gitgud(HOUR, "vc", "100"))
         self.assertEqual(len(json.loads(self.user_path.read_text(encoding="utf-8"))["tester"]["training"]["submissions"]), 1, "what was synced is saved")
 
@@ -370,8 +392,11 @@ class ReportTests(PlayedCase):
             shown = [self.gitgud(3 * HOUR, *args) for args in (["vc", "100", "--show-details", "--show-topics"], ["vc", "--list"], ["stats"], ["topics"])]
             return shown, json.loads(self.user_path.read_text(encoding="utf-8"))
 
-        self.submissions.append({**make_submission(1, -DAY, "WRONG_ANSWER", make_problem("C"), "PRACTICE"), "contestId": 100, "passedTestCount": 2})
+        self.practice(-DAY, "C", "WRONG_ANSWER")
         self.play()
+        self.practice(2 * HOUR + 600, "C")
+        self.gitgud(2 * HOUR + 700, "vc", "note", "C", "it was parity", "80")
+        self.gitgud(2 * HOUR + 700, "vc", "grade", "2+", "7+")
         (report, *others), cache = results()
         user, tracker = cache["tester"], gitgud.offline_tracker("tester")
         (saved,) = user["training"]["virtual_reports"].values()
@@ -383,7 +408,9 @@ class ReportTests(PlayedCase):
         (without, *same), plain = results()
         self.assertEqual((others, cache), (same, plain))
         self.assertNotIn("Timeline", without)
-        self.assertEqual(report.split("\n## Timeline")[0].rstrip(), without.rstrip(), "the notes only add a section at the end")
+        self.assertEqual(report.split("\n## Timeline")[0], without.split("\n## After the contest")[0], "the notes only add sections at the end")
+        self.assertEqual(rows(without, "After the contest"), [["0:10:00", "C", "AC", ""]])
+        self.assertNotIn("upsolve", json.dumps(cache))
 
     def test_a_start_typed_early_or_late_finds_its_participation(self):
         for early in (-50 * MINUTE, -3 * MINUTE, 0, 7 * MINUTE, 110 * MINUTE):
@@ -481,7 +508,7 @@ class ReportTests(PlayedCase):
                 self.gitgud(3 * DAY + 2 * HOUR, command, "note", str(contest_id), "C", "upsolved")
                 shown = self.gitgud(4 * DAY, command, str(contest_id))
                 self.assertEqual(rows(shown, "Timeline"), self.TIMELINE)
-                self.assertEqual(rows(shown, "After the contest"), [["0:05:00", "C", "Note (100%)", "it was parity"], ["72:00:00", "C", "Note", "upsolved"]])
+                self.assertEqual(rows(shown, "After the contest"), [["0:05:00", "C", "Note (100%)", "it was parity"], ["3d 0h", "C", "Note", "upsolved"]])
                 self.assertNotIn("can't be tied", shown)
 
     def test_a_note_added_after_playing_again_without_start_could_be_about_either_time(self):
@@ -509,8 +536,8 @@ class ReportTests(PlayedCase):
         self.assertIn("over for 0:01:00", self.gitgud(121 * MINUTE, "live", "status"))
         self.gitgud(121 * MINUTE, "live", "note", "A", "or not")
         shown = self.gitgud(122 * MINUTE, "live", "notes", str(ROUND))
-        self.assertEqual([row[1] for row in rows("## all\n" + shown.split("### ")[0], "all")], ["-20:00:00", "-0:04:00", "0:10:00"])
-        self.assertEqual(rows(shown, "After the contest"), [[training.local_label(START + 121 * MINUTE), "0:01:00", "A", "Note", "or not"]])
+        self.assertEqual([row[2] for row in rows("## all\n" + shown.split("### ")[0], "all")], ["-20:00:00", "-0:04:00", "0:10:00"])
+        self.assertEqual(rows(shown, "After the contest"), [["4", training.local_label(START + 121 * MINUTE), "0:01:00", "A", "Note", "or not"]])
         self.assertIn("Your notes on it are saved: `gitgud live notes 200`.", self.gitgud(123 * MINUTE, "live", str(ROUND)))
         self.assertIn("`gitgud live move 200 CONTEST_ID`", self.gitgud(123 * MINUTE, "live", str(ROUND)))
         self.assertNotIn("Your notes on it", self.gitgud(123 * MINUTE, "vc", "100"))
@@ -584,6 +611,264 @@ class ReportTests(PlayedCase):
                 self.assertEqual((parsed.action, parsed.contest_id, parsed.limit, parsed.list), (None, *wanted))
 
 
+class UpsolveTests(PlayedCase):
+    """What came after the end. `play` solves A and B and leaves C, so these go back to C."""
+
+    def test_the_later_work_is_a_section_of_its_own(self):
+        for command, _, contest_id in KINDS:
+            with self.subTest(command):
+                self.play(command, str(contest_id))
+                self.gitgud(2 * HOUR, command, "finish")
+                before = self.gitgud(2 * HOUR + 60, command, str(contest_id))
+                self.assertNotIn("After the contest", before)
+                self.gitgud(2 * HOUR + 300, command, "note", f"{contest_id}c", "it was parity", "70")
+                self.practice(2 * HOUR + 600, "C", contest_id=contest_id, teamId=7)    # not the user's own
+                self.practice(2 * HOUR + 1800, "C", "WRONG_ANSWER", contest_id)
+                self.practice(2 * HOUR + 2700, "C", contest_id=contest_id)
+                self.practice(2 * HOUR + 2800, "C", "WRONG_ANSWER", contest_id)        # after the AC
+                self.practice(2 * HOUR + 2900, "B", "WRONG_ANSWER", contest_id)        # solved in the contest
+                shown = self.gitgud(3 * HOUR, command, str(contest_id))
+                self.assertEqual(shown.split("\n## After the contest")[0], before.rstrip("\n") + "\n", "the result is the same")
+                self.assertEqual(tables(shown, "After the contest"), [[["C", "unattempted", "upsolved", "0:45:00", "2 (1 rejected)"]], [
+                    ["0:05:00", "C", "Note (70%)", "it was parity"], ["0:30:00", "C", "WA", ""], ["0:45:00", "C", "AC", ""]]])
+                self.assertRegex(self.gitgud(3 * HOUR, command, str(contest_id), "--format", "terminal"), r"\n +C +unattempted +upsolved +0:45:00 +2 \(1 rejected\)\n")
+                contest = self.digest(3 * HOUR, f"--{command}", str(contest_id))[f"{dict((c, k) for c, k, _ in KINDS)[command]}_contest"]
+                self.assertEqual([p["upsolve"] for p in contest["problems"]], [None, None, {
+                    "solved_at": START + 2 * HOUR + 2700, "attempts": 2, "failed_attempts": 1, "pending": False, "since_end_seconds": 2700}])
+                self.assertEqual([(e["type"], e["phase"], e["since_end_seconds"], e.get("verdict"), e.get("text")) for e in contest["upsolve_timeline"]], [
+                    ("note", "after", 300, None, "it was parity"), ("submission", "after", 1800, "WA", None), ("submission", "after", 2700, "AC", None)])
+                self.assertEqual([p["status"] for p in contest["problems"]], ["solved", "solved", "unattempted"])
+                text = self.gitgud(3 * HOUR, "digest", f"--{command}", str(contest_id), "--format", "markdown")
+                self.assertEqual(tables(text, "After the contest"), tables(shown, "After the contest"))
+
+    def test_an_upsolve_can_still_be_missing_or_judged(self):
+        self.submit(600, "C", "WRONG_ANSWER")
+        self.practice(3 * HOUR, "C", "TIME_LIMIT_EXCEEDED")
+        for verdict, status, tries in ((None, "not yet", "1 (1 rejected)"), ("TESTING", "judging", "2 (1 rejected)")):
+            if verdict:
+                self.practice(3 * HOUR + 60, "C", verdict)
+            shown = self.gitgud(4 * HOUR, "vc", "100")
+            self.assertEqual(tables(shown, "After the contest")[0], [["C", "attempted, unsolved", status, "—", tries]])
+        self.assertIn("Solved 0/3", shown)
+
+    def test_a_contest_played_without_notes_takes_them_while_upsolving(self):
+        for command, kind, contest_id in KINDS:
+            with self.subTest(command):
+                self.submit(600, "A", kind=command)
+                self.assertIn(f"nothing here says that you played {kind} contest {contest_id}.", self.gitgud(3 * HOUR, command, "note", f"{contest_id}C", "x", code=3))
+                self.gitgud(3 * HOUR, command, str(contest_id))
+                self.gitgud(3 * DAY - 60, command, "start", "101")    # another open contest neither takes nor blocks them
+                self.api.reset_mock()
+                self.assertEqual(self.gitgud(3 * DAY, command, "note", f"{contest_id}c", "it was parity", "60"), f"Note 1 on {contest_id}C (60% confident).\n")
+                self.assertEqual(self.gitgud(4 * DAY, command, "note", str(contest_id), "C", typed=["or mod 3", ""]), f"Note 2 on {contest_id}C.\n")
+                self.assertIn("contest 101", self.gitgud(3 * DAY + 60, command, "status"))
+                self.api.assert_not_called()
+                self.assertEqual([len(c["notes"]) for c in self.saved()[-2:]], [0, 2])
+                later = [["2d 22h", "C", "Note (60%)", "it was parity"], ["3d 22h", "C", "Note", "or mod 3"]]
+                shown = self.gitgud(5 * DAY, command, str(contest_id))
+                self.assertEqual((rows(shown, "After the contest"), "Timeline" in shown, "can't be tied" in shown), (later, False, False))
+                self.assertEqual([row[2:] for row in rows(self.gitgud(5 * DAY, command, "notes", str(contest_id)), "After the contest")], later)
+                self.gitgud(5 * DAY, command, "start", str(contest_id))
+                self.assertEqual(self.gitgud(5 * DAY + 60, command, "note", f"{contest_id}C", "second time"), f"Note 3 on {contest_id}C at 1m.\n", "the open one")
+                self.gitgud(5 * DAY + 90, command, "finish")
+
+    def test_notes_on_a_contest_without_start_go_where_their_times_say(self):
+        self.submit(600, "A")
+        self.gitgud(700, "vc", "100")
+        self.gitgud(HOUR, "vc", "note", "100B", "in the contest")
+        self.gitgud(3 * HOUR, "vc", "note", "100B", "after it")
+        shown = self.gitgud(4 * HOUR, "vc", "100")
+        self.assertEqual([rows(shown, name)[-1] for name in ("Timeline", "After the contest")], [["1:00:00", "B", "Note", "in the contest"], ["1:00:00", "B", "Note", "after it"]])
+        self.submit(300, "B", start=START + DAY)               # played again, so a later note could be about either time
+        self.gitgud(DAY + 3 * HOUR, "vc", "note", "100B", "which one?")
+        for report in self.gitgud(DAY + 4 * HOUR, "vc", "--limit", "5").split("\n# "):
+            self.assertNotIn("which one?", report)
+            self.assertIn("1 more note on this contest can't be tied to a participation", report)
+
+    def test_upsolving_an_old_contest_does_not_make_it_the_latest(self):
+        self.parallel, month = [102], 30 * DAY
+        self.submit(600, "A")                                  # contest 100, a month before 102, which has no saved report
+        self.practice(month + 600, "A", contest_id=102, participantType="VIRTUAL", startTimeSeconds=START + month)
+        self.api.side_effect = self.without_standings
+        self.gitgud(month + 3 * HOUR, "vc")
+        self.gitgud(month + DAY, "vc", "note", "100C", "it was parity")
+        self.assertIn("your latest virtual contest (102)", self.gitgud(month + DAY, "digest", "--vc", "latest", code=3))
+        old = self.digest(month + DAY, "--vc", "100")["virtual_contest"]
+        self.assertEqual([(e["phase"], e["text"]) for e in old["upsolve_timeline"]], [("after", "it was parity")])
+        self.api.side_effect = self.answer
+        self.submit(300, "B", start=START + month)             # 100 once more, as the latest contest with a report
+        self.gitgud(month + 2 * DAY, "vc", "100")
+        self.gitgud(month + 2 * DAY, "vc", "note", "102C", "a note on another one")
+        found = self.digest(month + 2 * DAY, "--vc", "latest")
+        self.assertEqual((found["virtual_contest"]["contest_id"], found["virtual_contest"]["started_at"]), (100, START + month))
+        self.assertEqual(found["freshness"]["unavailable"], [], "the note on 102 isn't about a later contest")
+
+    def test_later_work_is_about_the_participation_before_it(self):
+        def play_again(kind):
+            """A virtual participation in the same contest, a day later. It solves only A."""
+            self.submit(600, "A", kind=kind, start=START + DAY)
+            self.submissions[-1]["author"]["participantType"] = "VIRTUAL"
+
+        for command, _, contest_id in KINDS:
+            with self.subTest(command):
+                self.play(command, str(contest_id))
+                self.gitgud(2 * HOUR, command, "finish")
+                self.practice(3 * HOUR, "C", "WRONG_ANSWER", contest_id)
+                play_again(command)
+                if command == "vc":                            # the notes of the first time are virtual, too
+                    self.gitgud(DAY, "vc", "start", "100")
+                    self.gitgud(DAY + 2 * HOUR, "vc", "finish")
+                self.practice(DAY + 3 * HOUR, "C", contest_id=contest_id)
+                self.gitgud(DAY + 4 * HOUR, "vc", str(contest_id))
+                self.gitgud(DAY + 4 * HOUR, "vc", "note", f"{contest_id}C", "it was parity")
+                second = self.gitgud(DAY + 5 * HOUR, "vc", str(contest_id))
+                first = self.gitgud(DAY + 5 * HOUR, "vc").split("\n# ")[1] if command == "vc" else self.gitgud(DAY + 5 * HOUR, "live", str(contest_id))
+                self.assertEqual(tables(first, "After the contest"), [[["C", "unattempted", "not yet", "—", "1 (1 rejected)"]], [["1:00:00", "C", "WA", ""]]])
+                self.assertEqual(tables(second, "After the contest"), [[["C", "unattempted", "upsolved", "1:00:00", "1"]], [
+                    ["1:00:00", "C", "AC", ""], ["2:00:00", "C", "Note", "it was parity"]]])
+
+    def test_a_slip_does_not_become_a_note_on_another_contest(self):
+        self.submit(600, "A", kind="live")
+        self.gitgud(3 * HOUR, "live", str(ROUND))
+        self.gitgud(3 * HOUR, "vc", "start", "100")
+        before = self.files()
+        self.assertIn("nothing here says that you played virtual contest 1.", self.gitgud(3 * HOUR, "vc", "note", "1C", "typed for C1", code=3))
+        self.assertIn("It was a live contest for you: `gitgud live note 200 C`.", self.gitgud(3 * HOUR, "vc", "note", "200C", "x", code=3))
+        self.assertEqual(self.files(), before)
+
+    def test_practice_notes_and_hints_on_what_was_left_are_there(self):
+        self.gitgud(-2 * DAY, "start", "100C")
+        self.gitgud(-2 * DAY + 60, "note", "from before the contest")
+        self.gitgud(-2 * DAY + 90, "hint", "record", "--problem", "100C", "--level", "1", "--type", "proof", "--text", "Also from before.")
+        self.gitgud(-2 * DAY + 120, "give-up")
+        self.play()
+        self.gitgud(2 * HOUR, "vc", "finish")
+        self.gitgud(3 * HOUR, "vc", "100")
+        self.gitgud(DAY, "start", "100C")
+        self.gitgud(DAY + 600, "note", "try small cases", "40")
+        self.gitgud(DAY + 900, "hint", "record", "--problem", "100C", "--level", "2", "--type", "conceptual", "--text", "Look at parity.")
+        self.practice(DAY + 1800, "C")
+        shown = self.gitgud(DAY + 2000, "vc", "100")
+        self.assertEqual(rows(shown, "After the contest"), [["22:10:00", "C", "Note (40%)", "try small cases"],
+                                                            ["22:15:00", "C", "Hint (L2 conceptual)", "Look at parity."], ["22:30:00", "C", "AC", ""]])
+        contest = self.digest(DAY + 2000, "--vc", "100")["virtual_contest"]
+        session = json.loads(self.user_path.read_text(encoding="utf-8"))["tester"]["training"]["sessions"][-1]["id"]
+        self.assertEqual([(e["type"], e["phase"], e.get("session_id"), e.get("level")) for e in contest["upsolve_timeline"]],
+                         [("note", "after", session, None), ("hint", "solving", None, 2), ("submission", "after", None, None)], "a hint has its own phase")
+        self.assertEqual({p["problem"]["index"]: p["note_count"] for p in contest["problems"]}, {"A": 2, "B": 2, "C": 3})
+        self.assertEqual(rows(shown, "Timeline"), self.TIMELINE)
+        (self.root / "data" / "hints.json").write_text("{", encoding="utf-8")
+        self.assertEqual(len(rows(self.gitgud(DAY + 2000, "vc", "100"), "After the contest")), 2)
+        self.assertIn("The report is shown without your recorded hints.", self.errors)
+
+    def test_an_upsolve_in_the_other_division_counts(self):
+        self.parallel = [201]
+        self.play("live", str(ROUND))
+        self.practice(3 * HOUR, "C", contest_id=201)
+        self.practice(3 * HOUR, "C", "WRONG_ANSWER")                    # Task C of contest 100 is another problem
+        self.practice(150 * MINUTE, "C", "WRONG_ANSWER", 201, participantType="VIRTUAL", startTimeSeconds=START + 140 * MINUTE)  # in a contest of its own
+        shown = self.gitgud(4 * HOUR, "live", str(ROUND))
+        self.assertEqual(tables(shown, "After the contest"), [[["C", "unattempted", "upsolved", "1:00:00", "1"]], [["1:00:00", "C", "AC", ""]]])
+
+
+class GradeTests(PlayedCase):
+    """Which ideas were correct: the user says so, whatever the verdicts, and the calibration follows."""
+
+    def test_ideas_are_graded_by_their_number(self):
+        for command, kind, contest_id in KINDS:
+            with self.subTest(command):
+                self.play(command, str(contest_id))
+                self.assertIn(f"`gitgud {command} grade {contest_id}` records which ideas were correct", self.gitgud(2 * HOUR, command, "finish"))
+                self.assertEqual(self.gitgud(3 * HOUR, command, "grade", "2+"), f"Graded on {kind} contest {contest_id}: 2 (A) correct.\n"
+                                 "Still ungraded: 4 (B). Grade the ideas that failed too, or your confidence will look better than it is.\n")
+                self.assertEqual(self.gitgud(3 * HOUR, command, "grade", str(contest_id), "5+,", "4-"), f"Graded on {kind} contest {contest_id}: "
+                                 "4 (B) incorrect, 5 (C) correct.\n`gitgud notes` compares your confidence with how often you were right.\n")
+                self.assertEqual([n.get("correct") for n in self.saved()[-1]["notes"]], [None, True, None, False, True, None])
+                graded = [row[-2] for row in rows("## all\n" + self.gitgud(3 * HOUR, command, "notes"), "all")]
+                self.assertEqual(graded, ["", "correct", "", "incorrect", "correct", ""])
+                self.api.assert_not_called()
+                shown = self.gitgud(3 * HOUR, command, str(contest_id))
+                self.assertEqual([row[:3] + row[4:] for row in rows(shown, "Timeline")], self.TIMELINE)
+                self.assertEqual([row[3] for row in rows(shown, "Timeline")], ["", "correct", "", "", "incorrect", "", "", "correct", ""])
+                self.assertIn("4 (B) ungraded", self.gitgud(3 * HOUR, command, "grade", "4?"))
+                self.assertIsNone(self.saved()[-1]["notes"][3]["correct"])
+                self.api.reset_mock()
+        self.gitgud(3 * HOUR, "vc", "start", "101")
+        self.gitgud(3 * HOUR, "vc", "note", "A", "no number")
+        self.assertNotIn("grade", self.gitgud(3 * HOUR, "vc", "finish"), "nothing to compare")
+
+    def test_without_grades_it_lists_the_notes_and_asks(self):
+        self.play()
+        notes = self.gitgud(HOUR, "vc", "notes")
+        shown = self.gitgud(HOUR, "vc", "grade", typed=["7+", "sure", "2+ 4-"])
+        self.assertTrue(shown.startswith(notes), "the same numbers")
+        for part in ("Judge the idea, not the code", "There is no note 7: the notes are numbered 1 to 6.", "Write note numbers followed by + (correct)"):
+            self.assertIn(part, shown)
+        self.assertEqual(self.asked.call_args.args[0], "Which conjectures were correct or incorrect? (e.g. 1- 3+, Enter to skip) ")
+        before = self.files()
+        for typed in ([""], KeyboardInterrupt, EOFError):
+            with self.subTest(typed):
+                self.assertIn("Nothing graded.", self.gitgud(HOUR, "vc", "grade", "100", typed=typed))
+                self.assertIn("Enter keeps the grades above", self.asked.call_args.args[0])
+        self.assertEqual(self.files(), before)
+
+    def test_a_grade_never_lands_on_another_note(self):
+        self.gitgud(0, "vc", "grade", code=3)
+        self.gitgud(0, "vc", "grade", "100", "1+", code=3)
+        self.gitgud(-2 * DAY, "vc", "start", "101")
+        self.gitgud(-2 * DAY, "vc", "note", "A", "older", "10")
+        self.gitgud(-2 * DAY, "vc", "finish")
+        self.play()
+        before = self.files()
+        for wrong in ("7+", "0-", "x", "2*", "+"):
+            with self.subTest(wrong):
+                self.gitgud(HOUR, "vc", "grade", "100", wrong, code=2)
+        self.gitgud(HOUR, "vc", "grade", "2+", "100", code=2)
+        self.assertEqual(self.files(), before)
+
+        def another_terminal(*command):
+            def answer(question):
+                self.gitgud(HOUR, "vc", *command)
+                return "1+"
+            return answer
+
+        self.assertIn("1 (A) correct", self.gitgud(HOUR, "vc", "grade", typed=another_terminal("note", "C", "a new one, at the end")))
+        self.assertIn("changed meanwhile, so nothing was graded", self.gitgud(HOUR, "vc", "grade", typed=another_terminal("move", "101", "100"), code=2))
+        self.assertEqual([(n["text"], n["correct"]) for c in self.saved() for n in c["notes"] if "correct" in n], [("read them all", True)])
+
+    def test_the_calibration_keeps_kinds_apart_and_counts_the_ungraded(self):
+        for command, _, contest_id in KINDS:
+            self.play(command, str(contest_id))
+            self.gitgud(2 * HOUR, command, "finish")
+        self.gitgud(2 * HOUR + 300, "vc", "note", "100C", "it was parity", "85")
+        self.gitgud(3 * HOUR, "vc", "grade", "1+", "2+", "4-", "7+")     # 1 has no confidence, so it doesn't count
+        self.gitgud(3 * HOUR, "live", "grade", "2-")
+        expected = [["virtual contests", "70-89", "1", "0", "80%", "0%"], ["virtual contests", "90-100", "1", "0", "95%", "100%"],
+                    ["virtual contests", "all", "2", "0", "88%", "50%"], ["live rounds", "70-89", "0", "1", "—", "—"],
+                    ["live rounds", "90-100", "1", "0", "95%", "0%"], ["live rounds", "all", "1", "1", "95%", "0%"],
+                    ["upsolving", "70-89", "1", "0", "85%", "100%"]]
+        self.assertEqual(rows(self.gitgud(3 * HOUR, "notes"), "Confidence calibration in contests"), expected, "before any sync")
+        for command, _, contest_id in KINDS:
+            self.gitgud(3 * HOUR, command, str(contest_id))
+        self.gitgud(3 * HOUR, "start", "100C")
+        self.gitgud(3 * HOUR + 60, "note", "of the practice", "30")
+        text = self.gitgud(4 * HOUR, "notes")
+        self.assertEqual(rows(text, "Confidence calibration in contests"), expected)
+        self.assertIn("0 graded conjectures, of 1 note with a confidence", text)
+        self.assertLess(text.index("Confidence calibration in contests"), text.index("## Attempts"))
+        self.assertNotIn("in contests", self.gitgud(5 * DAY, "notes", "--days", "2"))
+        self.assertNotIn("in contests", self.gitgud(4 * HOUR, "notes", handle="other"))
+        found = self.digest(4 * HOUR)
+        self.assertEqual({where: [(b["bucket"], b["graded"], b["ungraded"], b["avg_confidence"], b["accuracy"]) for b in buckets if b["graded"] or b["ungraded"]]
+                          for where, buckets in found["contest_calibration"].items()},
+                         {"virtual": [("70-89", 1, 0, 80, 0), ("90-100", 1, 0, 95, 1)], "live": [("70-89", 0, 1, None, None), ("90-100", 1, 0, 95, 0)], "upsolving": [("70-89", 1, 0, 85, 1)]})
+        self.assertEqual([b["bucket"] for b in found["contest_calibration"]["live"]], [b["bucket"] for b in found["practice"]["confidence_calibration"]])
+        self.assertEqual(self.digest(5 * DAY, "--days", "2")["contest_calibration"], {})
+        events = self.digest(4 * HOUR, "--vc", "100")["virtual_contest"]
+        self.assertEqual([(e["number"], e["correct"]) for e in events["contest_timeline"] + events["upsolve_timeline"] if e["type"] == "note" and "number" in e],
+                         [(1, True), (2, True), (3, None), (4, False), (5, None), (6, None), (7, True)])
+
+
 class DigestTests(PlayedCase):
     """The same contests through `gitgud digest`, whose JSON is what agents and the MCP server read."""
 
@@ -594,16 +879,21 @@ class DigestTests(PlayedCase):
         contest = found["virtual_contest"]
         self.assertEqual(contest["note_timing"], {"source": "official", "started_at": START})
         self.assertEqual(contest["contest_timeline"][:3], [
-            {"at": START - 120, "elapsed_seconds": -120, "index": "A", "type": "note", "phase": "before", "text": "read them all", "confidence": None},
-            {"at": START + 252, "elapsed_seconds": 252, "index": "A", "type": "note", "phase": "during", "text": "implementation ready", "confidence": 95},
+            {"at": START - 120, "elapsed_seconds": -120, "index": "A", "type": "note", "phase": "before", "number": 1, "text": "read them all", "confidence": None, "correct": None},
+            {"at": START + 252, "elapsed_seconds": 252, "index": "A", "type": "note", "phase": "during", "number": 2, "text": "implementation ready", "confidence": 95, "correct": None},
             {"at": START + 451, "elapsed_seconds": 451, "index": "A", "type": "submission", "phase": "during", "verdict": "AC", "raw_verdict": "OK", "submission_id": 1}])
         self.assertEqual([(e["index"], e.get("verdict") or e["text"]) for e in contest["contest_timeline"]], [(row[1], row[3] or row[2]) for row in self.TIMELINE])
-        self.assertEqual([(e["since_end_seconds"], e["phase"], e["text"]) for e in contest["post_contest_notes"]], [(300, "after", "it was parity")])
+        self.assertEqual([(e["since_end_seconds"], e["phase"], e["text"]) for e in contest["upsolve_timeline"]], [(300, "after", "it was parity")])
         self.assertEqual((contest["unassigned_notes"], found["freshness"]["unavailable"]), ([], []))
         self.assertEqual({p["problem"]["index"]: (p["note_count"], p["status"]) for p in contest["problems"]}, {"A": (2, "solved"), "B": (2, "solved"), "C": (3, "unattempted")})
         self.assertTrue(all(isinstance(remark, str) and "parity" not in remark for remark in contest["notes"]), "gitgud's own remarks")
         cached = self.digest(3 * HOUR, "--vc", "latest")
         self.assertEqual((cached["virtual_contest"], cached["schema_version"]), (contest, 1))
+        revealed = self.digest(3 * HOUR, "--vc", "100", "--show-details", "--show-topics")["virtual_contest"]
+        for spoiler in ("rating", "tags", "graphs", "2300"):
+            shown, asked_for = (json.dumps([c["problems"], c["contest_timeline"], c["upsolve_timeline"]]) for c in (contest, revealed))
+            self.assertNotIn(spoiler, shown)
+            self.assertIn(spoiler, asked_for)
         text = self.gitgud(3 * HOUR, "digest", "--vc", "100", "--format", "markdown")
         self.assertEqual((rows(text, "Timeline"), rows(text, "After the contest")), (self.TIMELINE, [["0:05:00", "C", "Note", "it was parity"]]))
 
@@ -613,12 +903,12 @@ class DigestTests(PlayedCase):
         self.assertEqual([e["elapsed_seconds"] for e in contest["contest_timeline"]], [-120, 252, 451, 585, 1100, 1451, 1662, 1862, 2935])
         self.gitgud(3 * HOUR, "digest", "--vc", str(ROUND), code=3)
 
-    def test_without_notes_only_the_timeline_of_submissions_is_new(self):
+    def test_without_notes_there_is_only_the_timeline_of_submissions(self):
         self.submit(600, "A")
         self.digest(3 * HOUR, "--vc", "100", "--refresh")
         contest = self.digest(3 * HOUR, "--vc", "100")["virtual_contest"]
         self.assertEqual([(e["type"], e["index"]) for e in contest["contest_timeline"]], [("submission", "A")])
-        self.assertEqual((contest["post_contest_notes"], contest["unassigned_notes"]), ([], []))
+        self.assertEqual((contest["upsolve_timeline"], contest["unassigned_notes"], [p["upsolve"] for p in contest["problems"]]), ([], [], [None] * 3))
         self.assertNotIn("Timeline", self.gitgud(3 * HOUR, "digest", "--vc", "100", "--format", "markdown"))
         self.gitgud(3 * HOUR, "digest", "--vc", "101", code=3)
 

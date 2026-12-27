@@ -239,7 +239,9 @@ Solved 5/9 · official score 5230 · rank 640
 
 `gitgud live --list` ends with your median performance in rated live rounds next to that of your virtual contests on unseen problems, from the saved reports of the last year (at least 3 of each). Agents see the same comparison and can review live rounds apart from virtual ones. Rounds you entered out of competition are listed as unofficial, with a reconstructed score, and stay out of the comparison. Results are re-read for 3 days after a round, since hacks and rating updates can still change them.
 
-Performance estimates appear only when scoring validates against official standings and the field has at least 20 rated opponents. Upsolves don't affect the score. Team contests are left out.
+Performance estimates appear only when scoring validates against official standings and the field has at least 20 rated opponents. Team contests are left out.
+
+What you submit in practice after a contest, on problems you left unsolved, is in the report too, as "After the contest". It never changes the score.
 
 ### Notes during a contest
 
@@ -256,20 +258,27 @@ gitgud vc 2229                                # sync, and the report with your n
 
 ```text
 Timeline
-   Elapsed  Problem  Event       Note
-  -0:01:30  A        Note        reading everything first
-   0:04:12  A        Note (95%)  implementation ready
+   Elapsed  Problem  Event       Graded     Note
+  -0:01:30  A        Note                   reading everything first
+   0:04:12  A        Note (95%)  correct    implementation ready
    0:07:31  A        AC
-   0:09:45  B        Note        sort by deadline?
-   0:18:20  B        Note (80%)  exchange argument works
+   0:09:45  B        Note                   sort by deadline?
+   0:18:20  B        Note (80%)  correct    exchange argument works
    0:24:11  B        WA
    0:27:42  B        AC
-   0:31:02  C1       Note        looks like a recurrence
-   0:48:55  C1       Note        stuck, switching to D
+   0:31:02  C1       Note (60%)  incorrect  it's a recurrence
+   0:48:55  C1       Note                   stuck, switching to D
 
 After the contest
-  Since end  Problem  Event  Note
-    0:14:00  C1       Note   it was just parity
+The result above doesn't change.
+
+  Problem  In the contest  Upsolve   Since end  Submissions
+  C1       unattempted     upsolved    0:31:00  2 (1 rejected)
+
+  Since end  Problem  Event       Graded   Note
+    0:14:00  C1       Note (70%)  correct  it was just parity
+    0:22:00  C1       WA
+    0:31:00  C1       AC
 ```
 
 `gitgud live start 2302`, `gitgud live note A` and the rest do the same in a live round, apart from your virtual contests.
@@ -277,9 +286,21 @@ After the contest
 - **`start` and `finish`** say which contest your notes are for, since gitgud can't see what you play until you sync. (It made your mashups, so those need neither.) `finish` is optional, unless you want to `start` another contest, or the same one again, within a day.
 - **Times:** until you sync, they count from `start`; then from the official start, so it doesn't matter if you ran `start` some minutes off. `gitgud vc status` shows both.
 - **The same contest again:** run `finish`, then `start`. Each participation keeps its own notes. The ones that fit none, such as those of a try without submissions, stay in `gitgud vc notes 2229` with their local times, and the report says so.
-- **After the contest:** `gitgud vc note 2229 C1 "it was parity"` adds a note at any time, also once it is finished. (Without the ID, `note` needs an open contest, so that a note on a new one never lands in the last.) Another `start` counts as playing it again.
+- **While upsolving**, now or days later, name the contest: `gitgud vc note 2229 C1 "it was just parity" 70` (or `2229C1`), even if you took no notes during it. (Without the ID, `note` needs an open contest, so that a note on a new one never lands in the last.) Another `start` counts as playing it again.
 - **Wrong contest:** `gitgud vc move 2230 2229` (or `gitgud vc move 2229 live`) files your latest notes on it where they belong.
 - An open contest closes by itself after a day. Notes never change a score, a performance estimate or a pick.
+
+**After the contest**, the report has what you did next on the problems you left: these notes, your practice submissions up to the first AC, any hint an agent recorded, and the notes from `gitgud start 2229E` and `gitgud note`.
+
+**Was the idea right?** A rejected submission can be a right idea badly implemented, so gitgud never guesses. Once you know, say it yourself:
+
+```bash
+gitgud vc grade 2229                          # lists the notes with their numbers, then asks
+gitgud vc grade 2229 2+ 4+ 5- 7+              # 5 was wrong, the others right ("5?" takes it back)
+gitgud notes                                  # how often you were right at each confidence
+```
+
+`gitgud notes` keeps virtual contests, live rounds, upsolving and practice apart, so you can compare your judgment with and without the clock. Only ideas with a confidence count, and you can't add one later, so give it when you write the idea down. Grade the failed ones too: leaving them out makes you look better calibrated than you are, so the table also counts the ungraded.
 
 ### Progress
 
@@ -365,9 +386,9 @@ The command always comes first (e.g. `gitgud done 40m --no-progress`). Run `gitg
 | `gitgud topics` | Weak-topic profile used by `--smart` |
 | `gitgud vc [CONTEST_ID]` | Virtual contest reports and Elo performance estimates |
 | `gitgud live [CONTEST_ID]` | Live contest reports: official result, rating change, comparison with your VCs |
-| `gitgud vc ACTION`, `gitgud live ACTION` | Notes during a contest: `start CONTEST_ID`, `note [CONTEST_ID] PROBLEM ["TEXT" [CONF]]`, `status`, `notes [CONTEST_ID] [PROBLEM]`, `finish`, `move` |
+| `gitgud vc ACTION`, `gitgud live ACTION` | Notes during a contest or its upsolves: `start CONTEST_ID`, `note [CONTEST_ID] PROBLEM ["TEXT" [CONF]]`, `status`, `notes [CONTEST_ID] [PROBLEM]`, `grade [CONTEST_ID] [GRADES]`, `finish`, `move` |
 | `gitgud mashup [ACTION]` | Generate, recover, note, or report blind mashups |
-| `gitgud notes` | Timeline, confidence calibration, and postmortem report |
+| `gitgud notes` | Timeline, confidence calibration (also of your ideas in contests), and postmortem report |
 | `gitgud digest [options]` | Read-only spoiler-safe context for review or AI agents |
 | `gitgud coach [ACTION]` | Coaching reviews, themes, hypotheses, and objectives |
 | `gitgud hint [ACTION]` | Record, evaluate, or confirm assistance while solving |

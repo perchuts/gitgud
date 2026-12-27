@@ -260,6 +260,16 @@ def attempt_summary(submissions):
     }
 
 
+def later_work(submissions):
+    """(summary, the submissions it covers, oldest first) of an upsolve: one person's submissions to one problem after a contest, up
+    to the first AC. `solved_at` is None if there is none yet."""
+    summary = attempt_summary(submissions)
+    solved_at = summary["solved_at"]
+    kept = sorted((s for s in submissions if solved_at is None or s["creationTimeSeconds"] <= solved_at),
+                  key=lambda s: (s["creationTimeSeconds"], s.get("id", 0)))
+    return {field: summary[field] for field in ("solved_at", "attempts", "failed_attempts", "pending")}, kept
+
+
 class RatingAverage:
     """What to expect of an attempt at some rating, from (rating, value, weight) samples: their
     average, weighted by how close their rating is and pulled toward the overall average.

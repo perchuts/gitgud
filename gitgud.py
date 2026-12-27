@@ -581,9 +581,10 @@ CONTEST_COMMANDS = {"vc": "virtual", "live": "live"}  # -> gitgud_virtual.KINDS
 # What `gitgud vc` and `gitgud live` can do with the notes of a contest (see gitgud_contest_notes): action -> (arguments, help).
 CONTEST_ACTIONS = {
     "start": ("CONTEST_ID", "open your notes on a contest, a little before or after it begins"),
-    "note": ('[CONTEST_ID] PROBLEM ["TEXT" [CONF]]', "add one on problem A, C1... (it asks for what is missing); CONTEST_ID: also if finished"),
+    "note": ('[CONTEST_ID] PROBLEM ["TEXT" [CONF]]', "add one on problem A, C1... (it asks for what is missing); CONTEST_ID: also later, to upsolve"),
     "status": ("", "which contest is open, since when, and the notes per problem"),
     "notes": ("[CONTEST_ID] [PROBLEM]", "show them: the open contest's, else the latest one's"),
+    "grade": ("[CONTEST_ID] [GRADES]", "say which ideas were correct, like 2+ 5-, to check your confidence; without GRADES, gitgud asks"),
     "finish": ("", "close them (optional: reports have the notes anyway, and nothing is deleted)"),
     "move": ("CONTEST_ID NEW_ID|vc|live", "file your latest notes on a contest under another one, after a mistake"),
 }
@@ -968,7 +969,7 @@ def parse_contest_words(ap, args):
     contests, or one of CONTEST_ACTIONS with its arguments."""
     words = list(args.words)
     args.action = words.pop(0) if words and words[0] in CONTEST_ACTIONS else None
-    args.contest_id = args.index = args.text = args.confidence = args.moved_to = None
+    args.contest_id = args.index = args.text = args.confidence = args.grades = args.moved_to = None
     command = f"gitgud {args.command}" + (f" {args.action}" if args.action else "")
 
     def contest(word):
@@ -986,20 +987,28 @@ def parse_contest_words(ap, args):
         if len(words) not in counts:
             ap.error(f"usage: {command} {CONTEST_ACTIONS[args.action][0] if args.action else '[CONTEST_ID]'}".rstrip())
 
-    if args.action == "note":
-        if words and words[0].isdigit():
+    if args.action in ("note", "notes", "grade") and words:  # they can name a contest first
+        together = re.fullmatch(r"([0-9]+)([A-Za-z].*)", words[0])
+        if together and args.action != "grade":
+            words[:1] = together.groups()  # 2229C is problem C of 2229
+        if words[0].isdigit():
             args.contest_id = contest(words.pop(0))
+    if args.action == "note":
         if not words:
             expect((1,))
         args.index = problem(words[0])
         named = f"{args.contest_id} " if args.contest_id else ""
         args.text, args.confidence = parse_note(ap, words[1:], f"{command} {named}{args.index}")
     elif args.action == "notes":
-        if words and words[0].isdigit():
-            args.contest_id = contest(words.pop(0))
         if words:
             args.index = problem(words.pop(0))
         expect((0,))
+    elif args.action == "grade":
+        args.grades = " ".join(words)
+        try:
+            notes.parse_grades(args.grades, sys.maxsize)  # how many notes there are is only known later
+        except ValueError as error:
+            ap.error(str(error))
     elif args.action == "move":
         expect((2,))
         args.contest_id = contest(words[0])
@@ -1484,15 +1493,15 @@ def run(args):
         kind = CONTEST_COMMANDS[command]
         reports = virtual.sync_contests(tracker, args.handle, get_json, os.path.dirname(USER_CACHE), kind,
                                          contest_id=args.contest_id, limit=args.limit, verbose=verbose)
-        notebook = notebook_for_report(args.handle)
+        notebook, helped = own_records(args.handle)
         for i, report in enumerate(reports):
             if i:
                 print()
-            noted = contest_notes.evidence(notebook, tracker, kind, report["contestId"], report["started_at"])
+            found = contest_notes.evidence(notebook, tracker, kind, report["contestId"], report, helped)
             show_report(args, lambda terminal: virtual.report_document(
                 report, tracker.data.get("baseline", {}), args.show_topics, args.show_details, terminal,
                 virtual.live_vs_virtual(tracker.data, tracker.now))
-                + contest_notes.timeline_blocks(noted, kind, report["contestId"]))
+                + contest_notes.blocks(found, kind, report["contestId"]))
         if not reports and args.contest_id is not None and contest_notes.ContestNotes(notebook, kind).noted(args.contest_id):
             print(f"Your notes on it are saved: `gitgud {command} notes {args.contest_id}`. If it isn't the contest you played, "
                   f"`gitgud {command} move {args.contest_id} CONTEST_ID` corrects it.")
@@ -1559,14 +1568,18 @@ def open_notebook(handle):
     return store, notes.Notebook(store.setdefault(handle.lower(), {}))
 
 
-def notebook_for_report(handle):
-    """The Notebook of `handle` for a contest report, which doesn't depend on it: if the notes file can't be read, say so and go
-    on without the notes."""
-    try:
-        return open_notebook(handle)[1]
-    except (RuntimeError, OSError) as error:  # damaged, or it can't be opened
-        print(f"gitgud: {error}. The report is shown without your notes.", file=sys.stderr)
-        return notes.Notebook({})
+def own_records(handle):
+    """(the Notebook, the recorded hints) of `handle` for a contest report, which doesn't depend on them: if a file can't be read,
+    say so and go on without it."""
+    found = []
+    for name, read, nothing in (("notes", lambda: open_notebook(handle)[1], notes.Notebook({})),
+                                ("recorded hints", lambda: hints.mine(hints.load_store(hints_file()), handle)["hints"], [])):
+        try:
+            found.append(read())
+        except (RuntimeError, OSError) as error:  # damaged, or it can't be opened
+            print(f"gitgud: {error}. The report is shown without your {name}.", file=sys.stderr)
+            found.append(nothing)
+    return found
 
 
 def run_postmortem(handle, session, identify=None):
@@ -2490,8 +2503,9 @@ def run_offline(args):
     if args.format == "csv":
         notes.print_csv(found, args.max_break, args.show_details, args.show_topics)
     else:
+        rated = contest_notes.rated_notes(notebook, tracker, args.days)
         show_report(args, lambda terminal: notes.document(found, tracker.now, args.days, args.max_break,
-                                                          args.show_details, args.show_topics, terminal))
+                                                          args.show_details, args.show_topics, terminal, rated))
 
 
 def offline_tracker(handle):
@@ -2522,8 +2536,8 @@ def add_note(args, active, store, notebook):
 
 
 def run_contest_notes(args):
-    """`gitgud vc` / `gitgud live` start, note, status, notes, finish and move. All offline, and what writes reads nothing but the
-    notes file: it is quick, and works whatever state the caches are in."""
+    """`gitgud vc` / `gitgud live` start, note, status, notes, grade, finish and move. All offline, and what writes reads nothing but
+    the notes file (`grade` lists the notes first, unless it was told the grades): quick, whatever state the caches are in."""
     kind, handle = CONTEST_COMMANDS[args.command], args.handle.lower()
 
     def mine(store):
@@ -2536,12 +2550,23 @@ def run_contest_notes(args):
         show_report(args, lambda _: document)
         return
     if args.action == "note":
-        context = mine(notes.load_store(NOTES_FILE)).for_note(args.contest_id, now_ts())  # checked first: nobody types a note in vain
+        saved = mine(notes.load_store(NOTES_FILE))  # checked first: nobody types a note in vain
+        context = saved.for_note(args.contest_id, args.index, now_ts(), lambda: offline_tracker(handle))
         text, confidence = note_text(args)
         if not text:
             return
+        note = args.index, text, confidence, now_ts()
+    elif args.action == "grade":
+        saved = mine(notes.load_store(NOTES_FILE))
+        args.contest_id, seen = saved.to_grade(args.contest_id, now_ts())
+        if not args.grades:
+            show_report(args, lambda _: saved.notes_document(offline_tracker(handle), args.contest_id))
+        grades = note_grades(args.grades, seen)
+        if not grades:
+            return
     change = {"start": lambda saved: saved.start(args.contest_id, now_ts()),
-              "note": lambda saved: saved.add(context, args.index, text, confidence, now_ts()),
+              "note": lambda saved: saved.add(context, *note),
+              "grade": lambda saved: saved.grade(args.contest_id, seen, grades),
               "finish": lambda saved: saved.finish(now_ts()),
               "move": lambda saved: saved.move(args.contest_id, *args.moved_to, now_ts())}[args.action]
     print(training.update_json_file(NOTES_FILE, notes.load_store, lambda store: change(mine(store))))
@@ -2560,6 +2585,26 @@ def note_text(args):
     if not text:
         print("Nothing recorded.")
     return text, confidence
+
+
+def note_grades(raw, seen):
+    """{number: True / False / None} for the notes in `seen`: from `raw`, what `gitgud vc grade` was given, else asked for, once
+    they have been listed. Says so and returns {} when nothing was graded."""
+    if raw:
+        try:
+            return notes.parse_grades(raw, len(seen))
+        except ValueError as error:
+            raise training.ValidationError(str(error)) from error
+    print("\nJudge the idea, not the code: one that was right but badly implemented is correct.")
+    try:
+        grades = notes.ask_grades(seen)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        grades = notes.SKIP
+    if grades is notes.SKIP:
+        print("Nothing graded.")
+        return {}
+    return grades
 
 
 def main(argv=None):

@@ -30,7 +30,7 @@ Avoid superficial pattern-matching. Before asserting any trend or weakness, chec
 ## 3. Evaluating Recurring Bottlenecks
 
 Look across three orthogonal axes typical of WF-level / high-CF competitors:
-- **Calibration & decision-making:** Compare `confidence_calibration` buckets against actual accuracy; check whether high-confidence conjectures (`70–89%`, `90–100%`) are failing before coding or in contest WAs.
+- **Calibration & decision-making:** Compare `confidence_calibration` buckets against actual accuracy; check whether high-confidence conjectures (`70–89%`, `90–100%`) are failing before coding or in contest WAs. `contest_calibration` has the same for ideas in virtual contests, live rounds and upsolves. Give the counts, and the `ungraded` ones: with many of them, or a handful graded, there is no conclusion yet.
 - **Execution reliability:** First-submission AC rate, `submission_to_ac_minutes`, WA clusters in mashup timelines, repeated bug classes in `lesson`/`blocker` entries.
 - **Problem-solving ceiling & breadth:** `--smart` topic priorities (`smart_topics`, `null` unless the user agrees to see tags with `--show-topics`), mashup benchmark gaps (`faster_than_solvers` vs `ahead_of_everyone` across rating bands), upsolve conversion rate, and recurring categories of hints needed (`conceptual` vs `proof` vs `counterexample`).
 

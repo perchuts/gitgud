@@ -36,7 +36,7 @@ import gitgud_mashup_report as mreport
 import gitgud_notes as notes
 import gitgud_training as training
 import gitgud_virtual as virtual
-from gitgud_render import Span, fields, heading, items, para, table, title
+from gitgud_render import fields, heading, items, table, title
 from gitgud_training import DAY, NotFoundError, ValidationError, date_label, duration_label
 
 SCHEMA_VERSION = 1

@@ -186,11 +186,9 @@ COMMANDS = {
     "receiver": "save the statements of the problems you open in the browser by themselves (set up once)",
     "config": "open your defaults and profiles in your editor",
 }
-# Commands that can start a new active problem (and so wrap up a solve they notice first).
-PICKING_COMMANDS = ("next", "start")
 # Reports are gitgud_render documents: a terminal layout when printing to one, Markdown when piped
 # (`--format` overrides; `mashup report` has its own). Other output is always the terminal layout.
-REPORT_COMMANDS = ("stats", "solved", "topics", "vc", "live", "notes")
+REPORT_FORMATS = ("terminal", "markdown")
 CONTEST_COMMANDS = {"vc": "virtual", "live": "live"}  # -> gitgud_virtual.KINDS
 # What `gitgud vc` and `gitgud live` can do with the notes of a contest (see gitgud_contest_notes): action -> (arguments, help).
 CONTEST_ACTIONS = {
@@ -202,10 +200,7 @@ CONTEST_ACTIONS = {
     "finish": ("", "close them (optional: reports have the notes anyway, and nothing is deleted)"),
     "move": ("CONTEST_ID NEW_ID|vc|live", "file your latest notes on a contest under another one, after a mistake"),
 }
-REPORT_FORMATS = ("terminal", "markdown")
 AGENT_FORMATS = ("terminal", "markdown", "json")
-# Commands that only use the local files and never contact Codeforces (see run_offline; `digest --refresh` syncs read-only).
-OFFLINE_COMMANDS = ("note", "notes", "config", "digest", "coach", "hint", "statement", "code", "skill", "receiver")
 # Flags from before the subcommands, mapped to what replaced them (for a helpful error).
 RENAMED_FLAGS = {
     "--give-up": "gitgud give-up [TIME]",
@@ -281,6 +276,245 @@ def add_common_options(ap):
                            help="folder to auto-ingest gitgud-statement-*.json downloads from (e.g. ~/Downloads)")
 
 
+def add_agent_format(ap):
+    ap.add_argument("--format", choices=AGENT_FORMATS, help="terminal, markdown or json")
+
+
+def add_target_options(ap, letter="letter with --mashup"):
+    ap.add_argument("--problem", help=f"problem ref (e.g. 1817C), or {letter}")
+    ap.add_argument("--mashup", dest="mashup_selector", help="mashup selector or local ID")
+    ap.add_argument("--session", dest="session_id", help="session ID")
+
+
+def add_config_options(ap):
+    ap.epilog = (f"Edits {core.CONFIG_FILE} using $VISUAL, then $EDITOR, then the system editor or vi. "
+                 "Creates the file if needed. No handle required.")
+    view = ap.add_mutually_exclusive_group()
+    view.add_argument("--show", action="store_true", help="print the config file without editing it")
+    view.add_argument("--path", action="store_true", help="print the config file path")
+
+
+def add_skill_options(ap):
+    ap.epilog = "Manages the canonical Agent Skill in skills/gitgud/. No handle required."
+    ap.add_argument("action", nargs="?", choices=("install", "status", "uninstall", "snippet"), default="status",
+                    help="install, status (default), uninstall, or snippet (global instructions snippet)")
+    ap.add_argument("--target", metavar="TARGETS",
+                    help=f"comma-separated targets ({', '.join(skill.TARGETS)}; default: {', '.join(skill.DEFAULT_TARGETS)})")
+    ap.add_argument("--dir", dest="custom_dir", metavar="DIR", help="install/check/uninstall in a custom skills directory")
+    ap.add_argument("--copy", action="store_true", help="copy files instead of symlinking")
+    ap.add_argument("--force", action="store_true", help="also replace an unrelated skill in the way, or (install and uninstall) discard "
+                                                              "your own edits to an installed copy")
+    add_agent_format(ap)
+
+
+def add_receiver_options(ap):
+    ap.epilog = "Works with userscripts/gitgud-statement.user.js. No handle required."
+    ap.add_argument("action", nargs="?", choices=("install", "status", "uninstall"), default="status",
+                    help="install (prints the code to paste into the script), status (default), or uninstall")
+    ap.add_argument("--new-key", action="store_true", help="install: replace the secret key, disconnecting the script")
+    add_agent_format(ap)
+
+
+def add_digest_options(ap):
+    ap.add_argument("--days", type=int, default=digest.DEFAULT_OVERVIEW_DAYS,
+                    help=f"days of history for overview digest (default: {digest.DEFAULT_OVERVIEW_DAYS}, 0 = all)")
+    ap.add_argument("--limit", type=int, default=digest.DEFAULT_LIMIT,
+                    help=f"max recent items per section in overview (default: {digest.DEFAULT_LIMIT})")
+    ap.add_argument("--current", action="store_true", help="focused context for the active individual problem")
+    ap.add_argument("--mashup", dest="mashup_selector", metavar="SELECTOR",
+                    help="mashup selector: latest, latest-generated, latest-started, latest-finished, upsolving, ID or gym:ID")
+    ap.add_argument("--problem", metavar="REF|LETTER",
+                    help="problem ref (e.g. 1817C), or mashup letter (e.g. D) when combined with --mashup")
+    ap.add_argument("--session", dest="session_id", metavar="ID", help="focused context for one session ID")
+    ap.add_argument("--vc", dest="vc_contest_id", type=parse_contest, metavar="CONTEST_ID",
+                    help="focused context for a virtual contest report, or for the latest one (latest)")
+    ap.add_argument("--live", dest="live_contest_id", type=parse_contest, metavar="CONTEST_ID",
+                    help="focused context for a live contest report, or for the latest one (latest)")
+    ap.add_argument("--include-code", action="store_true", help="include linked/snapshotted local source code")
+    ap.add_argument("--include-statement", action="store_true", help="include locally captured problem statement")
+    ap.add_argument("--benchmark", action=argparse.BooleanOptionalAction, default=True,
+                    help="include original-round benchmark for finished mashups (default: on)")
+    ap.add_argument("--coaching", action=argparse.BooleanOptionalAction, default=True,
+                    help="include saved coaching reviews and objectives; --no-coaching gives only the training evidence, "
+                         "to assess it before reading earlier interpretations (default: on)")
+    ap.add_argument("--refresh", action="store_true",
+                    help="explicit read-only sync with Codeforces before building the digest")
+    ap.add_argument("--offline", action="store_true", help="use only locally cached data (default)")
+    add_agent_format(ap)
+
+
+def add_coach_options(ap):
+    ap.usage = "%(prog)s [ACTION ...] [options]"
+    ap.add_argument("action", nargs="*", metavar="ACTION",
+                    help="summary (default), history, show ID, objectives, patterns, review add, "
+                         "objective add, objective evaluate ID, objective update ID, objective sessions ID")
+    ap.add_argument("--json-stdin", action="store_true", help="read structured JSON payload from stdin")
+    ap.add_argument("--json-file", metavar="FILE", help="read structured JSON payload from FILE")
+    ap.add_argument("--days", type=int, default=0, help="filter history to last DAYS days (0 = all)")
+    ap.add_argument("--limit", type=int, default=20, help="max items returned (default: 20, 0 = all)")
+    ap.add_argument("--theme", help="filter reviews by theme/keyword")
+    ap.add_argument("--problem", help="filter reviews by problem code (e.g. 1817C)")
+    ap.add_argument("--mashup", dest="mashup_id", help="filter reviews by mashup local ID")
+    ap.add_argument("--active", action="store_true", help="list active objectives only")
+    ap.add_argument("--proposed", action="store_true", help="list proposed objectives only")
+    ap.add_argument("--due", action="store_true", help="list objectives due for evaluation")
+    ap.add_argument("--all", dest="all_objectives", action="store_true", help="list objectives in all statuses")
+    ap.add_argument("--status", choices=coach.OBJECTIVE_STATUSES, help="objective status filter or update target")
+    ap.add_argument("--summary", help="review or evaluation summary")
+    ap.add_argument("--scope", choices=coach.REVIEW_SCOPES, help="review scope kind")
+    ap.add_argument("--scope-label", help="human label for review scope")
+    ap.add_argument("--fact", action="append", default=[], help="observed fact (repeatable)")
+    ap.add_argument("--interpretation", action="append", default=[], help="coach interpretation/hypothesis (repeatable)")
+    ap.add_argument("--recommendation", action="append", default=[], help="actionable recommendation (repeatable)")
+    ap.add_argument("--title", help="objective title")
+    ap.add_argument("--description", help="objective description/rationale")
+    ap.add_argument("--intervention", help="concrete behavior/intervention to practice")
+    ap.add_argument("--success-criteria", help="measurable success criteria")
+    ap.add_argument("--origin-review", help="originating review ID")
+    ap.add_argument("--horizon-mashups", type=int, metavar="N", help="evaluate after next N finished mashups")
+    ap.add_argument("--horizon-sessions", type=int, metavar="N", help="evaluate after next N finished sessions")
+    ap.add_argument("--horizon-days", type=int, metavar="N", help="evaluate after N days")
+    ap.add_argument("--agree", action="store_true", help="explicit user agreement to activate an objective")
+    ap.add_argument("--verdict", choices=coach.EVALUATION_VERDICTS, help="objective evaluation verdict")
+    ap.add_argument("--reason", help="reason for status change")
+    ap.add_argument("--conclusion", help="final conclusion on closing an objective")
+    ap.add_argument("--follow-up", help="follow-up action after evaluation")
+    ap.add_argument("--source-agent", help="agent name (optional provenance)")
+    ap.add_argument("--source-model", help="model name (optional provenance)")
+    ap.add_argument("--idempotency-key", help="deduplication key for safe retries")
+    add_agent_format(ap)
+
+
+def add_hint_options(ap):
+    ap.add_argument("action", nargs="?", choices=("record", "list", "show", "evaluate", "confirm-independent", "track"),
+                    default="list", help="record, list (default), show ID, evaluate ID, confirm-independent, or track")
+    ap.add_argument("hint_id", nargs="?", metavar="ID", help="hint ID for show / evaluate")
+    ap.add_argument("--level", type=int, choices=tuple(hints.HINT_LEVELS), help="hint intensity 1-5")
+    ap.add_argument("--type", dest="category", choices=hints.HINT_CATEGORIES, default="conceptual",
+                    help="assistance category (default: conceptual)")
+    ap.add_argument("--phase", choices=hints.HINT_PHASES, help="solving, upsolve, or post_solve (auto-inferred if omitted)")
+    ap.add_argument("--text", help="hint content or concise summary")
+    ap.add_argument("--stdin", action="store_true", help="read hint text from stdin")
+    ap.add_argument("--json-stdin", action="store_true", help="read structured JSON payload from stdin")
+    ap.add_argument("--json-file", metavar="FILE", help="read structured JSON payload from FILE")
+    add_target_options(ap, "letter when combined with --mashup")
+    ap.add_argument("--code-snapshot", help="associated code snapshot ID")
+    ap.add_argument("--source-agent", help="agent name")
+    ap.add_argument("--source-model", help="model name")
+    ap.add_argument("--idempotency-key", help="deduplication key for safe retries")
+    ap.add_argument("--days", type=int, default=0, help="filter list to last DAYS days (0 = all)")
+    ev = ap.add_mutually_exclusive_group()
+    ev.add_argument("--helpful", action="store_true", help="mark hint helpful")
+    ev.add_argument("--unhelpful", action="store_true", help="mark hint unhelpful")
+    ev.add_argument("--too-revealing", action="store_true", help="mark hint too revealing")
+    ev.add_argument("--clear", action="store_true", help="clear hint evaluation")
+    ap.add_argument("--note", dest="eval_note", help="optional note when evaluating a hint")
+    add_agent_format(ap)
+
+
+def add_statement_options(ap):
+    ap.add_argument("action", nargs="?", choices=("show", "save", "import", "list"), default="list",
+                    help="show, save, import [FILE|DIR], or list (default)")
+    ap.add_argument("path", nargs="?", metavar="PATH", help="file or directory for import/save")
+    add_target_options(ap)
+    ap.add_argument("--file", dest="source_file", metavar="FILE", help="read statement JSON or markdown from FILE")
+    ap.add_argument("--stdin", action="store_true", help="read statement JSON or markdown from stdin")
+    ap.add_argument("--clipboard", action="store_true", help="read statement JSON or markdown from clipboard")
+    ap.add_argument("--title", help="optional title when saving plain markdown")
+    add_agent_format(ap)
+
+
+def add_code_options(ap):
+    ap.add_argument("action", nargs="?", choices=("link", "snapshot", "show", "list"), default="list",
+                    help="link FILE, snapshot [FILE], show, or list (default)")
+    ap.add_argument("path", nargs="?", metavar="FILE", help="solution file path for link/snapshot")
+    add_target_options(ap)
+    ap.add_argument("--label", default="discussion",
+                    help="snapshot label (e.g. current, discussion, rejected, accepted, upsolve)")
+    ap.add_argument("--phase", choices=hints.HINT_PHASES, default="solving", help="solving, upsolve, or post_solve")
+    ap.add_argument("--submission-id", type=int, help="user-claimed submission ID (stored as unverified)")
+    ap.add_argument("--snapshot", dest="snapshot_id", metavar="ID", help="show a specific snapshot ID")
+    add_agent_format(ap)
+
+
+def add_report_format(ap, more=(), about_more=""):
+    ap.add_argument("--format", choices=REPORT_FORMATS + more,
+                    help=f"terminal: aligned and colored for reading; markdown: for saving or pasting{about_more}"
+                         " (default: terminal when printing to one, else markdown)")
+
+
+def add_days_option(ap):
+    ap.add_argument("--days", type=int, default=0, help="only the last DAYS days (default: 0 = all)")
+
+
+def add_window_report_options(ap):
+    add_days_option(ap)
+    add_report_format(ap)
+
+
+def add_notes_options(ap):
+    add_days_option(ap)
+    add_report_format(ap, ("csv",), "; csv: one row per attempt")
+    ap.add_argument("--max-break", type=int, default=notes.DEFAULT_MAX_BREAK_MINUTES, metavar="MIN",
+                    help="leave solves whose time open exceeds your reported working time by more than MIN "
+                         f"minutes out of the timing statistics (default: {notes.DEFAULT_MAX_BREAK_MINUTES})")
+
+
+def add_contest_options(ap, kind):
+    add_report_format(ap)
+    ap.usage = "%(prog)s [CONTEST_ID] [options]\n       %(prog)s ACTION [ARGS...] [options]"
+    ap.description += "\n\nactions on your notes (all offline; nothing happens on Codeforces):\n" + "\n".join(
+        f"  {f'{action} {arguments}':<42} {text}" for action, (arguments, text) in CONTEST_ACTIONS.items())
+    ap.add_argument("words", nargs="*", metavar="CONTEST_ID | ACTION",
+                    help=f"analyze your latest {kind} participation in this contest (default: your recent ones); "
+                         "or an action, see above")
+    ap.add_argument("--limit", type=int, default=5, help=f"recent {kind} contests to analyze (default: 5)")
+    ap.add_argument("--list", action="store_true", help="list saved reports instead")
+
+
+def add_done_options(ap):
+    ap.add_argument("report", nargs="*", metavar="TIME|FEEL",
+                    help="time you actually worked (45m, 1h30m, 90 = minutes) and/or how it felt: "
+                         + ", ".join(training.FEELINGS) + "; either order")
+
+
+def add_start_options(ap):
+    ap.add_argument("problem", type=parse_problem_ref, metavar="PROBLEM",
+                    help="the problem to work on, e.g. 1234D or its Codeforces URL")
+
+
+def add_log_options(ap):
+    ap.add_argument("problem", type=parse_problem_ref, metavar="PROBLEM",
+                    help="the problem you solved, e.g. 1234C or its Codeforces URL")
+    ap.add_argument("report", nargs="*", metavar="TIME|FEEL",
+                    help="as for `gitgud done`: time you worked and/or how it felt, either order")
+
+
+def add_give_up_options(ap):
+    ap.add_argument("time", nargs="?", type=parse_duration, metavar="TIME",
+                    help="time you actually worked on it (e.g. 2h)")
+
+
+def add_note_options(ap):
+    ap.usage = '%(prog)s ["TEXT" [CONFIDENCE]] [options]'
+    ap.add_argument("note", nargs="*", metavar="TEXT",
+                    help="your thought, in quotes, then optionally how sure you are that it's right (0-100); "
+                         "without TEXT, gitgud asks for both")
+
+
+# The options of each command, besides the common ones.
+COMMAND_OPTIONS = {
+    "start": add_start_options, "done": add_done_options, "give-up": add_give_up_options, "log": add_log_options,
+    "note": add_note_options, "stats": add_window_report_options, "solved": add_window_report_options, "topics": add_report_format,
+    "vc": lambda ap: add_contest_options(ap, "virtual"), "live": lambda ap: add_contest_options(ap, "live"),
+    "mashup": mashup.add_options, "notes": add_notes_options, "digest": add_digest_options, "coach": add_coach_options,
+    "hint": add_hint_options, "statement": add_statement_options, "code": add_code_options, "skill": add_skill_options,
+    "receiver": add_receiver_options, "config": add_config_options,
+}
+# They work before there is a handle or a valid config file, so they take neither.
+SETUP_COMMANDS = ("config", "skill", "receiver")
+
+
 def command_parser(command):
     command_list = "\n".join(f"  {name:<9} {text}" for name, text in COMMANDS.items())
     ap = argparse.ArgumentParser(
@@ -294,193 +528,9 @@ def command_parser(command):
                "options given on the command line override them.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    if command == "config":
-        ap.epilog = (f"Edits {core.CONFIG_FILE} using $VISUAL, then $EDITOR, then the system editor or vi. "
-                     "Creates the file if needed. No handle required.")
-        view = ap.add_mutually_exclusive_group()
-        view.add_argument("--show", action="store_true", help="print the config file without editing it")
-        view.add_argument("--path", action="store_true", help="print the config file path")
-        return ap
-    if command == "skill":
-        ap.epilog = "Manages the canonical Agent Skill in skills/gitgud/. No handle required."
-        ap.add_argument("action", nargs="?", choices=("install", "status", "uninstall", "snippet"), default="status",
-                        help="install, status (default), uninstall, or snippet (global instructions snippet)")
-        ap.add_argument("--target", metavar="TARGETS",
-                        help=f"comma-separated targets ({', '.join(skill.TARGETS)}; default: {', '.join(skill.DEFAULT_TARGETS)})")
-        ap.add_argument("--dir", dest="custom_dir", metavar="DIR", help="install/check/uninstall in a custom skills directory")
-        ap.add_argument("--copy", action="store_true", help="copy files instead of symlinking")
-        ap.add_argument("--force", action="store_true", help="also replace an unrelated skill in the way, or (install and uninstall) discard "
-                                                                  "your own edits to an installed copy")
-        ap.add_argument("--format", choices=AGENT_FORMATS, help="terminal, markdown or json")
-        return ap
-    if command == "receiver":
-        ap.epilog = "Works with userscripts/gitgud-statement.user.js. No handle required."
-        ap.add_argument("action", nargs="?", choices=("install", "status", "uninstall"), default="status",
-                        help="install (prints the code to paste into the script), status (default), or uninstall")
-        ap.add_argument("--new-key", action="store_true", help="install: replace the secret key, disconnecting the script")
-        ap.add_argument("--format", choices=AGENT_FORMATS, help="terminal, markdown or json")
-        return ap
-    if command == "mashup":
-        mashup.add_options(ap)
-    elif command == "digest":
-        ap.add_argument("--days", type=int, default=digest.DEFAULT_OVERVIEW_DAYS,
-                        help=f"days of history for overview digest (default: {digest.DEFAULT_OVERVIEW_DAYS}, 0 = all)")
-        ap.add_argument("--limit", type=int, default=digest.DEFAULT_LIMIT,
-                        help=f"max recent items per section in overview (default: {digest.DEFAULT_LIMIT})")
-        ap.add_argument("--current", action="store_true", help="focused context for the active individual problem")
-        ap.add_argument("--mashup", dest="mashup_selector", metavar="SELECTOR",
-                        help="mashup selector: latest, latest-generated, latest-started, latest-finished, upsolving, ID or gym:ID")
-        ap.add_argument("--problem", metavar="REF|LETTER",
-                        help="problem ref (e.g. 1817C), or mashup letter (e.g. D) when combined with --mashup")
-        ap.add_argument("--session", dest="session_id", metavar="ID", help="focused context for one session ID")
-        ap.add_argument("--vc", dest="vc_contest_id", type=parse_contest, metavar="CONTEST_ID",
-                        help="focused context for a virtual contest report, or for the latest one (latest)")
-        ap.add_argument("--live", dest="live_contest_id", type=parse_contest, metavar="CONTEST_ID",
-                        help="focused context for a live contest report, or for the latest one (latest)")
-        ap.add_argument("--include-code", action="store_true", help="include linked/snapshotted local source code")
-        ap.add_argument("--include-statement", action="store_true", help="include locally captured problem statement")
-        ap.add_argument("--benchmark", action=argparse.BooleanOptionalAction, default=True,
-                        help="include original-round benchmark for finished mashups (default: on)")
-        ap.add_argument("--coaching", action=argparse.BooleanOptionalAction, default=True,
-                        help="include saved coaching reviews and objectives; --no-coaching gives only the training evidence, "
-                             "to assess it before reading earlier interpretations (default: on)")
-        ap.add_argument("--refresh", action="store_true",
-                        help="explicit read-only sync with Codeforces before building the digest")
-        ap.add_argument("--offline", action="store_true", help="use only locally cached data (default)")
-        ap.add_argument("--format", choices=AGENT_FORMATS, help="terminal, markdown or json")
-    elif command == "coach":
-        ap.usage = "%(prog)s [ACTION ...] [options]"
-        ap.add_argument("action", nargs="*", metavar="ACTION",
-                        help="summary (default), history, show ID, objectives, patterns, review add, "
-                             "objective add, objective evaluate ID, objective update ID, objective sessions ID")
-        ap.add_argument("--json-stdin", action="store_true", help="read structured JSON payload from stdin")
-        ap.add_argument("--json-file", metavar="FILE", help="read structured JSON payload from FILE")
-        ap.add_argument("--days", type=int, default=0, help="filter history to last DAYS days (0 = all)")
-        ap.add_argument("--limit", type=int, default=20, help="max items returned (default: 20, 0 = all)")
-        ap.add_argument("--theme", help="filter reviews by theme/keyword")
-        ap.add_argument("--problem", help="filter reviews by problem code (e.g. 1817C)")
-        ap.add_argument("--mashup", dest="mashup_id", help="filter reviews by mashup local ID")
-        ap.add_argument("--active", action="store_true", help="list active objectives only")
-        ap.add_argument("--proposed", action="store_true", help="list proposed objectives only")
-        ap.add_argument("--due", action="store_true", help="list objectives due for evaluation")
-        ap.add_argument("--all", dest="all_objectives", action="store_true", help="list objectives in all statuses")
-        ap.add_argument("--status", choices=coach.OBJECTIVE_STATUSES, help="objective status filter or update target")
-        ap.add_argument("--summary", help="review or evaluation summary")
-        ap.add_argument("--scope", choices=coach.REVIEW_SCOPES, help="review scope kind")
-        ap.add_argument("--scope-label", help="human label for review scope")
-        ap.add_argument("--fact", action="append", default=[], help="observed fact (repeatable)")
-        ap.add_argument("--interpretation", action="append", default=[], help="coach interpretation/hypothesis (repeatable)")
-        ap.add_argument("--recommendation", action="append", default=[], help="actionable recommendation (repeatable)")
-        ap.add_argument("--title", help="objective title")
-        ap.add_argument("--description", help="objective description/rationale")
-        ap.add_argument("--intervention", help="concrete behavior/intervention to practice")
-        ap.add_argument("--success-criteria", help="measurable success criteria")
-        ap.add_argument("--origin-review", help="originating review ID")
-        ap.add_argument("--horizon-mashups", type=int, metavar="N", help="evaluate after next N finished mashups")
-        ap.add_argument("--horizon-sessions", type=int, metavar="N", help="evaluate after next N finished sessions")
-        ap.add_argument("--horizon-days", type=int, metavar="N", help="evaluate after N days")
-        ap.add_argument("--agree", action="store_true", help="explicit user agreement to activate an objective")
-        ap.add_argument("--verdict", choices=coach.EVALUATION_VERDICTS, help="objective evaluation verdict")
-        ap.add_argument("--reason", help="reason for status change")
-        ap.add_argument("--conclusion", help="final conclusion on closing an objective")
-        ap.add_argument("--follow-up", help="follow-up action after evaluation")
-        ap.add_argument("--source-agent", help="agent name (optional provenance)")
-        ap.add_argument("--source-model", help="model name (optional provenance)")
-        ap.add_argument("--idempotency-key", help="deduplication key for safe retries")
-        ap.add_argument("--format", choices=AGENT_FORMATS, help="terminal, markdown or json")
-    elif command == "hint":
-        ap.add_argument("action", nargs="?", choices=("record", "list", "show", "evaluate", "confirm-independent", "track"),
-                        default="list", help="record, list (default), show ID, evaluate ID, confirm-independent, or track")
-        ap.add_argument("hint_id", nargs="?", metavar="ID", help="hint ID for show / evaluate")
-        ap.add_argument("--level", type=int, choices=tuple(hints.HINT_LEVELS), help="hint intensity 1-5")
-        ap.add_argument("--type", dest="category", choices=hints.HINT_CATEGORIES, default="conceptual",
-                        help="assistance category (default: conceptual)")
-        ap.add_argument("--phase", choices=hints.HINT_PHASES, help="solving, upsolve, or post_solve (auto-inferred if omitted)")
-        ap.add_argument("--text", help="hint content or concise summary")
-        ap.add_argument("--stdin", action="store_true", help="read hint text from stdin")
-        ap.add_argument("--json-stdin", action="store_true", help="read structured JSON payload from stdin")
-        ap.add_argument("--json-file", metavar="FILE", help="read structured JSON payload from FILE")
-        ap.add_argument("--problem", help="problem ref (e.g. 1817C), or letter when combined with --mashup")
-        ap.add_argument("--mashup", dest="mashup_selector", help="mashup selector or local ID")
-        ap.add_argument("--session", dest="session_id", help="session ID")
-        ap.add_argument("--code-snapshot", help="associated code snapshot ID")
-        ap.add_argument("--source-agent", help="agent name")
-        ap.add_argument("--source-model", help="model name")
-        ap.add_argument("--idempotency-key", help="deduplication key for safe retries")
-        ap.add_argument("--days", type=int, default=0, help="filter list to last DAYS days (0 = all)")
-        ev = ap.add_mutually_exclusive_group()
-        ev.add_argument("--helpful", action="store_true", help="mark hint helpful")
-        ev.add_argument("--unhelpful", action="store_true", help="mark hint unhelpful")
-        ev.add_argument("--too-revealing", action="store_true", help="mark hint too revealing")
-        ev.add_argument("--clear", action="store_true", help="clear hint evaluation")
-        ap.add_argument("--note", dest="eval_note", help="optional note when evaluating a hint")
-        ap.add_argument("--format", choices=AGENT_FORMATS, help="terminal, markdown or json")
-    elif command == "statement":
-        ap.add_argument("action", nargs="?", choices=("show", "save", "import", "list"), default="list",
-                        help="show, save, import [FILE|DIR], or list (default)")
-        ap.add_argument("path", nargs="?", metavar="PATH", help="file or directory for import/save")
-        ap.add_argument("--problem", help="problem ref (e.g. 1817C), or letter with --mashup")
-        ap.add_argument("--mashup", dest="mashup_selector", help="mashup selector or local ID")
-        ap.add_argument("--session", dest="session_id", help="session ID")
-        ap.add_argument("--file", dest="source_file", metavar="FILE", help="read statement JSON or markdown from FILE")
-        ap.add_argument("--stdin", action="store_true", help="read statement JSON or markdown from stdin")
-        ap.add_argument("--clipboard", action="store_true", help="read statement JSON or markdown from clipboard")
-        ap.add_argument("--title", help="optional title when saving plain markdown")
-        ap.add_argument("--format", choices=AGENT_FORMATS, help="terminal, markdown or json")
-    elif command == "code":
-        ap.add_argument("action", nargs="?", choices=("link", "snapshot", "show", "list"), default="list",
-                        help="link FILE, snapshot [FILE], show, or list (default)")
-        ap.add_argument("path", nargs="?", metavar="FILE", help="solution file path for link/snapshot")
-        ap.add_argument("--problem", help="problem ref (e.g. 1817C), or letter with --mashup")
-        ap.add_argument("--mashup", dest="mashup_selector", help="mashup selector or local ID")
-        ap.add_argument("--session", dest="session_id", help="session ID")
-        ap.add_argument("--label", default="discussion",
-                        help="snapshot label (e.g. current, discussion, rejected, accepted, upsolve)")
-        ap.add_argument("--phase", choices=hints.HINT_PHASES, default="solving", help="solving, upsolve, or post_solve")
-        ap.add_argument("--submission-id", type=int, help="user-claimed submission ID (stored as unverified)")
-        ap.add_argument("--snapshot", dest="snapshot_id", metavar="ID", help="show a specific snapshot ID")
-        ap.add_argument("--format", choices=AGENT_FORMATS, help="terminal, markdown or json")
-    elif command == "done":
-        ap.add_argument("report", nargs="*", metavar="TIME|FEEL",
-                        help="time you actually worked (45m, 1h30m, 90 = minutes) and/or how it felt: "
-                             + ", ".join(training.FEELINGS) + "; either order")
-    elif command == "start":
-        ap.add_argument("problem", type=parse_problem_ref, metavar="PROBLEM",
-                        help="the problem to work on, e.g. 1234D or its Codeforces URL")
-    elif command == "log":
-        ap.add_argument("problem", type=parse_problem_ref, metavar="PROBLEM",
-                        help="the problem you solved, e.g. 1234C or its Codeforces URL")
-        ap.add_argument("report", nargs="*", metavar="TIME|FEEL",
-                        help="as for `gitgud done`: time you worked and/or how it felt, either order")
-    elif command == "give-up":
-        ap.add_argument("time", nargs="?", type=parse_duration, metavar="TIME",
-                        help="time you actually worked on it (e.g. 2h)")
-    elif command == "note":
-        ap.usage = '%(prog)s ["TEXT" [CONFIDENCE]] [options]'
-        ap.add_argument("note", nargs="*", metavar="TEXT",
-                        help="your thought, in quotes, then optionally how sure you are that it's right (0-100); "
-                             "without TEXT, gitgud asks for both")
-    if command in ("stats", "solved", "notes"):
-        ap.add_argument("--days", type=int, default=0, help="only the last DAYS days (default: 0 = all)")
-    if command in REPORT_COMMANDS:
-        ap.add_argument("--format", choices=REPORT_FORMATS + (("csv",) if command == "notes" else ()),
-                        help="terminal: aligned and colored for reading; markdown: for saving or pasting"
-                             + ("; csv: one row per attempt" if command == "notes" else "")
-                             + " (default: terminal when printing to one, else markdown)")
-    if command == "notes":
-        ap.add_argument("--max-break", type=int, default=notes.DEFAULT_MAX_BREAK_MINUTES, metavar="MIN",
-                        help="leave solves whose time open exceeds your reported working time by more than MIN "
-                             f"minutes out of the timing statistics (default: {notes.DEFAULT_MAX_BREAK_MINUTES})")
-    if command in CONTEST_COMMANDS:
-        ap.usage = "%(prog)s [CONTEST_ID] [options]\n       %(prog)s ACTION [ARGS...] [options]"
-        ap.description += "\n\nactions on your notes (all offline; nothing happens on Codeforces):\n" + "\n".join(
-            f"  {f'{action} {arguments}':<42} {text}" for action, (arguments, text) in CONTEST_ACTIONS.items())
-        ap.add_argument("words", nargs="*", metavar="CONTEST_ID | ACTION",
-                        help=f"analyze your latest {CONTEST_COMMANDS[command]} participation in this contest (default: your recent ones); "
-                             "or an action, see above")
-        ap.add_argument("--limit", type=int, default=5, help=f"recent {CONTEST_COMMANDS[command]} contests to analyze (default: 5)")
-        ap.add_argument("--list", action="store_true", help="list saved reports instead")
-    add_common_options(ap)
+    COMMAND_OPTIONS.get(command, lambda ap: None)(ap)
+    if command not in SETUP_COMMANDS:
+        add_common_options(ap)
     return ap
 
 
@@ -499,8 +549,8 @@ def parse_args(argv=None):
         sys.exit()
     ap = command_parser(command)
     ap.set_defaults(command=command)
-    if command in ("config", "skill", "receiver"):
-        return ap.parse_args(argv)  # No handle or valid config required.
+    if command in SETUP_COMMANDS:
+        return ap.parse_args(argv)
     combined = config_args(ap, argv) + argv
     for token in combined:
         flag = token.split("=", 1)[0]
@@ -524,14 +574,12 @@ def parse_args(argv=None):
             ap.error("choose at most one scope: --current, --mashup, --problem, --session, --vc, or --live")
         if args.limit < 1:
             ap.error("--limit must be at least 1")
+    elif command in ("coach", "hint") and args.json_stdin and args.json_file:
+        ap.error("use either --json-stdin or --json-file, not both")
     elif command == "coach":
-        if args.json_stdin and args.json_file:
-            ap.error("use either --json-stdin or --json-file, not both")
         if args.limit < 0:
             ap.error("--limit must be nonnegative")
     elif command == "hint":
-        if args.json_stdin and args.json_file:
-            ap.error("use either --json-stdin or --json-file, not both")
         if args.action in ("show", "evaluate") and not args.hint_id:
             ap.error(f"usage: gitgud hint {args.action} HINT_ID")
         if args.action == "evaluate" and not (args.helpful or args.unhelpful or args.too_revealing or args.clear):

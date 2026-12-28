@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """gitgud: pick unsolved Codeforces problems and track your practice."""
-import os
 import random
 import sys
 from collections import Counter
 from datetime import datetime, timezone
-from pathlib import Path
 
 import requests
 
@@ -90,12 +88,17 @@ def solved_document(tracker, window_days, terminal=False, bar_style=None):
     return doc
 
 
-def pick(args, tracker, unsolved, profile, suggestions, touched):
+def topic_profile(args, tracker):
+    return tracker.topic_profile(args.min_rating, args.max_rating, args.training_window)
+
+
+def pick(args, tracker, unsolved, suggestions, touched):
     """Suggest problems; the first becomes the active one. Returns it (or None).
 
     The problem most recently given up or skipped is not suggested again right away
     unless nothing else matches.
     """
+    profile = topic_profile(args, tracker) if args.smart else {}
     pool = unsolved
     previous = tracker.last_closed()
     if previous and previous["status"] in ("given_up", "replaced"):
@@ -141,109 +144,47 @@ def pick(args, tracker, unsolved, profile, suggestions, touched):
 
 
 def run(args):
-    """The single flow of every command: sync, close the active problem if it is finished (with
-    --notes, a solve noticed by `next` / `start` gets its postmortem right away), then record / report / pick / start depending on
-    `args.command`. Offline commands stop before any sync."""
-    if args.command in cli.OFFLINE_COMMANDS:
-        run_offline(args)
+    """Commands that stay on this computer leave here. The others go through one flow, whatever they are for: sync, close the active
+    problem if it is finished (with --notes, a solve noticed by `next` / `start` gets its postmortem right away), then record / report /
+    pick / start."""
+    command = args.command
+    if command in OFFLINE_COMMANDS:
+        OFFLINE_COMMANDS[command](args)
         return
-    if args.command in cli.CONTEST_COMMANDS and args.action:
+    if command in cli.CONTEST_COMMANDS and args.action:
         run_contest_notes(args)
         return
-    history = mashup.History(Path(core.NOTES_FILE).with_name("mashups.json"))
-    if args.command == "mashup":
+    handle, history = args.handle, mashup.History(core.data_dir() / "mashups.json")
+    if command == "mashup":
         mashup_cli.run_mashup(args, history)
         return
     if args.seed is not None:
         random.seed(args.seed)
-    verbose = not args.no_progress
-    command = args.command
 
-    problemset, contests = core.load_catalog(verbose, refresh=args.refresh_catalog)
+    problemset, contests = core.load_catalog(not args.no_progress, refresh=args.refresh_catalog)
     contest_by_id = core.index_contests(contests)
-
-    records = history.for_handle(args.handle)
-    cache, read, user, tracker = core.sync_tracker(args, args.handle, problemset, contest_by_id, records)
-    identify = tracker.identify
+    records = history.for_handle(handle)
+    cache, read, user, tracker = core.sync_tracker(args, handle, problemset, contest_by_id, records)
     solved = set(tracker.first_accepts())
+    active, closed = close_active(args, tracker, user.get("active"), solved)
 
-    active = user.get("active")
-    active_solved = bool(active) and identify(active) in solved
-    close_as = {"give-up": "given_up", "skip": "replaced"}.get(command)
-    closed = tracker.update_active(active, already_solved=active_solved, close_as=close_as)
-    if active_solved or closed:
-        active = None
-    # A solve noticed by `next` / `start` is wrapped up before anything new starts: in a terminal
-    # with --notes, the postmortem comes right away, before the next problem is picked (`next`
-    # then asks whether to pick one at all).
-    wrap_up = (closed if args.notes and command in cli.PICKING_COMMANDS and closed
-               and closed["status"] == "solved" and notes.interactive() else None)
-    if closed:
-        if closed["status"] in ("solved", "given_up"):
-            artifacts.maybe_auto_snapshot(
-                core.data_dir(), args.handle, {"kind": "session", "session_id": closed["id"], "problem": closed["problem"]},
-                trigger="done" if closed["status"] == "solved" else "give-up", phase="solving", now=core.now_ts(),
-                code_file=getattr(args, "code_file", None), protected=core.protected_dirs(),
-                **agent_cli.code_owner(agent_cli.session_target(closed), {"session": closed}, tracker),
-            )
-        message = training.closing_message(closed)
-        if command in ("done", "give-up") and closed["status"] == "solved":
-            message = message.split("\n")[0]  # the hint to run `gitgud done` is moot here
-        print(message)
-    elif close_as and not active:
-        print(f"No active problem to {'give up' if command == 'give-up' else 'skip'}.")
-
-    # `done` reports on the last solved or given-up problem even when a new one is active (plain
-    # `gitgud` picks one in the run that notices an AC), until you submit to the new one: then
-    # `done` must mean that one, which has no Accepted yet.
-    previous = None
-    if command == "done":
-        previous = tracker.last_closed(("solved", "given_up"))
-        if active and (tracker.ensure_session(active) or {}).get("attempts"):
-            previous = None
-    # With --notes, done / give-up end with a postmortem on the problem they report on.
-    postmortem = None
-    if args.notes and command in ("done", "give-up") and notes.interactive():
-        postmortem = closed if command == "give-up" else previous
-        if postmortem and postmortem["status"] not in ("solved", "given_up"):
-            postmortem = None
-    reported = command in ("done", "give-up") and (args.spent is not None or args.felt is not None)
-
-    if command == "done" and active and not (previous and (reported or postmortem)):
-        print(f"No Accepted submission on {active['contestId']}{active['index']} yet. "
-              "Submit it on Codeforces, then run `gitgud done` again.")
-    elif reported:
-        if command == "done" or closed:
-            print(tracker.record_report(args.spent, args.felt))
-    elif command == "done" and not closed and not postmortem:
-        print("No active problem; run `gitgud` for one.")
+    postmortem = report_practice(args, tracker, active, closed) if command in ("done", "give-up") else None
+    if (args.notes and command in ("next", "start") and closed and closed["status"] == "solved" and notes.interactive()):
+        # Wrapped up before anything new starts: `next` then asks whether to pick another problem at all.
+        user["active"] = None
+        read = core.save_cache(cache, read)  # the solve is kept whatever happens during the questions
+        run_postmortem(handle, closed, tracker.identify)
 
     if command in ("next", "show"):
         _, touched, reserved = mashup.exposure(user, tracker, records)
         unsolved = [p for p in core.build_candidates(problemset, contest_by_id, args)
-                    if identify(p) not in solved and not mashup.has_problem(p, reserved, identify)]
-    profile = (tracker.topic_profile(args.min_rating, args.max_rating, args.training_window)
-               if (command == "next" and args.smart) or command == "topics" else {})
-
-    if wrap_up:
-        user["active"] = None
-        read = core.save_cache(cache, read)  # the solve is kept whatever happens during the questions
-        run_postmortem(args.handle, wrap_up, identify)
-
-    if command == "next":
-        if active:
-            print("Your current problem (solve it, or run `gitgud give-up` / `gitgud skip`):")
-            print_problem(active, args)
-            if not active.get("chosen") and identify(active) not in {identify(p) for p in unsolved}:
-                print("It doesn't match your current filters (picked with other options or profile?); "
-                      "`gitgud skip` replaces it with one that does.")
-            reminder = args.notes and core.open_notebook(args.handle)[1].reminder(active, tracker.now, args.note_reminder)
-            if reminder:
-                print(reminder)
-        elif closed and notes.interactive() and not confirm("\nPick a new problem? [Y/n] "):
-            print("No new problem for now. Run `gitgud` for one, or `gitgud start PROBLEM` to choose one yourself.")
-        else:
-            active = pick(args, tracker, unsolved, profile, user["suggestions"], touched)
+                    if tracker.identify(p) not in solved and not mashup.has_problem(p, reserved, tracker.identify)]
+    if command == "next" and active:
+        print_current(args, tracker, active, unsolved)
+    elif command == "next" and closed and notes.interactive() and not confirm("\nPick a new problem? [Y/n] "):
+        print("No new problem for now. Run `gitgud` for one, or `gitgud start PROBLEM` to choose one yourself.")
+    elif command == "next":
+        active = pick(args, tracker, unsolved, user["suggestions"], touched)
     elif command == "start" and active:
         print(f"You already have a current problem, {active['contestId']}{active['index']}: solve it, or drop it "
               "with `gitgud give-up` / `gitgud skip`, then run `gitgud start` again.")
@@ -254,42 +195,110 @@ def run(args):
         print(f"Unsolved problems matching your filters: {len(unsolved)}")
     elif command == "log":
         print(tracker.log_solve(*args.problem, args.spent, args.felt))
-    elif command == "solved":
-        core.show_report(args, lambda terminal: solved_document(tracker, args.days, terminal,
-                                                           render.bar_style(args.bar_color)))
-    elif command == "stats":
-        hint_store = hints.load_store(core.hints_file())
-        window_sessions = tracker.practice_sessions()
-        if args.days:
-            window_sessions = [s for s in window_sessions if s.get("ended_at", tracker.now) >= tracker.now - args.days * training.DAY]
-        assist = hints.assistance_stats(window_sessions, hint_store, args.handle, tracker.identify)
-        core.show_report(args, lambda terminal: tracker.stats_document(args.days, args.show_details, terminal, assistance=assist))
-    elif command == "topics":
-        core.show_report(args, lambda terminal: training.topics_document(profile, terminal))
-    elif command in cli.CONTEST_COMMANDS and args.list:
-        core.show_report(args, lambda terminal: virtual.history_document(tracker.data, cli.CONTEST_COMMANDS[command], tracker.now))
-    elif command in cli.CONTEST_COMMANDS:
-        core.progress("analyzing contests; the first sync can take tens of seconds", verbose)
-        kind = cli.CONTEST_COMMANDS[command]
-        reports = virtual.sync_contests(tracker, args.handle, core.get_json, os.path.dirname(core.USER_CACHE), kind,
-                                         contest_id=args.contest_id, limit=args.limit, verbose=verbose)
-        notebook, helped = own_records(args.handle)
-        for i, report in enumerate(reports):
-            if i:
-                print()
-            found = contest_notes.evidence(notebook, tracker, kind, report["contestId"], report, helped)
-            core.show_report(args, lambda terminal: virtual.report_document(
-                report, tracker.data.get("baseline", {}), args.show_topics, args.show_details, terminal,
-                virtual.live_vs_virtual(tracker.data, tracker.now))
-                + contest_notes.blocks(found, kind, report["contestId"]))
-        if not reports and args.contest_id is not None and contest_notes.ContestNotes(notebook, kind).noted(args.contest_id):
-            print(f"Your notes on it are saved: `gitgud {command} notes {args.contest_id}`. If it isn't the contest you played, "
-                  f"`gitgud {command} move {args.contest_id} CONTEST_ID` corrects it.")
+    elif command in REPORTS:
+        REPORTS[command](args, tracker)
 
     user["active"] = active
     core.save_cache(cache, read)
     if postmortem:
-        run_postmortem(args.handle, postmortem, identify)
+        run_postmortem(handle, postmortem, tracker.identify)
+
+
+def close_active(args, tracker, active, solved):
+    """(the active problem or None, its session if this run closed it): solved, or as `give-up` / `skip` ask."""
+    close_as = {"give-up": "given_up", "skip": "replaced"}.get(args.command)
+    already_solved = bool(active) and tracker.identify(active) in solved
+    closed = tracker.update_active(active, already_solved=already_solved, close_as=close_as)
+    if already_solved or closed:
+        active = None
+    if closed:
+        if closed["status"] in ("solved", "given_up"):
+            artifacts.maybe_auto_snapshot(
+                core.data_dir(), args.handle, agent_cli.session_target(closed),
+                trigger="done" if closed["status"] == "solved" else "give-up", phase="solving", now=core.now_ts(),
+                code_file=args.code_file, protected=core.protected_dirs(),
+                **agent_cli.code_owner(agent_cli.session_target(closed), {"session": closed}, tracker))
+        message = training.closing_message(closed)
+        if args.command in ("done", "give-up") and closed["status"] == "solved":
+            message = message.split("\n")[0]  # the hint to run `gitgud done` is moot here
+        print(message)
+    elif close_as and not active:
+        print(f"No active problem to {'give up' if close_as == 'given_up' else 'skip'}.")
+    return active, closed
+
+
+def report_practice(args, tracker, active, closed):
+    """`done` / `give-up`: record the time and the feeling that the user reports. Returns the session to do a postmortem on, if any.
+
+    `done` reports on the last solved or given-up problem even when a new one is active (plain `gitgud` picks one in the run that
+    notices an AC), until you submit to the new one: then it must mean that one, which has no Accepted yet."""
+    done = args.command == "done"
+    session = closed
+    if done:
+        submitted = active and (tracker.ensure_session(active) or {}).get("attempts")
+        session = None if submitted else tracker.last_closed(("solved", "given_up"))
+    postmortem = args.notes and notes.interactive() and session and session["status"] in ("solved", "given_up")
+    reported = args.spent is not None or args.felt is not None
+    if done and active and not (session and (reported or postmortem)):
+        print(f"No Accepted submission on {active['contestId']}{active['index']} yet. "
+              "Submit it on Codeforces, then run `gitgud done` again.")
+    elif reported:
+        if done or closed:
+            print(tracker.record_report(args.spent, args.felt))
+    elif done and not closed and not postmortem:
+        print("No active problem; run `gitgud` for one.")
+    return session if postmortem else None
+
+
+def print_current(args, tracker, active, unsolved):
+    print("Your current problem (solve it, or run `gitgud give-up` / `gitgud skip`):")
+    print_problem(active, args)
+    if not active.get("chosen") and tracker.identify(active) not in {tracker.identify(p) for p in unsolved}:
+        print("It doesn't match your current filters (picked with other options or profile?); "
+              "`gitgud skip` replaces it with one that does.")
+    reminder = args.notes and core.open_notebook(args.handle)[1].reminder(active, tracker.now, args.note_reminder)
+    if reminder:
+        print(reminder)
+
+
+def report_solved(args, tracker):
+    core.show_report(args, lambda terminal: solved_document(tracker, args.days, terminal, render.bar_style(args.bar_color)))
+
+
+def report_stats(args, tracker):
+    since = tracker.now - args.days * training.DAY if args.days else 0
+    sessions = [s for s in tracker.practice_sessions() if s.get("ended_at", tracker.now) >= since]
+    helped = hints.assistance_stats(sessions, hints.load_store(core.hints_file()), args.handle, tracker.identify)
+    core.show_report(args, lambda terminal: tracker.stats_document(args.days, args.show_details, terminal, assistance=helped))
+
+
+def report_topics(args, tracker):
+    core.show_report(args, lambda terminal: training.topics_document(topic_profile(args, tracker), terminal))
+
+
+def report_contests(args, tracker):
+    """`gitgud vc` / `gitgud live`: sync and show the reports asked for, or list the saved ones."""
+    kind = cli.CONTEST_COMMANDS[args.command]
+    if args.list:
+        core.show_report(args, lambda _: virtual.history_document(tracker.data, kind, tracker.now))
+        return
+    core.progress("analyzing contests; the first sync can take tens of seconds", not args.no_progress)
+    reports = virtual.sync_contests(tracker, args.handle, core.get_json, core.cache_dir(), kind,
+                                    contest_id=args.contest_id, limit=args.limit, verbose=not args.no_progress)
+    notebook, helped = own_records(args.handle)
+    for i, report in enumerate(reports):
+        if i:
+            print()
+        found = contest_notes.evidence(notebook, tracker, kind, report["contestId"], report, helped)
+        core.show_report(args, lambda terminal: virtual.report_document(
+            report, tracker.data.get("baseline", {}), args.show_topics, args.show_details, terminal,
+            virtual.live_vs_virtual(tracker.data, tracker.now)) + contest_notes.blocks(found, kind, report["contestId"]))
+    if not reports and args.contest_id is not None and contest_notes.ContestNotes(notebook, kind).noted(args.contest_id):
+        print(f"Your notes on it are saved: `gitgud {args.command} notes {args.contest_id}`. If it isn't the contest you played, "
+              f"`gitgud {args.command} move {args.contest_id} CONTEST_ID` corrects it.")
+
+
+REPORTS = {"solved": report_solved, "stats": report_stats, "topics": report_topics, "vc": report_contests, "live": report_contests}
 
 
 def confirm(question):
@@ -379,51 +388,23 @@ def run_postmortem(handle, session, identify=None):
         print("Postmortem saved; `gitgud notes` shows it.")
 
 
-def run_offline(args):
-    """Offline commands: config, skill, receiver, note, notes, digest, coach, hint, statement, code."""
-    if args.command == "config":
-        cli.run_config(args)
-        return
-    if args.command == "skill":
-        agent_cli.run_skill(args)
-        return
-    if args.command == "receiver":
-        agent_cli.run_receiver(args)
-        return
-    if args.command == "digest":
-        agent_cli.run_digest(args)
-        return
-    if args.command == "coach":
-        agent_cli.run_coach(args)
-        return
-    if args.command == "hint":
-        agent_cli.run_hint(args)
-        return
-    if args.command == "statement":
-        agent_cli.run_statement(args)
-        return
-    if args.command == "code":
-        agent_cli.run_code(args)
-        return
-    store, notebook = core.open_notebook(args.handle)
-    if args.command == "note":
-        add_note(args, core.load_cache()[0].get(args.handle.lower(), {}).get("active"), store, notebook)
-        return
-    tracker = core.offline_tracker(args.handle)
-    hint_store = hints.load_store(core.hints_file())
-    found = notes.attempts(notebook, tracker, args.days, hints=hints.mine(hint_store, args.handle)["hints"])
+def run_notes(args):
+    """`gitgud notes`: the report on the practice notes and postmortems."""
+    notebook, tracker = core.open_notebook(args.handle)[1], core.offline_tracker(args.handle)
+    found = notes.attempts(notebook, tracker, args.days, hints=hints.mine(hints.load_store(core.hints_file()), args.handle)["hints"])
     if args.format == "csv":
         notes.print_csv(found, args.max_break, args.show_details, args.show_topics)
-    else:
-        records = mashup.History(core.data_dir() / "mashups.json").for_handle(args.handle)
-        rated = contest_notes.rated_notes(notebook, tracker, mashup.contest_ends(records, args.handle), args.days)
-        core.show_report(args, lambda terminal: notes.document(found, tracker.now, args.days, args.max_break,
-                                                          args.show_details, args.show_topics, terminal, rated))
+        return
+    records = mashup.History(core.data_dir() / "mashups.json").for_handle(args.handle)
+    rated = contest_notes.rated_notes(notebook, tracker, mashup.contest_ends(records, args.handle), args.days)
+    core.show_report(args, lambda terminal: notes.document(found, tracker.now, args.days, args.max_break,
+                                                           args.show_details, args.show_topics, terminal, rated))
 
 
-def add_note(args, active, store, notebook):
-    """`gitgud note`: add a note to the active problem as the cache has it, asking for the text
-    when none was given."""
+def run_note(args):
+    """`gitgud note`: add a note to the active problem as the cache has it, asking for the text when none was given."""
+    core.open_notebook(args.handle)  # a file that can't be read is said before anybody types a note in vain
+    active = core.load_cache()[0].get(args.handle.lower(), {}).get("active")
     if not active or not active.get("session_id") or not isinstance(active.get("picked_at"), int):
         print("No active problem to take notes on; run `gitgud` to get one.")
         return
@@ -435,8 +416,7 @@ def add_note(args, active, store, notebook):
             training.save_json(core.NOTES_FILE, store)
         artifacts.maybe_auto_snapshot(
             core.data_dir(), args.handle, {"kind": "session", "session_id": active["session_id"], "problem": active},
-            trigger="note", phase="solving", now=core.now_ts(), protected=core.protected_dirs(),
-        )
+            trigger="note", phase="solving", now=core.now_ts(), protected=core.protected_dirs())
 
 
 def run_contest_notes(args):
@@ -474,6 +454,14 @@ def run_contest_notes(args):
               "finish": lambda saved: saved.finish(core.now_ts()),
               "move": lambda saved: saved.move(args.contest_id, *args.moved_to, core.now_ts())}[args.action]
     print(training.update_json_file(core.NOTES_FILE, notes.load_store, lambda store: change(mine(store))))
+
+
+# They only use the local files and never contact Codeforces, except `digest --refresh`, which syncs without changing anything else.
+OFFLINE_COMMANDS = {
+    "config": cli.run_config, "note": run_note, "notes": run_notes, "digest": agent_cli.run_digest, "coach": agent_cli.run_coach,
+    "hint": agent_cli.run_hint, "statement": agent_cli.run_statement, "code": agent_cli.run_code, "skill": agent_cli.run_skill,
+    "receiver": agent_cli.run_receiver,
+}
 
 
 def main(argv=None):

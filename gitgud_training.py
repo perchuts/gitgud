@@ -5,6 +5,11 @@ breaks; how long the user really worked, and how hard the problem felt, are only
 they report with `gitgud done TIME FEEL` (or `gitgud give-up TIME`).
 Problems solved outside gitgud can be added with `gitgud log PROBLEM TIME FEEL` as "logged"
 sessions: they have no time open (nothing was suggested), but feed --smart like any solve.
+
+A session is active until it ends as solved (its first solo AC was synced: never assumed), given_up, replaced (`gitgud skip`,
+which isn't a give-up), already_solved (before it was suggested) or logged. The two times never mix: "time open" always says
+that it includes breaks, and `spent_seconds` is the user's own estimate. gitgud doesn't look for breaks itself: pause / resume
+was tried and dropped, because forgetting to resume made solves look too fast.
 """
 
 import json

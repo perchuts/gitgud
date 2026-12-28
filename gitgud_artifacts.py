@@ -9,8 +9,8 @@ reading it can't reveal what the problem was before the user has solved it.
 Solution files are linked by the user (`gitgud code link`), found by exact name in a configured
 directory, or (for the active problem) taken from a configured default file. Snapshots copy the file
 into content-addressed storage at moments that matter, so that later edits can't change what was
-discussed. A snapshot only claims to belong to a submission when the user gives its ID
-(`submission_association`: "explicit", else "unverified"). Only small, text, non-secret files are
+discussed. A snapshot only names a submission when the user gives its ID (`submission_association`: "user_claimed_unverified",
+else "unassociated"), and `submission_content_verified` is always false: Codeforces' copy was never compared. Only small, text, non-secret files are
 read, and nothing outside the linked file or the configured directory is ever opened.
 """
 

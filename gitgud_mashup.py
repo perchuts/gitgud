@@ -2,6 +2,9 @@
 
 The browser only needs a name, duration and ordered problem codes. Keep the seed, source
 metadata, participants, notes and results on this machine. Creating a record starts no clock.
+
+The browser script (userscripts/gitgud-mashup.user.js) checks the same manifest, so keep both checks in sync. It never logs
+in, shares, submits, registers or picks the start, and its only click that saves something follows the user's own.
 """
 
 import argparse

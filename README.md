@@ -238,15 +238,13 @@ Solved 5/9 · official score 5230 · rank 640
   Rating change  2200 → 2217 (+17)
 ```
 
-`gitgud live --list` ends with your median performance in rated live rounds next to that of your virtual contests on unseen problems, from the saved reports of the last year (at least 3 of each). Agents see the same comparison and can review live rounds apart from virtual ones. Rounds you entered out of competition are listed as unofficial, with a reconstructed score, and stay out of the comparison. Results are re-read for 3 days after a round, since hacks and rating updates can still change them.
+`gitgud live --list` compares your median performance in rated live rounds with that of your virtual contests on unseen problems, over the last year (at least 3 of each). Rounds you entered out of competition stay out of it. Results are read again for 3 days after a round, since hacks and rating updates can still change them.
 
-Performance estimates appear only when scoring validates against official standings and the field has at least 20 rated opponents. Team contests are left out.
-
-What you submit in practice after a contest, on problems you left unsolved, is in the report too, as "After the contest". It never changes the score.
+Performance estimates appear only when scoring validates against official standings and the field has at least 20 rated opponents. Team contests are left out. What you submit later on problems you left unsolved is shown under "After the contest", and never changes the score.
 
 ### Notes during a contest
 
-Write down what you think while you play, on any problem, solved or not. Everything here but the last command works offline and does nothing on Codeforces, where you still start the contest yourself:
+Write down what you think while you play. Everything here but the last command works offline and does nothing on Codeforces, where you still start the contest yourself:
 
 ```bash
 gitgud vc start 2229                          # a little before or after you start it on Codeforces
@@ -282,18 +280,14 @@ The result above doesn't change.
     0:31:00  C1       AC
 ```
 
-`gitgud live start 2302`, `gitgud live note A` and the rest do the same in a live round, apart from your virtual contests.
+`gitgud live start 2302`, `gitgud live note A` and the rest do the same in a live round.
 
-- **`start` and `finish`** say which contest your notes are for, since gitgud can't see what you play until you sync. (It made your mashups, so those need neither.) `finish` is optional, unless you want to `start` another contest, or the same one again, within a day.
-- **Times:** until you sync, they count from `start`; then from the official start, so it doesn't matter if you ran `start` some minutes off. `gitgud vc status` shows both.
-- **The same contest again:** run `finish`, then `start`. Each participation keeps its own notes. The ones that fit none, such as those of a try without submissions, stay in `gitgud vc notes 2229` with their local times, and the report says so.
-- **While upsolving**, now or days later, name the contest: `gitgud vc note 2229 C1 "it was just parity" 70` (or `2229C1`), even if you took no notes during it. (Without the ID, `note` needs an open contest, so that a note on a new one never lands in the last.) Another `start` counts as playing it again.
-- **Wrong contest:** `gitgud vc move 2230 2229` (or `gitgud vc move 2229 live`) files your latest notes on it where they belong.
-- An open contest closes by itself after a day. Notes never change a score, a performance estimate or a pick.
+- **`start`** says which contest your notes are for, since gitgud can't see what you play until you sync. It needn't be exact: once synced, times count from the official start. `finish` is only needed to `start` another contest, or the same one again, within a day.
+- **While upsolving**, even days later, name the contest: `gitgud vc note 2229 C1 "it was just parity" 70`, also if you took no notes during it.
+- **Wrong contest?** `gitgud vc move 2230 2229` (or `gitgud vc move 2229 live`) files your latest notes where they belong.
+- Notes that fit no known participation stay in `gitgud vc notes 2229` with their local times, and the report says so.
 
-**After the contest**, the report has what you did next on the problems you left: these notes, your practice submissions up to the first AC, any hint an agent recorded, and the notes from `gitgud start 2229E` and `gitgud note`.
-
-**Was the idea right?** A rejected submission can be a right idea badly implemented, so gitgud never guesses. Once you know, say it yourself:
+**Was the idea right?** A rejected submission can be a right idea badly implemented, so gitgud never guesses. Say it yourself:
 
 ```bash
 gitgud vc grade 2229                          # lists the notes with their numbers, then asks
@@ -301,11 +295,7 @@ gitgud vc grade 2229 2+ 4+ 5- 7+              # 5 was wrong, the others right ("
 gitgud notes                                  # how often you were right at each confidence
 ```
 
-`gitgud live grade` and `gitgud mashup grade` do the same for live rounds and [mashups](#blind-codeforces-mashups).
-
-`gitgud notes` keeps virtual contests, live rounds, mashups, upsolving and practice apart, so you can compare your judgment with and without the clock. Only ideas with a confidence count, and you can't add one later, so give it when you write the idea down. Grade the failed ones too: leaving them out makes you look better calibrated than you are, so the table also counts the ungraded.
-
-A `*` marks a percentage from fewer than 20 graded ideas. Don't read much into it yet: even if you are really right 80% of the time, 5 ideas show 60% or less one time in four.
+`gitgud live grade` and `gitgud mashup grade` do the same. `gitgud notes` keeps virtual contests, live rounds, mashups, upsolving and practice apart. Only ideas with a confidence count, and you can't add one later. Grade the failed ones too, or you will look better calibrated than you are: the table also counts the ungraded. A `*` marks a percentage from fewer than 20 ideas, too few to trust yet.
 
 ### Progress
 
@@ -333,18 +323,19 @@ Start a new agent session (or run `/skills reload` in Gemini CLI). Then ask natu
 - *"Check my `sol.cpp` for bugs or a counterexample."*
 - *"Look at my last 30 days and check progress on my active coaching objectives."*
 
-What powers it under the hood:
+The agent uses these commands, which you can run too:
 
-- **Spoiler-safe context (`gitgud digest`):** Read-only JSON or Markdown snapshots (`--current`, `--mashup latest-finished --refresh`, `--vc latest`, `--days 30`, `--no-coaching`) that strip ratings, tags, and blind mashup IDs—even from text earlier agents saved.
-- **Persistent coaching memory (`gitgud coach`):** Saves reviews that separate facts from hypotheses, tracks recurring themes across distinct events (`gitgud coach patterns`), and keeps training objectives that only activate once you explicitly agree (`--agree`).
-- **Honest hint & code tracking (`gitgud hint`, `gitgud code`):** Logs hints (`1–5`) separately from confirmed independent solves (`gitgud hint confirm-independent`), and snapshots local solution files while warning if a reused file like `sol.cpp` may belong to a different problem.
-- **Statement capture (`gitgud receiver`, `gitgud statement`):** Install [userscripts/gitgud-statement.user.js](userscripts/gitgud-statement.user.js) in Tampermonkey so agents never guess statements from titles. Run `gitgud receiver install` and paste the one-time code into Tampermonkey to save every problem page you open automatically (localhost socket activation, no always-on server). Prefer manual capture? Press **Alt+G** to copy (`gitgud statement save --clipboard`) or **Alt+Shift+G** to download (`--statement-inbox ~/Downloads`). The script never reads sidebar tags or ratings.
+- **`gitgud digest`:** read-only, spoiler-safe context (`--current`, `--mashup latest-finished --refresh`, `--vc latest`, `--days 30`).
+- **`gitgud coach`:** reviews that keep facts apart from hypotheses, recurring themes (`gitgud coach patterns`), and training objectives that start only once you agree.
+- **`gitgud hint`:** the help you got (levels 1–5), and solves you confirm as independent (`gitgud hint confirm-independent`).
+- **`gitgud code`:** your solution files and snapshots of them, with a warning if a reused file like `sol.cpp` may belong to another problem.
+- **`gitgud statement`, `gitgud receiver`:** problem statements, so that agents never guess them. Install [userscripts/gitgud-statement.user.js](userscripts/gitgud-statement.user.js) in Tampermonkey, run `gitgud receiver install` and paste its code into the Tampermonkey menu once: every problem page you open is then saved on your computer (no server keeps running). By hand, **Alt+G** copies a statement (`gitgud statement save --clipboard`) and **Alt+Shift+G** downloads it (`--statement-inbox ~/Downloads`). The script never reads tags or ratings.
 
-See [skills/gitgud/references/cli-reference.md](skills/gitgud/references/cli-reference.md) for the full agent CLI reference.
+Full reference: [skills/gitgud/references/cli-reference.md](skills/gitgud/references/cli-reference.md).
 
 ### Restricted clients (MCP)
 
-Some clients, like ChatGPT Work, run shell commands where `~/.local/share/gitgud` is read-only and Codeforces is unreachable. For them there is an optional local MCP server, [gitgud_mcp.py](gitgud_mcp.py): it lets the agent refresh and read your practice (mashups, virtual and live contests, single problems, the last weeks), save reviews, record the hints it gives, and propose and evaluate objectives, through the same code, files and IDs as the CLI. It never shows ratings, tags or original problems. Activating or closing an objective and confirming an independent solve stay in the terminal: those are your decisions, and an agent can't agree for you.
+Some clients, like ChatGPT Work, run shell commands where gitgud's files are read-only and Codeforces is unreachable. For them there is an optional local MCP server, [gitgud_mcp.py](gitgud_mcp.py), with the same data and rules as the CLI. It never shows ratings, tags or original problems, and activating or closing an objective and confirming an independent solve stay in the terminal: those are your decisions.
 
 ```bash
 cd ~/gitgud
@@ -356,18 +347,18 @@ codex mcp add gitgud -- ~/gitgud/.venv/bin/python ~/gitgud/gitgud_mcp.py
 claude mcp add --scope user gitgud -- ~/gitgud/.venv/bin/python ~/gitgud/gitgud_mcp.py
 ```
 
-Restart the client and ask in a new conversation: *"Can you review my latest mashup?"* or *"I'm stuck on my current problem, give me a small hint."* The first refresh of a contest also reads the original rounds and can take longer than the 60 seconds Codex waits by default. Asking again works, or add `tool_timeout_sec = 300` under `[mcp_servers.gitgud]` in `~/.codex/config.toml`. Restart the client after updating gitgud, too: until then its tools still read your saved practice, but refuse to refresh or save anything (`restart_required`).
+Restart the client, and again whenever you update gitgud: until then its tools can read your practice but refuse to save anything (`restart_required`). The first refresh of a contest can take longer than the 60 seconds Codex waits by default. Ask again, or add `tool_timeout_sec = 300` under `[mcp_servers.gitgud]` in `~/.codex/config.toml`.
 
 To remove it: `codex mcp remove gitgud`, `claude mcp remove --scope user gitgud`, `rm -r ~/gitgud/.venv`.
 
 <details>
 <summary>Check what a client can do</summary>
 
-MCP gives no permissions of its own: the server has whatever the client that starts it gives it. Register it with `--diagnostics` at the end to also get two probes, `gitgud_test_write` (a temporary folder in each of gitgud's folders) and `gitgud_test_network` (one public Codeforces request), restart and ask:
+The server has only the permissions that the client gives it. Register it with `--diagnostics` at the end to also get two probes, `gitgud_test_write` and `gitgud_test_network`, restart and ask:
 
 > Use only the registered gitgud MCP tools for this check. Call gitgud_ping and gitgud_test_write. Report the configured handle, whether you can access the intended data and cache locations, and whether the disposable lock, write, readback and cleanup succeeded in each. If a tool is unavailable, say which one. Do not run shell commands, contact Codeforces or save a coaching review.
 
-Compare the answer with `python3 gitgud_mcp.py --info`: the handle, paths and each `folder_id` must match (another ID means another folder at the same path), and so must `build`. `restart_required: true` in the client's answer means that its server still runs older code than what is on disk (`disk_build`): restart the client.
+Compare the answer with `python3 gitgud_mcp.py --info`: the handle, the paths, each `folder_id` and `build` must match.
 
 </details>
 

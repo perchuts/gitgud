@@ -3,7 +3,10 @@
 Keep the contest clock, score and submission timeline independent of the practice cache.
 Submissions after the participation ends are kept apart as upsolves: they never change the
 saved result. Reports are built once as gitgud_render documents (terminal or Markdown).
-Only an explicit benchmark reads original-round standings and prior ratings.
+Only the benchmark of a final result reads original-round standings and prior ratings.
+
+The report stays short: no explanations beyond the benchmark's legend (README.md has them), no empty sections, and
+the secondary numbers only with --show-details. An option that changes it also goes in gitgud_mashup.report_help.
 """
 
 import math

@@ -41,6 +41,12 @@ class SkillTests(unittest.TestCase):
         for rel in re.findall(r"\(references/([^)]+\.md)\)", skill_md):
             self.assertTrue((SKILL_DIR / "references" / rel).is_file(), f"missing reference {rel}")
 
+    def test_what_agents_load_stays_short(self):
+        """AGENTS.md is read in every session and SKILL.md in every coaching one. Shorten something instead of raising these."""
+        for path, limit in ((REPO / "AGENTS.md", 10_000), (SKILL_DIR / "SKILL.md", 9_000),
+                            *((path, 11_000) for path in (SKILL_DIR / "references").glob("*.md"))):
+            self.assertLessEqual(len(path.read_bytes()), limit, f"{path.name} is too long")
+
     def test_all_documented_cli_commands_in_skill_parse_validly(self):
         """Extract `gitgud ...` command examples from SKILL.md and references/*.md and verify
         each parses cleanly via gitgud.parse_args() without errors."""

@@ -1,24 +1,16 @@
-"""Unified structured context builder (`gitgud digest`) for human review and external AI agents.
+"""The context of `gitgud digest`, for AI agents and for reading: one plain dict per scope (`schema_version: 1`), from which JSON,
+Markdown and terminal output are all made.
 
-All context assembly returns a plain, schema-versioned Python dict (`schema_version: 1`) decoupled
-from argparse and terminal I/O so both `--format json` and `--format markdown|terminal` (via
-gitgud_render) are built from the exact same structured data, and any future adapter can call
-`build_digest(...)` directly.
-
-Invariants enforced here:
-- Strictly read-only: never picks a new problem, never closes an active session, never mutates
-  training results.
-- Strict spoiler protection across EVERY nested object (including URLs, filenames, statements,
-  hints, submissions, and benchmark rows): ratings, solve counts and tags stay hidden unless
-  `show_details` / `show_topics` are set; unsolved/in-progress blind mashup letters never leak
-  their original problem code, title, URL, rating, tags, or benchmark statistics.
-- Coaching memory can be left out (`include_coaching=False`, `--no-coaching`), so that an agent can assess the
-  practice before reading what earlier ones made of it. `coaching` is then None (left out, not empty); the
-  user's own notes, postmortems and recorded hints are evidence and stay.
-- Explicit data freshness: distinguishes `cached` vs `refreshed`, reports cache ages, stale
-  warnings, and unavailable components with recovery hints.
-- Reliable mashup state resolution: distinguishes `latest-generated`, `latest-started`,
-  `latest-finished`, and `upsolving` explicitly.
+What has to stay true:
+- It is read-only, even with --refresh: it never picks a problem, closes a session or changes a result.
+- No spoilers in any nested object (URLs, file names, statements, hints, benchmark rows, what other agents wrote): ratings, solve
+  counts and tags need show_details / show_topics, and which problem an open mashup letter is needs show_details after the end.
+  That a problem is such a letter is a spoiler, too.
+- `coaching` is None when it was left out (`--no-coaching`), so that an agent can assess the practice before reading what earlier
+  ones made of it. A new field with an agent's conclusions must respect that; the user's notes, postmortems and recorded hints are
+  evidence and stay.
+- It exports events and times, never conclusions such as "idea found at", and says what is old or missing and how to get it
+  (`freshness`). Unknown is null, never an empty list.
 """
 
 import re

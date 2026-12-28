@@ -4,7 +4,10 @@ A virtual contest isn't in the official standings, so its score is reconstructed
 is: its report takes the official score, rank and rating change, and reconstructs only what was entered out of
 competition. The two are separate categories (`KINDS`), with their own command, saved reports and digest scope,
 because a live round has stakes that a virtual one lacks. Their performances come from the same model, so
-live_vs_virtual can compare them.
+live_vs_virtual can compare them. That is a gap, not a diagnosis: no output calls it anxiety.
+
+A performance is shown only when it can be trusted: a solo, finished participation with nothing pending, scoring that
+reproduces the official results and at least 20 rated opponents. Otherwise the report says why there is none.
 """
 
 import json
@@ -317,6 +320,7 @@ def report_document(report, baseline, show_topics=False, show_details=False, ter
             facts.append(("Rating change", rating_label(live_fields(report))))
         if baseline.get("current_rating") is not None:
             facts.append(("Current rating", str(baseline["current_rating"])))
+        # A live round is among the rated rounds: comparing it with a level that includes itself would hide the difference.
         recent = [p["rating"] for p in baseline.get("recent_performances", [])
                   if p["bound"] == "~" and not (live and p.get("contestId") == report["contestId"])]
         if recent:

@@ -1,110 +1,45 @@
 # gitgud CLI Reference for Agents
 
-Run `gitgud <command> --help` if a flag is unclear. All commands below assume `--handle` is configured in `~/.config/gitgud/config` (otherwise pass `--handle HANDLE`).
+`gitgud <command> --help` has every flag. The handle comes from the user's config. Exit codes and streams: SKILL.md, section 1.
 
-## Exit Codes & Streams
+## `gitgud digest`: read the training data
 
-- `stdout`: structured output (`--format json`, `--format markdown`, or terminal text).
-- `stderr`: `[gitgud] ...` progress lines (suppress with `--no-progress`) and error messages.
-- Exit codes:
-  - `0`: success
-  - `1`: unexpected runtime or corrupted durable file error
-  - `2`: invalid CLI arguments, schema validation error, agreement-gate refusal, or skill conflict
-  - `3`: target not found or local data unavailable (no active problem, unknown ID, no cached statement/code)
-  - `4`: Codeforces API or network failure while syncing submissions (a mashup that can't be synced is reported in `freshness.unavailable` instead, with exit `0` if there are saved results)
-
-## Structured Context (`gitgud digest`)
-
-`gitgud digest` is read-only and never picks problems or closes sessions.
+Read-only: it never picks a problem or closes a session. Add `--no-coaching` for a first look without earlier reviews, `--refresh` to sync first, `--include-statement` and `--include-code` where the reasoning matters.
 
 ```bash
-# Compact longitudinal overview (last 30 days, cached)
 gitgud digest --days 30 --format json
-
-# The same without earlier coaching reviews and objectives, for a first look of your own (any scope and format)
-gitgud digest --days 30 --no-coaching --format json
-
-# Active individual problem with statement & code
 gitgud digest --current --include-statement --include-code --format json
-
-# Freshly finished mashup (always pass --refresh if the user just finished it)
 gitgud digest --mashup latest-finished --refresh --format json
-
-# Single mashup letter during contest or upsolving
-gitgud digest --mashup upsolving --problem D --refresh --include-statement --include-code --format json
-
-# Specific mashup, session, problem, virtual contest or live round
-gitgud digest --mashup a1b2c3d4e5f60708 --format json
+gitgud digest --mashup upsolving --problem D --format json
 gitgud digest --session 1234567890ab --format json
-gitgud digest --problem 1817C --include-statement --include-code --format json
+gitgud digest --problem 1817C --format json
 gitgud digest --vc 1975 --format json
-# the newest live round, with its results read again
 gitgud digest --live latest --refresh --format json
 ```
 
-### Mashup Selectors
-`gitgud digest` distinguishes four states explicitly (also listed under `mashups.pointers` in the overview digest):
-- `latest` / `latest-generated`: newest created mashup record (may not be started yet).
-- `latest-started`: newest mashup with a synced participation start.
-- `latest-finished`: newest mashup with a finished report.
-- `upsolving` / `latest-upsolving`: newest finished mashup with open letters or post-contest upsolve activity.
-- `<LOCAL_ID>` (full or >=6-char unique prefix) or `gym:<CONTEST_ID>`.
+`--mashup` takes `latest` (or `latest-generated`: the newest one, maybe not started), `latest-started`, `latest-finished`, `upsolving` (the newest finished one with open letters or later work), a local ID (or its first 6 characters or more) or `gym:CONTEST_ID`.
 
 ### Fields worth knowing
-- `mashups.pointers` (overview and `--mashup`): the local IDs of the latest generated, started and finished mashups, to notice a newer one than the one shown.
-- `freshness.submissions_last_checked`: when gitgud last synced; `newest_submission_at`: when the user last submitted.
-- `virtual_contest` / `live_contest`: `contest_timeline` has the user's notes (`type: "note"`: `text`, `confidence` or `null`, `phase` `before` or `during`, `number`), submissions (`type: "submission"`) and recorded hints (`type: "hint"`, with a `phase` of their own) by `elapsed_seconds`; `problems` has a `note_count` each. `notes` holds gitgud's own remarks, not the user's.
-  - `upsolve_timeline` has what came after, by `since_end_seconds`: later notes, hints, and practice submissions on problems left unsolved, up to the first AC. `problems[].upsolve` sums those submissions up (`null` without any; `solved_at` is `null` until there is an AC). `problems[].status` and `attempts` are always about the contest itself. A note with a `session_id` was taken in a practice session.
-  - `correct` is the user's own judgment of the idea (`gitgud vc grade`, `gitgud mashup grade`), not a verdict: `true`, `false`, or `null` when they haven't graded it, which says nothing about the idea.
-  - `note_timing.source` is `official` (times count from the Codeforces start) or `local` (from when the user ran `gitgud vc start CONTEST_ID`, because no participation is synced: `phase` is `null`).
-  - `unassigned_notes` are on the same contest but fit no known participation. Don't merge them into this one.
-  - Notes without a saved report still give a digest: score, timing and `prior_exposure` are `null` (unknown, not "none"), and `freshness.unavailable` has `contest_report`.
-  - `contest_report:ID` in `freshness.unavailable`: there are later notes, or a later participation, than what is shown. Don't review the older one as the latest: refresh, or tell the user.
-- `mashup`: the notes in `contest_timeline` and `upsolve_timeline` have the same `number`, `confidence` and `correct`.
-- `contest_calibration` (overview): the ideas graded on contests by confidence `bucket`, apart for `virtual`, `live`, `mashup` and `upsolving` (after the end); each only if it has ideas with a confidence. `practice.confidence_calibration` has those of practice. Read `ungraded` first: failed ideas are the easiest to leave ungraded. Then `graded`: an `accuracy` from fewer than 20 says little yet.
-- `smart_topics` is `null` without `--show-topics`, and `coaching` is `null` with `--no-coaching` (left out, not empty).
-- `revised_by` (every listed review): IDs of later reviews that revise it.
-- `recurring_patterns` / `patterns`: `reviews` counts discussion, `events` distinct training events, and `hypotheses` has each claim with its `id`, `status` and evidence (`supporting`, `contradicting`, `inconclusive`, `unclassified`). See [coaching.md](coaching.md), section 3. `gitgud coach` shows the first 3 hypotheses of a theme, out of `hypothesis_count`.
-- `objective.progress.is_due` is `true`, `false` or `null` (unknown: the practice log was cleared after the objective began, `evidence_incomplete: true`). `coach` lists them in `due_objective_ids` and `due_unknown_objective_ids`.
 
-## Notes During a Contest (`gitgud vc`, `gitgud live`)
+- `freshness`: `submissions_last_checked` is the last sync, `newest_submission_at` the user's last submission. In `unavailable`, `mashup_sync:ID` or `contest_sync:ID` means that saved results are shown, and `contest_report:ID` that there are later notes or a later participation than what is shown: refresh or tell the user, and don't review the older one as the latest.
+- `mashups.pointers`: the IDs of the latest generated, started and finished mashups.
+- `contest_timeline`, by `elapsed_seconds`: the user's notes (`text`, `confidence`, `correct`, `number`), submissions and recorded hints. `upsolve_timeline`, by `since_end_seconds`: the same after the end, up to the first AC of each problem left unsolved.
+- `problems[].status` and `attempts` are about the contest itself; `problems[].upsolve` is the later work (`null` without any).
+- `notes` of a virtual or live contest are gitgud's own remarks, not the user's.
+- `correct`: the user's own judgment of an idea, not a verdict. `null` means that they haven't graded it.
+- `note_timing.source`: `official`, or `local` when no participation is synced. `unassigned_notes` fit no known participation: don't merge them into this one.
+- `prior_exposure`: problems seen before. `null` is unknown, not "none".
+- `contest_calibration` and `practice.confidence_calibration`: ideas by confidence. Read `ungraded` first, since failed ideas are the easiest to leave out; fewer than 20 `graded` says little yet.
+- `smart_topics` is `null` without `--show-topics`, and `coaching` with `--no-coaching`: left out, not empty.
+- `objective.progress.is_due`: `true`, `false`, or `null` when part of the practice log is gone.
+- `recurring_patterns`: [coaching.md](coaching.md), section 3.
 
-The user takes them while playing. They are the user's own words: read them with `gitgud digest`, and suggest the commands instead of writing notes for them. All but the last work offline; none does anything on Codeforces.
+## `gitgud coach`: coaching memory
 
 ```bash
-gitgud vc start 1975
-gitgud vc note B "exchange argument works" 80
-gitgud vc status
-gitgud vc notes
-gitgud vc notes 1975 B
-gitgud vc finish
-gitgud vc 1975
-```
-
-`gitgud live start 1984`, `gitgud live note A "..." 90` and the rest do the same for a live round. `start` exits `2` while another contest is open, and `note` exits `3` when none is. In a mashup it is `gitgud mashup note B "..."`, without `start` or `finish`: on the latest one, or on the one named by its Gym contest ID (`gitgud mashup note 555001 B "..."`) or `--id`. If the contest or the kind was a mistake, `gitgud vc move 1975 1984` or `gitgud vc move 1975 live` corrects it: only after the user confirms it.
-
-Afterwards, also offline:
-
-```bash
-# a note while upsolving, even days later: it names the contest and needs no start, which would count as playing it again
-gitgud vc note 1975 E "it was parity" 70
-# which ideas were correct, by the numbers of `gitgud vc notes`; without grades it lists the notes and asks
-gitgud vc grade 1975 3+ 4-
-# the same in a mashup: the latest one with notes, or the one named by its Gym contest ID or --id
-gitgud mashup grade 2+ 5-
-```
-
-Only the user knows whether an idea was correct. Suggest `grade`, or run it with the grades they told you; never grade from a verdict or from your own reading of the note.
-
-## Persistent Coaching Memory (`gitgud coach`)
-
-```bash
-# Inspect coaching state
 gitgud coach --format json
-gitgud coach history --days 60 --format json
-gitgud coach history --theme greedy --format json
 gitgud coach history --mashup a1b2c3d4e5f60708 --format json
-gitgud coach objectives --active --format json
+gitgud coach history --theme greedy --days 60 --format json
 gitgud coach objectives --due --format json
 gitgud coach objectives --all --format json
 gitgud coach objective sessions obj_1234567890ab --format json
@@ -112,47 +47,15 @@ gitgud coach patterns --format json
 gitgud coach show rev_1234567890ab --format json
 ```
 
-### Structured Writes via `--json-stdin`
-
-Prefer `--json-stdin` for multiline text, LaTeX, or nested facts/interpretations:
+Save with `--json-stdin`. A review:
 
 ```bash
 gitgud coach review add --json-stdin --format json <<'EOF'
 {
-  "scope": {"kind": "mashup", "mashup_id": "a1b2c3d4e5f60708", "label": "Mashup a1b2c3d4"},
-  "summary": "Lost 28m debugging B after coding an unverified greedy transition.",
-  "refs": [{"kind": "mashup", "id": "a1b2c3d4e5f60708", "label": "trio 2/3"}],
-  "facts": [
-    {"text": "B had 2 WAs before AC (23m from first submission to AC).", "evidence": "timeline"}
-  ],
-  "interpretations": [
-    {
-      "text": "Committed to coding before testing small n<=5 counterexamples.",
-      "kind": "pattern",
-      "confidence": "medium",
-      "tags": ["greedy-verification", "pre-submit-testing"]
-    }
-  ],
-  "recommendations": ["Write a 10-line brute force before submitting any non-proved greedy in B/C."],
-  "source": {"agent": "claude", "model": "opus"},
-  "idempotency_key": "review-mashup-a1b2c3d4-v1"
-}
-EOF
-```
-
-Optional fields of an interpretation, to say what new evidence means for an earlier one (its ID is the review's plus its position, `rev_1234567890ab#1`; `coach patterns` lists them):
-
-- `hypothesis`: the ID of the earlier interpretation. An unknown one exits `3`.
-- `supporting_refs`, `contradicting_refs`, `inconclusive_refs`: lists of `{"kind", "id"}`, with kind `mashup`, `session`, `vc` or `live` for the training event.
-- `status`: `open`, `refuted` or `outdated`. The last two need `hypothesis` (else exit `2`).
-
-```bash
-# A later mashup contradicts an earlier hypothesis, which is kept but no longer open
-gitgud coach review add --json-stdin --format json <<'EOF'
-{
-  "scope": {"kind": "mashup", "mashup_id": "0f1e2d3c4b5a6978"},
+  "scope": {"kind": "mashup", "mashup_id": "0f1e2d3c4b5a6978", "label": "trio 3/3"},
   "summary": "Tested both B/C conjectures on small cases before coding; no rejections.",
-  "facts": ["Brute force noted before the first submission on B and on C (2 of 2 opportunities)."],
+  "refs": [{"kind": "mashup", "id": "0f1e2d3c4b5a6978", "label": "trio 3/3"}],
+  "facts": [{"text": "Brute force noted before the first submission on B and on C (2 of 2 opportunities).", "evidence": "timeline"}],
   "interpretations": [
     {
       "text": "Third mashup in a row with conjectures tested first: the habit has changed.",
@@ -164,19 +67,23 @@ gitgud coach review add --json-stdin --format json <<'EOF'
       "status": "outdated"
     }
   ],
+  "recommendations": ["Keep the 5-minute brute force before unproved greedies."],
+  "source": {"agent": "claude", "model": "opus"},
   "idempotency_key": "review-mashup-0f1e2d3c-v1"
 }
 EOF
 ```
 
-`"revises": "rev_..."` at the top level of a review corrects a whole earlier review of the same evidence.
+- `scope.kind`: `mashup`, `vc`, `live`, `session`, `problem`, `period` or `general`. `kind` of an interpretation: `strength`, `weakness`, `pattern` or `hypothesis`.
+- Only to say what this event means for an earlier interpretation: `hypothesis` (its ID: the review's and its position), `supporting_refs`, `contradicting_refs` or `inconclusive_refs`, and `status` (`open`, `refuted`, `outdated`).
+- `"revises": "rev_..."` at the top level corrects a whole earlier review of the same evidence.
+
+An objective, from the proposal to its evaluation:
 
 ```bash
-# Propose an objective (stays status=proposed until user agrees)
 gitgud coach objective add --json-stdin --format json <<'EOF'
 {
   "title": "Verify greedy conjectures on small n before coding",
-  "description": "High-confidence unproved greedies cost repeated WAs in recent mashups.",
   "intervention": "Before implementing a greedy in B/C, test n<=5 against brute force or write a 2-line exchange proof.",
   "success_criteria": "Zero WAs caused by false greedy assumptions across the next 3 mashups.",
   "horizon": {"kind": "mashups", "target_count": 3},
@@ -184,17 +91,15 @@ gitgud coach objective add --json-stdin --format json <<'EOF'
 }
 EOF
 
-# Activate ONLY after explicit user agreement
+# only after the user explicitly agreed
 gitgud coach objective update obj_1234567890ab --status active --agree --reason "User agreed" --format json
 
-# Append an evaluation (verdicts: improving, mixed, no_change, regressed, inconclusive, achieved)
 gitgud coach objective evaluate obj_1234567890ab --json-stdin --format json <<'EOF'
 {
   "verdict": "improving",
-  "summary": "Zero greedy WAs in 3 subsequent mashups; brute force caught one bad claim on B.",
+  "summary": "Zero greedy WAs in 3 mashups; brute force caught one bad claim on B.",
   "facts": ["0 greedy WAs across 3 mashups"],
-  "interpretation": "Pre-coding check prevented wasted implementation time.",
-  "mashup_refs": ["m1", "m2", "m3"],
+  "mashup_refs": ["a1b2c3d4e5f60708"],
   "new_status": "completed",
   "conclusion": "Habit internalized; retire objective.",
   "idempotency_key": "eval-obj-123-m3"
@@ -202,46 +107,58 @@ gitgud coach objective evaluate obj_1234567890ab --json-stdin --format json <<'E
 EOF
 ```
 
-## Hint Tracking (`gitgud hint`)
+`horizon.kind` is `mashups` or `sessions` (with `target_count`) or `days` (with `target_days`).
 
-Levels: `1` Socratic nudge, `2` directional hint, `3` structural observation, `4` key insight / partial solution, `5` full solution / editorial.
-Categories: `conceptual`, `debugging`, `counterexample`, `implementation`, `proof`, `editorial`.
-Phases: `solving`, `upsolve`, `post_solve`.
+## `gitgud hint`: help given
+
+How to choose the level, type and phase: [hints-and-debugging.md](hints-and-debugging.md).
 
 ```bash
-gitgud hint record --level 1 --type conceptual --text "Check what happens when two equal elements are adjacent." --idempotency-key h-s1-1 --format json
-gitgud hint record --mashup latest-finished --problem D --phase upsolve --level 2 --type counterexample --text "Fails on n=3, a=[2,2,1]." --format json
+gitgud hint record --mashup latest-finished --problem D --phase upsolve --level 2 --type counterexample --text "Fails on n=3, a=[2,2,1]." --idempotency-key h-D-1 --format json
 gitgud hint list --format json
 gitgud hint evaluate h_1234567890ab --helpful --format json
 gitgud hint confirm-independent --session 1234567890ab --format json
 ```
 
-`--problem 1817C` means the user's session on that problem when there is one. `confirm-independent` exits `2` when the target has no synced AC or has a solving-phase hint. Omit `--phase` to let gitgud infer it from the synced submissions.
+Without a target, it is the active problem. `--problem 1817C` means the user's session on it, if there is one.
 
-## Statements & Source Code (`gitgud statement`, `gitgud code`)
+## `gitgud vc`, `gitgud live`, `gitgud mashup`: the user's notes on contests
+
+They are the user's own words: suggest these commands, don't write notes for them. All work offline. `gitgud live` takes the same ones.
 
 ```bash
-gitgud statement show --format json
-gitgud statement show --mashup latest-finished --problem D --format json
-gitgud statement import ~/Downloads --format json
-gitgud statement list --format json
-# Does the browser save opened problems by itself?
-gitgud receiver status --format json
+gitgud vc start 1975
+gitgud vc note B "exchange argument works" 80
+gitgud vc notes
+gitgud vc finish
+# while upsolving, even days later: name the contest; another start would count as playing it again
+gitgud vc note 1975 E "it was parity" 70
+# which ideas were correct, by the numbers of `gitgud vc notes 1975`
+gitgud vc grade 1975 3+ 4-
+# in a mashup, without start or finish
+gitgud mashup note B "trying greedy" 60
+gitgud mashup grade 2+ 5-
+```
 
+Only run `grade` with the grades the user told you, and `gitgud vc move 1975 1984` (or `gitgud vc move 1975 live`), which corrects a wrong contest, only once they confirm it.
+
+## `gitgud statement`, `gitgud code`: statements and solution files
+
+```bash
+gitgud statement show --mashup latest-finished --problem D --format json
+gitgud statement save --stdin --problem 1817C --format json
+gitgud statement save --clipboard --format json
+gitgud statement import ~/Downloads --format json
 gitgud code link ~/cp/1817C.cpp --format json
 gitgud code snapshot --label rejected --submission-id 299001122 --format json
 gitgud code show --format json
-gitgud code list --format json
 ```
 
-`statement import` reports `skipped` captures: older or less complete than the saved one.
+## When something is missing
 
-`gitgud receiver` lets the userscript save every problem the user opens, without a key press. Setting it up is the user's choice, and `install` prints a secret code: suggest that they run `gitgud receiver install` in their own terminal instead of running it for them, and never ask for the code.
-
-## Recovery Checklist When Data Is Missing
-
-1. **Stale results / missing recent contest:** rerun with `--refresh`.
-2. **Unattached mashup:** check `gitgud mashup status --refresh` or ask user for Gym ID (`gitgud mashup attach CONTEST_ID`).
-3. **Missing statement (exit 3):** if `gitgud receiver status` says it works, ask the user to open the problem in the browser and read again. Otherwise run `gitgud statement import` if `--statement-inbox` is set, or ask the user to paste it (store it with `gitgud statement save --stdin`), or to press `Alt+G` on the problem page if they use the userscript and then run `gitgud statement save --clipboard`.
-4. **Missing code (exit 3):** ask which file holds the solution (`gitgud code link FILE`); if `current.may_belong_to_another_problem` is true, read `snapshots` instead of `current`.
-5. **Exit 4 (API/network/auth):** report the exact error and offer to continue on cached data (`--offline`).
+- **A recent contest or solve:** `--refresh`.
+- **A mashup that isn't attached:** `gitgud mashup status --refresh`, or ask for its Gym ID (`gitgud mashup attach CONTEST_ID`).
+- **A statement:** run `gitgud receiver status`. If it works, statements save themselves: ask the user to open the problem (or the contest's page with all of them) in the browser, and read again. Otherwise try `gitgud statement import` if they have an inbox configured, or ask them to paste it or to press `Alt+G` on the page if they use the userscript. Run `gitgud statement save --clipboard` only once they say that they copied it: it saves whatever is there.
+- **The receiver isn't set up:** that is the user's choice. `gitgud receiver install` prints a secret code, so suggest that they run it in their own terminal, and never ask for the code.
+- **Code:** ask which file has the solution (`gitgud code link FILE`). If `current.may_belong_to_another_problem` is true, read `snapshots` instead.
+- **Exit `4`:** report the exact error and offer to go on with saved data (`--offline`).

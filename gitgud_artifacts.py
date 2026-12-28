@@ -24,7 +24,7 @@ from uuid import uuid4
 
 from gitgud_hints import parse_target, target_key
 from gitgud_render import code, fields, heading, items, para, table, title
-from gitgud_training import (GitgudError, NotFoundError, ValidationError, date_label, file_lock, save_json,
+from gitgud_training import (GitgudError, NotFoundError, ValidationError, date_label, file_lock, load_handles, save_json,
                              update_json_file)
 
 STATEMENT_FORMAT = 1
@@ -310,17 +310,7 @@ def code_path(data_dir):
 
 
 def load_code_store(path):
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        return {"version": CODE_FORMAT, "handles": {}}
-    except (OSError, ValueError) as error:
-        raise GitgudError(f"can't read your code records in {path} ({error}); "
-                          "fix or move that file (gitgud won't overwrite it)") from error
-    if not isinstance(data, dict) or data.get("version") != CODE_FORMAT or not isinstance(data.get("handles"), dict):
-        raise GitgudError(f"{path} isn't code data this gitgud understands; fix or move that file")
-    return data
+    return load_handles(path, "code records", CODE_FORMAT)
 
 
 def mine(store, handle):

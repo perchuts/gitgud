@@ -14,14 +14,12 @@ Solves from before tracking began stay "unknown": a missing record can't prove t
 independent, so `tracking_since` (the first record, or `gitgud hint track`) is the line between eras.
 """
 
-import json
 import secrets
 import statistics
 
 from gitgud_coach import choice, key_field, normalized, source_field, text_field
 from gitgud_render import fields, heading, table, title
-from gitgud_training import (GitgudError, NotFoundError, ValidationError, date_label, duration_label,
-                             update_json_file)
+from gitgud_training import NotFoundError, ValidationError, date_label, duration_label, load_handles, update_json_file
 
 STORE_VERSION = 1
 HINT_LEVELS = {1: "Socratic question or very subtle nudge", 2: "directional hint or relevant observation",
@@ -36,19 +34,7 @@ HINT_MARKS = {"+": "helpful", "-": "unhelpful", "!": "too_revealing", "?": None}
 
 
 def load_store(path):
-    """{"version", "handles"}; empty only if the file doesn't exist. Unreadable data raises."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        return {"version": STORE_VERSION, "handles": {}}
-    except (OSError, ValueError) as error:
-        raise GitgudError(f"can't read your hint records in {path} ({error}); "
-                          "fix or move that file (gitgud won't overwrite it)") from error
-    if not isinstance(data, dict) or data.get("version") != STORE_VERSION or not isinstance(data.get("handles"), dict):
-        raise GitgudError(f"{path} isn't hint data this gitgud understands (expected version {STORE_VERSION}); "
-                          "fix or move that file (gitgud won't overwrite it)")
-    return data
+    return load_handles(path, "hint records", STORE_VERSION)
 
 
 def mine(store, handle):

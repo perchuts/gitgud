@@ -372,8 +372,10 @@ class ReviewTests(ReviewCase):
                  self.use("gitgud_coach_history", mashup_id=self.done), self.use("gitgud_coach_history", review_id=added["review"]["id"]),
                  self.fails("not_available_locally", "gitgud_digest", letter="Z")]
         for answer in shown:
+            # Random IDs, hashes and times can contain a rating by chance.
+            words = re.sub(r"_[0-9a-f]{12}\b|\b[0-9a-f]{64}\b|\b[0-9]{10}\b", "", json.dumps(answer))
             for spoiler in SPOILERS:
-                self.assertNotIn(spoiler, json.dumps(answer))
+                self.assertNotIn(spoiler, words)
         letter = shown[5]["mashup"]["problems"]["B"]
         self.assertEqual(letter["statement"]["statement_markdown"], "Given a tree.")
         self.assertEqual((letter["code"]["current"]["file"], letter["code"]["current"]["text"]), ("B.cpp", "int main() {}\n"))

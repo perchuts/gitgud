@@ -130,6 +130,23 @@ def update_json_file(path, load, mutate):
         return result
 
 
+def load_handles(path, what, version=1):
+    """A durable store of records per handle ({"version", "handles"}); empty only if the file doesn't exist. An unreadable or unknown
+    file raises: starting over would overwrite what can't be rebuilt. `what` it holds is for the message."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {"version": version, "handles": {}}
+    except (OSError, ValueError) as error:
+        raise GitgudError(f"can't read your {what} in {path} ({error}); "
+                          "fix or move that file (gitgud won't overwrite it)") from error
+    if not isinstance(data, dict) or data.get("version") != version or not isinstance(data.get("handles"), dict):
+        raise GitgudError(f"{path} doesn't have {what} this gitgud understands (expected version {version}); "
+                          "fix or move that file (gitgud won't overwrite it)")
+    return data
+
+
 MISSING = object()  # a key one side of merge_changes doesn't have
 
 

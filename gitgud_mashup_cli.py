@@ -204,36 +204,42 @@ def run_mashup(args, history):
     elif action == "resubmit":
         resubmit(args, history, record, sync_mashup_report(args, history, record)[0])
     else:
-        report, fetched = sync_mashup_report(args, history, record)
-        # A run that already contacted Codeforces also looks for public upsolves of open letters.
-        tracker = mashup_practice(args, history, lambda tracker: fetched and report["finished"]
-                                  and mashup_report.open_letters(record, report, tracker))
-        later = mashup_report.upsolves(record, report, tracker)
-        notebook = core.open_notebook(handle)[1]
-        hint_store = hints.load_store(core.hints_file())
-        shown = digest.SpoilerFilter([record], handle.lower(), tracker, None, args.show_details)
-        mashup_hints = [shown.hint(h) for h in hints.find_hints(hint_store, handle, mashup_id=manifest["id"])]
-        final = report["finished"] and not report["pending"]
-        data = virtual.ContestData(os.path.dirname(core.USER_CACHE), saved_only if args.offline else core.get_json,
-                                   not args.no_progress)
+        report_mashup(args, history, record)
 
-        def build(terminal):
-            comparison = ()
-            if final and args.benchmark is not False:
-                comparison = mashup_report.benchmark(manifest, report, handle, args.benchmark_range, data,
-                                                     args.show_details, terminal, render.bar_style(args.bar_color),
-                                                     required=bool(args.benchmark),
-                                                     hidden=() if args.show_details
-                                                     else mashup_report.open_letters(record, report, tracker))
-                if not comparison:
-                    core.progress("no data from the original rounds, so there is no comparison", not args.no_progress)
-            return mashup_report.document(record, report, notebook.mashup_notes(manifest["id"]), later,
-                                          args.show_details, args.show_topics, terminal, comparison,
-                                          hints=mashup_hints)
 
-        core.show_report(args, build)
-        if args.benchmark and not final:
-            raise RuntimeError("benchmarking is available once the contest finishes (or every problem is solved) and judging ends")
+def report_mashup(args, history, record):
+    """`gitgud mashup report`: the result, compared with the original rounds once it is final."""
+    manifest, handle = record["manifest"], args.handle.lower()
+    report, fetched = sync_mashup_report(args, history, record)
+    # A run that already contacted Codeforces also looks for public upsolves of open letters.
+    tracker = mashup_practice(args, history, lambda tracker: fetched and report["finished"]
+                              and mashup_report.open_letters(record, report, tracker))
+    later = mashup_report.upsolves(record, report, tracker)
+    notebook = core.open_notebook(handle)[1]
+    hint_store = hints.load_store(core.hints_file())
+    shown = digest.SpoilerFilter([record], handle.lower(), tracker, None, args.show_details)
+    mashup_hints = [shown.hint(h) for h in hints.find_hints(hint_store, handle, mashup_id=manifest["id"])]
+    final = report["finished"] and not report["pending"]
+    data = virtual.ContestData(os.path.dirname(core.USER_CACHE), saved_only if args.offline else core.get_json,
+                               not args.no_progress)
+
+    def build(terminal):
+        comparison = ()
+        if final and args.benchmark is not False:
+            comparison = mashup_report.benchmark(manifest, report, handle, args.benchmark_range, data,
+                                                 args.show_details, terminal, render.bar_style(args.bar_color),
+                                                 required=bool(args.benchmark),
+                                                 hidden=() if args.show_details
+                                                 else mashup_report.open_letters(record, report, tracker))
+            if not comparison:
+                core.progress("no data from the original rounds, so there is no comparison", not args.no_progress)
+        return mashup_report.document(record, report, notebook.mashup_notes(manifest["id"]), later,
+                                      args.show_details, args.show_topics, terminal, comparison,
+                                      hints=mashup_hints)
+
+    core.show_report(args, build)
+    if args.benchmark and not final:
+        raise RuntimeError("benchmarking is available once the contest finishes (or every problem is solved) and judging ends")
 
 
 def grade_mashup(args, history, record):

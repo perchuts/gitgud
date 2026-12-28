@@ -29,7 +29,7 @@ import secrets
 from collections import defaultdict
 
 from gitgud_render import Span, fields, heading, items, para, table, title
-from gitgud_training import DAY, MIN_ID_PREFIX, GitgudError, NotFoundError, ValidationError, date_label, update_json_file
+from gitgud_training import DAY, MIN_ID_PREFIX, NotFoundError, ValidationError, date_label, load_handles, update_json_file
 
 STORE_VERSION = 1
 REVIEW_SCOPES = ("problem", "session", "mashup", "vc", "live", "period", "general")
@@ -53,21 +53,7 @@ SUMMARY_HYPOTHESES = 3          # per theme there; `gitgud coach patterns` lists
 # --- Storage -------------------------------------------------------------------
 
 def load_store(path):
-    """The whole file ({"version", "handles"}); an empty store only if the file doesn't exist. An
-    unreadable or unknown file raises: starting over would overwrite what can't be rebuilt."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        return {"version": STORE_VERSION, "handles": {}}
-    except (OSError, ValueError) as error:
-        raise GitgudError(f"can't read your coaching data in {path} ({error}); "
-                          "fix or move that file (gitgud won't overwrite it)") from error
-    if (not isinstance(data, dict) or data.get("version") != STORE_VERSION
-            or not isinstance(data.get("handles"), dict)):
-        raise GitgudError(f"{path} isn't coaching data this gitgud understands (expected version {STORE_VERSION}); "
-                          "fix or move that file (gitgud won't overwrite it)")
-    return data
+    return load_handles(path, "coaching data", STORE_VERSION)
 
 
 def mine(store, handle):

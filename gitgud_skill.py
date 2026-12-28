@@ -167,13 +167,16 @@ def inspect_target(dest, source, expected_hash):
                       "then pass --force to discard them"}
 
 
-def copy_skill(source, dest, expected_hash):
-    dest = Path(dest)
+def clear(dest):
     if dest.is_symlink() or dest.is_file():
         dest.unlink()
     elif dest.exists():
         shutil.rmtree(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
+
+
+def copy_skill(source, dest, expected_hash):
+    clear(dest)
     shutil.copytree(source, dest)
     (dest / META_FILE).write_text(json.dumps({
         "skill": SKILL_NAME, "source": str(Path(source).resolve()), "tree_sha256": expected_hash
@@ -221,55 +224,38 @@ def install(targets=None, custom_dir=None, copy=False, force=False, source=None,
     results = []
     conflicts = []
     for name, dest, clients, reload_note in resolved:
+        about = {"clients": clients, "reload": reload_note}
         current = inspect_target(dest, src, expected_hash)
-        if current["status"] in ("conflict", "copied_modified") and (not force or current.get("protected")):
+        now, protected = current["status"], current.get("protected")
+        if now in ("conflict", "copied_modified") and (not force or protected):
             conflicts.append(f"{name} ({dest}): {current.get('reason', 'conflict')}")
-            results.append({"target": name, "path": str(dest), "action": "conflict",
-                            "clients": clients, "reload": reload_note, **current})
+            results.append({"target": name, "path": str(dest), "action": "conflict", **about, **current})
             continue
-        if current["status"] == "linked" and (not copy or current.get("protected")):
-            results.append({"target": name, "path": str(dest), "action": "up_to_date",
-                            "clients": clients, "reload": reload_note, **current})
+        if now == "linked" and (not copy or protected) or now == "copied_current" and copy:
+            results.append({"target": name, "path": str(dest), "action": "up_to_date", **about, **current})
             continue
-        if copy and current["status"] == "copied_current":
-            results.append({"target": name, "path": str(dest), "action": "up_to_date",
-                            "clients": clients, "reload": reload_note, **current})
-            continue
-        # Remove existing target before installing
-        if dest.is_symlink() or dest.is_file():
-            dest.unlink()
-        elif dest.exists():
-            shutil.rmtree(dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        used_mode = "symlink"
-        fallback_reason = None
+        fallback = {}
         if copy:
             copy_skill(src, dest, expected_hash)
-            used_mode = "copy"
         else:
+            clear(dest)
             try:
                 dest.symlink_to(src.resolve(), target_is_directory=True)
                 if not (dest / "SKILL.md").is_file():
                     raise OSError("SKILL.md did not resolve through symlink")
             except OSError as error:
-                if dest.is_symlink():
-                    dest.unlink()
                 copy_skill(src, dest, expected_hash)
-                used_mode = "copy"
-                fallback_reason = str(error)
+                fallback = {"fallback_reason": str(error)}
         after = inspect_target(dest, src, expected_hash)
-        action = "updated" if current["status"] in ("copied_outdated", "copied_modified", "broken_link", "linked", "copied_current") else "installed"
-        results.append({"target": name, "path": str(dest), "action": action, "mode": used_mode,
-                        "clients": clients, "reload": reload_note,
-                        **({"fallback_reason": fallback_reason} if fallback_reason else {}), **after})
-    payload = {
+        results.append({"target": name, "path": str(dest), "action": "installed" if now in ("missing", "conflict") else "updated",
+                        "mode": after["mode"], **about, **fallback, **after})
+    return {
         "skill": SKILL_NAME,
         "canonical_source": str(src.resolve()),
         "tree_sha256": expected_hash,
         "results": results,
         "conflicts": conflicts,
     }
-    return payload
 
 
 def uninstall(targets=None, custom_dir=None, source=None, home=None, force=False):

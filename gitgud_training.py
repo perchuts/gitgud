@@ -26,6 +26,7 @@ except ImportError:  # not POSIX: writes stay atomic, but concurrent writers are
     fcntl = None
 
 DAY = 86400
+MIN_ID_PREFIX = 6  # a shorter start of a mashup or session ID isn't taken for it
 PENDING = {None, "TESTING", "SUBMITTED"}
 NON_PENALIZED = PENDING | {"COMPILATION_ERROR", "REJECTED", "FAILED"}
 
@@ -348,6 +349,17 @@ class Tracker:
         identity = self.identify(problem)
         return sorted((s for s in self.data["sessions"] if self.identify(s["problem"]) == identity),
                       key=lambda s: s["started_at"])
+
+    def find_session(self, session_id):
+        """A session by its ID, or by the start of it."""
+        found = [s for s in self.data["sessions"] if s["id"] == session_id]
+        if not found and len(session_id) >= MIN_ID_PREFIX:
+            found = [s for s in self.data["sessions"] if s["id"].startswith(session_id)]
+        if len(found) > 1:
+            raise ValidationError(f"session ID prefix {session_id!r} is ambiguous")
+        if not found:
+            raise NotFoundError(f"no session matching {session_id!r}")
+        return found[0]
 
     def observe(self, submissions):
         for submission in submissions:

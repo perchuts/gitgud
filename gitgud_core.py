@@ -13,6 +13,7 @@ import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import requests
 
@@ -357,8 +358,7 @@ def sync_tracker(args, handle, problemset, contest_by_id, records):
 
     cache, read = load_cache()
     user = load_user(cache, handle)
-    tracker = training.Tracker(user["training"], problemset["problems"], contest_by_id,
-                               lambda p: problem_identity(p, contest_by_id), now_ts())
+    tracker = new_tracker(user, problemset["problems"], contest_by_id)
     if args.refresh_solved_cache:
         tracker.data["submissions"].clear()
     tracker.observe(fetched)
@@ -375,30 +375,33 @@ def open_notebook(handle):
     return store, notes.Notebook(store.setdefault(handle.lower(), {}))
 
 
-def load_offline_state(args):
-    """Load local caches and durable stores without contacting Codeforces."""
-    handle = args.handle.lower()
+def new_tracker(user, problems, contest_by_id):
+    """The practice log in a cache entry (see load_user), on the catalog."""
+    return training.Tracker(user["training"], problems, contest_by_id, lambda p: problem_identity(p, contest_by_id), now_ts())
+
+
+def cached_tracker(handle):
+    """(catalog, user, tracker) from the caches as the last run left them (missing ones are empty), without the mashups."""
     catalog = load_json(CATALOG_CACHE)
-    problemset = catalog.get("problemset") or {"problems": [], "problemStatistics": []}
-    contests = catalog.get("contests", [])
-    contest_by_id = index_contests(contests)
     user = load_user(load_cache()[0], handle)
-    history = mashup.History(data_dir() / "mashups.json")
-    records = history.for_handle(handle)
-    tracker = training.Tracker(user["training"], problemset.get("problems", []), contest_by_id,
-                               lambda p: problem_identity(p, contest_by_id), now_ts())
-    mashup.apply_history(tracker, records, handle)
-    notebook = open_notebook(handle)[1]
-    return catalog, user, tracker, history, records, notebook
+    problems = (catalog.get("problemset") or {}).get("problems", [])
+    return catalog, user, new_tracker(user, problems, index_contests(catalog.get("contests", [])))
 
 
 def offline_tracker(handle):
-    """A Tracker on the caches alone, as they are (missing ones are empty). Unlike load_offline_state, without the mashups."""
-    catalog = load_json(CATALOG_CACHE)
-    contest_by_id = index_contests(catalog.get("contests", []))
-    user = load_cache()[0].get(handle.lower(), {})
-    return training.Tracker(user.get("training", {}), catalog.get("problemset", {}).get("problems", []), contest_by_id,
-                            lambda p: problem_identity(p, contest_by_id), now_ts())
+    return cached_tracker(handle)[2]
+
+
+def load_local(handle):
+    """Everything about a user that is on this computer: `handle`, `catalog`, `user` (the cache entry), `tracker` with the
+    mashups applied, `history` (every mashup), `records` (theirs) and `notebook`. Never contacts Codeforces."""
+    handle = handle.lower()
+    catalog, user, tracker = cached_tracker(handle)
+    history = mashup.History(data_dir() / "mashups.json")
+    records = history.for_handle(handle)
+    mashup.apply_history(tracker, records, handle)
+    return SimpleNamespace(handle=handle, catalog=catalog, user=user, tracker=tracker, history=history, records=records,
+                           notebook=open_notebook(handle)[1])
 
 
 # --- Printing ---------------------------------------------------------------

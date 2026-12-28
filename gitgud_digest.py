@@ -25,6 +25,7 @@ import re
 import statistics
 from collections import Counter
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import gitgud_artifacts as artifacts
 import gitgud_coach as coach
@@ -50,6 +51,10 @@ def iso_utc(timestamp):
     if timestamp is None:
         return None
     return datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def rounded(value, digits=4):
+    return None if value is None else round(value, digits)
 
 
 # --- Spoiler sanitization -------------------------------------------------------
@@ -124,7 +129,7 @@ class SpoilerFilter:
         about.update(ref for e in [item, *item.get("evaluations", [])] for ref in e.get("mashup_refs", []))
         codes, titles = {}, {}
         for mid, letters in self.originals.items():
-            named = any(ref and len(str(ref)) >= 6 and mid.startswith(str(ref)) for ref in about)  # maybe by its short ID
+            named = any(ref and len(str(ref)) >= training.MIN_ID_PREFIX and mid.startswith(str(ref)) for ref in about)  # maybe by its short ID
             for name, p in letters:
                 if named or self.identify(p) not in self.met:
                     codes[p["contestId"], p["index"].upper()] = name
@@ -239,53 +244,43 @@ def classify_mashups(records, handle, tracker):
     }
 
 
+# What a selector means, and what to say when no mashup is in that state.
+SELECTORS = {
+    "latest": ("latest_generated", "no generated mashup found"),
+    "latest-generated": ("latest_generated", "no generated mashup found"),
+    "latest-started": ("latest_started", "no started/synced mashup found; pass --refresh or run `gitgud mashup report` first"),
+    "latest-finished": ("latest_finished", "no finished mashup found; if you just finished one, pass --refresh"),
+    "upsolving": ("currently_upsolving", "no finished mashup with open letters or upsolve activity found"),
+    "latest-upsolving": ("currently_upsolving", "no finished mashup with open letters or upsolve activity found"),
+}
+
+
 def resolve_mashup(records, handle, selector, tracker):
-    """Resolve `latest` / `latest-generated` / `latest-started` / `latest-finished` / `upsolving`
-    or a local ID (exact or unique >=6-char prefix) or `gym:CONTEST_ID`."""
+    """The record a selector means: one of SELECTORS, a local ID (or the start of it), or `gym:CONTEST_ID`."""
     if not records:
         raise NotFoundError("no mashups found for this handle")
     info = classify_mashups(records, handle, tracker)
     by_id = {r["manifest"]["id"]: r for r in records}
-    sel = (selector or "latest").strip()
-    low = sel.lower()
-    if low in ("latest", "latest-generated"):
-        target_id = info["latest_generated"]
-        if not target_id:
-            raise NotFoundError("no generated mashup found")
-        return by_id[target_id]
-    if low == "latest-started":
-        target_id = info["latest_started"]
-        if not target_id:
-            raise NotFoundError("no started/synced mashup found; pass --refresh or run `gitgud mashup report` first")
-        return by_id[target_id]
-    if low == "latest-finished":
-        target_id = info["latest_finished"]
-        if not target_id:
-            raise NotFoundError("no finished mashup found; if you just finished one, pass --refresh")
-        return by_id[target_id]
-    if low in ("upsolving", "latest-upsolving"):
-        if not info["currently_upsolving"]:
-            raise NotFoundError("no finished mashup with open letters or upsolve activity found")
-        return by_id[info["currently_upsolving"][0]]
-    if low.startswith("gym:"):
-        cid_str = low[4:]
-        if not cid_str.isdigit():
+    wanted = (selector or "latest").strip().lower()
+    if wanted in SELECTORS:
+        pointer, nothing = SELECTORS[wanted]
+        if not info[pointer]:
+            raise NotFoundError(nothing)
+        return by_id[info[pointer][0] if pointer == "currently_upsolving" else info[pointer]]
+    if wanted.startswith("gym:"):
+        if not wanted[4:].isdigit():
             raise ValidationError(f"invalid gym selector {selector!r}; expected gym:CONTEST_ID")
-        cid = int(cid_str)
-        for r in reversed(records):
-            if r.get("contest_id") == cid:
-                return r
-        raise NotFoundError(f"no mashup attached to Gym {cid}")
-    if sel in by_id:
-        return by_id[sel]
-    if len(sel) >= 6:
-        matches = [r for mid, r in by_id.items() if mid.startswith(low)]
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
-            raise ValidationError(f"mashup ID prefix {selector!r} is ambiguous: {', '.join(r['manifest']['id'] for r in matches)}")
-    raise NotFoundError(f"no mashup matching {selector!r} (available latest_generated={info['latest_generated']}, "
-                        f"latest_finished={info['latest_finished']})")
+        attached = [r for r in records if r["contest_id"] == int(wanted[4:])]
+        if not attached:
+            raise NotFoundError(f"no mashup attached to Gym {int(wanted[4:])}")
+        return attached[-1]
+    matches = [mid for mid in by_id if mid == wanted or len(wanted) >= training.MIN_ID_PREFIX and mid.startswith(wanted)]
+    if len(matches) > 1:
+        raise ValidationError(f"mashup ID prefix {selector!r} is ambiguous: {', '.join(matches)}")
+    if not matches:
+        raise NotFoundError(f"no mashup matching {selector!r} (available latest_generated={info['latest_generated']}, "
+                            f"latest_finished={info['latest_finished']})")
+    return by_id[matches[0]]
 
 
 # --- Freshness ------------------------------------------------------------------
@@ -324,77 +319,6 @@ def build_freshness(mode, now, catalog_updated_at, submissions_last_checked, una
     }
 
 
-# --- Session serialization ------------------------------------------------------
-
-def serialize_session(session, notebook, tracker, hint_store, handle, show_details=False, show_topics=False,
-                      include_timeline=True, include_statement=False, include_code=False, env=None):
-    """Build a structured, spoiler-safe representation of one practice session."""
-    session = tracker.live_session(session)  # an AC synced by this very run is in the numbers, too
-    sid = session["id"]
-    entry = notebook.sessions.get(sid) or {}
-    hint_record = hints.mine(hint_store, handle)
-    session_hints = hints.of_session(hint_record["hints"], session, tracker.identify)
-    subs = tracker.session_submissions(session)
-    desc = notes.describe(sid, entry, session, subs, tracker.now, session_hints)
-    enriched = tracker.enrich(desc["problem"])
-    assist = hints.session_assistance(session, hint_record["hints"], hint_record["tracking_since"],
-                                      hint_record["confirmations"], tracker.identify)
-    out = {
-        "session_id": sid,
-        "status": session.get("status"),
-        "profile": session.get("profile") or entry.get("profile"),
-        "chosen": bool(session.get("chosen")),
-        "problem": sanitize_problem(enriched, show_details, show_topics),
-        "started_at": session.get("started_at"),
-        "started_at_iso": iso_utc(session.get("started_at")),
-        "ended_at": session.get("ended_at"),
-        "ended_at_iso": iso_utc(session.get("ended_at")),
-        "elapsed_open_seconds": (tracker.now - session["started_at"] if session.get("status") == "active"
-                                 else session.get("elapsed_seconds")),
-        "spent_seconds": session.get("spent_seconds"),
-        "away_minutes": desc.get("away_minutes"),
-        "felt": session.get("felt"),
-        "attempts": session.get("attempts", len(subs)),
-        "failed_attempts": session.get("failed_attempts", 0),
-        "first_accepted": desc.get("first_accepted"),
-        "idea_minute": desc.get("idea_minute"),
-        "first_submission_minute": desc.get("first_submission_minute"),
-        "ac_minute": desc.get("ac_minute"),
-        "idea_to_submission_minutes": desc.get("idea_to_submission_minutes"),
-        "submission_to_idea_minutes": desc.get("submission_to_idea_minutes"),
-        "submission_to_ac_minutes": desc.get("submission_to_ac_minutes"),
-        "lesson": desc.get("lesson"),
-        "blocker": desc.get("blocker"),
-        "assistance": assist,
-        "note_count": len(desc["notes"]),
-        "hint_count": len(session_hints),
-    }
-    if include_timeline:
-        out["notes"] = desc["notes"]
-        out["hints"] = [hints.public_hint(h, show_details=show_details) for h in session_hints]
-        out["submissions"] = [sanitize_submission(s, show_details, show_topics) for s in subs]
-        out["timeline"] = desc["timeline"]
-    if include_statement and env is not None:
-        p = enriched
-        stmt = artifacts.statement_for_problem(env["cache_dir"], p["contestId"], p["index"]) if "contestId" in p else None
-        out["statement"] = artifacts.public_statement(stmt) if stmt else None
-    if include_code and env is not None:
-        p = enriched
-        code_stem = f"{p['contestId']}{p['index']}" if "contestId" in p else None
-        target = {"kind": "session", "session_id": sid,
-                  **({"problem": {"contestId": p["contestId"], "index": p["index"]}} if "contestId" in p else {})}
-        out["code"] = artifacts.code_context(
-            env["data_dir"], handle, target,
-            code_dir=env.get("code_dir"), code_file=env.get("code_file"),
-            stems=(code_stem,) if code_stem else (),
-            default_ok=(session.get("status") == "active"),
-            protected=env.get("protected", ()),
-            belongs=artifacts.problem_targets(p, {sid}, tracker.identify) if "contestId" in p else None,
-            opened_at=session.get("started_at"), closed_at=session.get("solved_at") or session.get("ended_at"),
-        )
-    return out
-
-
 # --- Structured benchmark helper ------------------------------------------------
 
 def mashup_benchmark_data(record, report, handle, interval, contest_data, show_details, open_letters):
@@ -424,8 +348,8 @@ def mashup_benchmark_data(record, report, handle, interval, contest_data, show_d
             "shifted_range": target["interval"] != tuple(interval),
             "own_gap_seconds": gap,
             "median_gap_seconds": median_gap,
-            "faster_than_solvers": round(faster, 4) if faster is not None else None,
-            "ahead_of_everyone": round(ahead, 4) if ahead is not None else None,
+            "faster_than_solvers": rounded(faster),
+            "ahead_of_everyone": rounded(ahead),
             "solved": target["solved"],
             "tried_failed": target["failed"],
             "never_submitted": never_submitted,
@@ -438,7 +362,7 @@ def mashup_benchmark_data(record, report, handle, interval, contest_data, show_d
                 entry["iqr_seconds"] = [q1, q3]
             entry["first_try_solvers"] = target["first_try"]
             entry["rejection_sample"] = target["rejection_counts"]
-            entry["mean_rejections"] = round(target["mean_rejections"], 2) if target["mean_rejections"] is not None else None
+            entry["mean_rejections"] = rounded(target["mean_rejections"], 2)
         bands = {}
         for band_interval, ref in zip(mreport.rating_bands(interval), found.get("bands", [])):
             label = mreport.range_label(band_interval)
@@ -447,492 +371,482 @@ def mashup_benchmark_data(record, report, handle, interval, contest_data, show_d
             elif not report["problems"][letter]["solved"]:
                 bands[label] = {"solve_rate": round(ref["solved"] / ref["n"], 4)}
             else:
-                sh = mreport.shares(ref, gap)[1]
-                bands[label] = {"ahead_of_everyone": round(sh, 4) if sh is not None else None}
+                bands[label] = {"ahead_of_everyone": rounded(mreport.shares(ref, gap)[1])}
         entry["by_rating_band"] = bands
         result["letters"][letter] = entry
     return result if any_available or hidden else None
 
 
-# --- Main digest builder --------------------------------------------------------
+# --- The builder -------------------------------------------------------------------
 
-def build_digest(env, scope="overview", days=DEFAULT_OVERVIEW_DAYS, limit=DEFAULT_LIMIT,
-                 mashup_selector=None, problem_ref=None, session_id=None, contest_id=None,
-                 include_code=False, include_statement=False, include_benchmark=True, include_coaching=True,
-                 show_details=False, show_topics=False, mode="cached", unavailable=None):
-    """Assemble the complete structured context dict (`schema_version: 1`).
+# What a digest reads of the command line: attributes of Digest.options.
+OPTIONS = ("days", "limit", "benchmark", "benchmark_range", "min_rating", "max_rating", "training_window", "code_dir", "code_file",
+           "include_code", "include_statement", "show_details", "show_topics")
+CAPTURE = "capture with gitgud-statement.user.js or `gitgud statement save`"
 
-    `env` is a dict of already-loaded components:
-      handle, now, user, tracker, notebook, mashup_records, coach_store, hint_store,
-      catalog_updated_at, submissions_last_checked, cache_dir, data_dir,
-      benchmark_range, min_rating, max_rating, training_window,
-      code_dir, code_file, protected, contest_data
-    Without include_coaching, coach_store isn't used and may be None.
-    """
-    handle = env["handle"].lower()
-    now = env["now"]
-    tracker = env["tracker"]
-    notebook = env["notebook"]
-    records = env["mashup_records"]
-    shown = SpoilerFilter(records, handle, tracker, env["user"].get("active"), show_details, show_topics)
-    coach_store = shown.store(env["coach_store"], handle) if include_coaching else None
-    hint_store = env["hint_store"]
-    unavailable = list(unavailable or [])
 
-    base_sessions = tracker.practice_sessions()
-    fin_sessions = coach.finished_sessions(base_sessions)
-    fin_mashups = coach.finished_mashups(records, handle)
+def build_digest(local, scope, about=None, **context):
+    """The digest of one scope as a plain dict (`schema_version: 1`). `local` is from gitgud_core.load_local; see Digest for the rest.
 
-    def coaching(objectives=False, **about):
-        """The reviews related to a scope (and the active objectives), or None when coaching is left out."""
-        if not include_coaching:
-            return None
-        active = {"active_objectives": coach.list_objectives(coach_store, handle, fin_sessions, fin_mashups, now, status="active",
-                                                             log_since=env["user"].get("created_at"))} if objectives else {}
-        return {**active, "related_reviews": coach.list_reviews(coach_store, handle, limit=5, now=now, **about)}
+    `about` is what the scope needs: (selector, letter or None) for "mashup", a session ID (or the start of it) for "session",
+    (contest ID, index) for "problem", a contest ID or "latest" for "vc" and "live", nothing for "current" and "overview"."""
+    digest = Digest(local, **context)
+    build = {"overview": digest.overview, "current": digest.current, "session": digest.session, "mashup": digest.mashup,
+             "problem": digest.problem, "vc": digest.contest, "live": digest.contest}[scope]
+    if scope in ("vc", "live"):
+        return build(scope, about)
+    return build() if about is None else build(*about) if isinstance(about, tuple) else build(about)
 
-    def make_header(scope_obj, mashup_synced_at=None):
+
+class Digest:
+    """The data of one run and a method per scope. `coach_store` is None when coaching is left out, and `options` has the OPTIONS.
+    `unavailable` collects what is missing and how to get it; the header copies it, so it goes last."""
+
+    def __init__(self, local, now, mode, unavailable, coach_store, hint_store, contest_data, cache_dir, data_dir, protected, **options):
+        self.handle, self.user, self.tracker, self.notebook, self.records = (
+            local.handle, local.user, local.tracker, local.notebook, local.records)
+        self.catalog_updated_at = local.catalog.get("updated_at")
+        self.now, self.mode, self.unavailable = now, mode, list(unavailable)
+        self.contest_data, self.cache_dir, self.data_dir, self.protected = contest_data, cache_dir, data_dir, protected
+        self.options = SimpleNamespace(**options)
+        self.reveal = {"show_details": self.options.show_details, "show_topics": self.options.show_topics}
+        self.shown = SpoilerFilter(self.records, self.handle, self.tracker, self.user.get("active"), **self.reveal)
+        self.coach_store = None if coach_store is None else self.shown.store(coach_store, self.handle)
+        self.hint_store, self.hint_record = hint_store, hints.mine(hint_store, self.handle)
+        self.practice = self.tracker.practice_sessions()
+        self.finished = coach.finished_sessions(self.practice), coach.finished_mashups(self.records, self.handle)
+
+    def header(self, scope, mashup_synced_at=None):
         return {
             "schema_version": SCHEMA_VERSION,
-            "handle": handle,
-            "scope": scope_obj,
-            "spoilers": {"show_details": show_details, "show_topics": show_topics},
-            "freshness": build_freshness(mode, now, env.get("catalog_updated_at"),
-                                         env.get("submissions_last_checked"), unavailable, mashup_synced_at,
-                                         env["user"].get("last_checked")),
+            "handle": self.handle,
+            "scope": scope,
+            "spoilers": self.reveal,
+            "freshness": build_freshness(self.mode, self.now, self.catalog_updated_at, self.user.get("submissions_synced_at"),
+                                         self.unavailable, mashup_synced_at, self.user.get("last_checked")),
         }
 
-    # --- Scope: current active individual problem ---
-    if scope == "current":
-        active = env["user"].get("active")
+    def coaching(self, objectives=False, **about):
+        """The reviews related to a scope (and the active objectives), or None when coaching is left out."""
+        if self.coach_store is None:
+            return None
+        active = {"active_objectives": coach.list_objectives(self.coach_store, self.handle, *self.finished, self.now, status="active",
+                                                             log_since=self.user.get("created_at"))} if objectives else {}
+        return {**active, "related_reviews": coach.list_reviews(self.coach_store, self.handle, limit=5, now=self.now, **about)}
+
+    def missing(self, component, reason, recovery):
+        self.unavailable.append({"component": component, "reason": reason, "recovery": recovery})
+
+    def public_problem(self, problem):
+        return sanitize_problem(problem, **self.reveal)
+
+    def code_context(self, target, **found):
+        return artifacts.code_context(self.data_dir, self.handle, target, code_dir=self.options.code_dir,
+                                      code_file=self.options.code_file, protected=self.protected, **found)
+
+    # --- Practice: one session, one problem ---
+
+    def session_data(self, session, timeline=True):
+        """Build a structured, spoiler-safe representation of one practice session."""
+        tracker = self.tracker
+        session = tracker.live_session(session)  # an AC synced by this very run is in the numbers, too
+        sid = session["id"]
+        entry = self.notebook.sessions.get(sid) or {}
+        session_hints = hints.of_session(self.hint_record["hints"], session, tracker.identify)
+        subs = tracker.session_submissions(session)
+        desc = notes.describe(sid, entry, session, subs, tracker.now, session_hints)
+        out = {
+            "session_id": sid,
+            "status": session.get("status"),
+            "profile": session.get("profile") or entry.get("profile"),
+            "chosen": bool(session.get("chosen")),
+            "problem": self.public_problem(tracker.enrich(desc["problem"])),
+            "started_at": session.get("started_at"),
+            "started_at_iso": iso_utc(session.get("started_at")),
+            "ended_at": session.get("ended_at"),
+            "ended_at_iso": iso_utc(session.get("ended_at")),
+            "elapsed_open_seconds": (tracker.now - session["started_at"] if session.get("status") == "active"
+                                     else session.get("elapsed_seconds")),
+            "spent_seconds": session.get("spent_seconds"),
+            "away_minutes": desc.get("away_minutes"),
+            "felt": session.get("felt"),
+            "attempts": session.get("attempts", len(subs)),
+            "failed_attempts": session.get("failed_attempts", 0),
+            **{field: desc.get(field) for field in (
+                "first_accepted", "idea_minute", "first_submission_minute", "ac_minute", "idea_to_submission_minutes",
+                "submission_to_idea_minutes", "submission_to_ac_minutes", "lesson", "blocker")},
+            "assistance": hints.session_assistance(session, self.hint_record["hints"], self.hint_record["tracking_since"],
+                                                   self.hint_record["confirmations"], tracker.identify),
+            "note_count": len(desc["notes"]),
+            "hint_count": len(session_hints),
+        }
+        if timeline:
+            out["notes"] = desc["notes"]
+            out["hints"] = [hints.public_hint(h, show_details=self.options.show_details) for h in session_hints]
+            out["submissions"] = [sanitize_submission(s, **self.reveal) for s in subs]
+            out["timeline"] = desc["timeline"]
+        return out
+
+    def attached_session(self, session, whose):
+        """session_data with the statement and the code that were asked for."""
+        out = self.session_data(session)
+        session = self.tracker.live_session(session)
+        p = self.tracker.enrich(session["problem"])
+        known = "contestId" in p
+        if self.options.include_statement:
+            statement = artifacts.statement_for_problem(self.cache_dir, p["contestId"], p["index"]) if known else None
+            out["statement"] = artifacts.public_statement(statement) if statement else None
+            if statement is None:
+                self.missing("statement", f"no cached statement for {whose}", CAPTURE)
+        if self.options.include_code:
+            out["code"] = self.code_context(
+                {"kind": "session", "session_id": session["id"],
+                 **({"problem": {"contestId": p["contestId"], "index": p["index"]}} if known else {})},
+                stems=(f"{p['contestId']}{p['index']}",) if known else (), default_ok=session.get("status") == "active",
+                belongs=artifacts.problem_targets(p, {session["id"]}, self.tracker.identify) if known else None,
+                opened_at=session.get("started_at"), closed_at=session.get("solved_at") or session.get("ended_at"))
+        return out
+
+    def current(self):
+        active = self.user.get("active")
         if not active:
             raise NotFoundError("no active individual problem; run `gitgud` to pick one or use another digest scope")
         sid = active.get("session_id")
-        session = next((s for s in tracker.data["sessions"] if s["id"] == sid), None)
+        session = next((s for s in self.tracker.data["sessions"] if s["id"] == sid), None)
         if session is None:
-            session = {"id": sid or "active", "problem": tracker.enrich(active),
-                       "started_at": active.get("picked_at", now), "status": "active",
-                       **({"profile": active["profile"]} if active.get("profile") else {}),
-                       **({"chosen": True} if active.get("chosen") else {})}
-        sdata = serialize_session(session, notebook, tracker, hint_store, handle,
-                                  show_details=show_details, show_topics=show_topics,
-                                  include_timeline=True, include_statement=include_statement,
-                                  include_code=include_code, env=env)
-        if include_statement and sdata.get("statement") is None:
-            unavailable.append({"component": "statement", "reason": "no cached statement for active problem",
-                                "recovery": "capture with gitgud-statement.user.js or `gitgud statement save`"})
-        if include_code and sdata.get("code", {}).get("current") is None and not sdata.get("code", {}).get("snapshots"):
-            unavailable.append({"component": "code", "reason": sdata["code"].get("unavailable") or "no code linked",
-                                "recovery": "link a file with `gitgud code link FILE`"})
+            session = {"id": sid or "active", "problem": self.tracker.enrich(active),
+                       "started_at": active.get("picked_at", self.now), "status": "active",
+                       **{field: active[field] for field in ("profile", "chosen") if active.get(field)}}
+        data = self.attached_session(session, "active problem")
+        code = data.get("code")
+        if code and code["current"] is None and not code["snapshots"]:
+            self.missing("code", code.get("unavailable") or "no code linked", "link a file with `gitgud code link FILE`")
         p = session["problem"]
         return {
-            **make_header({"kind": "current", "session_id": session["id"]}),
-            "session": sdata,
-            "coaching": coaching(objectives=True, problem=f"{p['contestId']}{p['index']}"),
+            **self.header({"kind": "current", "session_id": session["id"]}),
+            "session": data,
+            "coaching": self.coaching(objectives=True, problem=f"{p['contestId']}{p['index']}"),
         }
 
-    # --- Scope: specific session ---
-    if scope == "session":
-        session = next((s for s in tracker.data["sessions"] if s["id"] == session_id), None)
-        if session is None:
-            # Also allow prefix match >= 6 chars
-            matches = [s for s in tracker.data["sessions"] if len(session_id or "") >= 6 and s["id"].startswith(session_id)]
-            if len(matches) == 1:
-                session = matches[0]
-            elif len(matches) > 1:
-                raise ValidationError(f"session ID prefix {session_id!r} is ambiguous")
-            else:
-                raise NotFoundError(f"no session matching {session_id!r}")
-        sdata = serialize_session(session, notebook, tracker, hint_store, handle,
-                                  show_details=show_details, show_topics=show_topics,
-                                  include_timeline=True, include_statement=include_statement,
-                                  include_code=include_code, env=env)
-        if include_statement and sdata.get("statement") is None:
-            unavailable.append({"component": "statement", "reason": "no cached statement for this session's problem",
-                                "recovery": "capture with gitgud-statement.user.js or `gitgud statement save`"})
+    def session(self, session_id):
+        session = self.tracker.find_session(session_id)
+        data = self.attached_session(session, "this session's problem")
         return {
-            **make_header({"kind": "session", "session_id": session["id"]}),
-            "session": sdata,
-            "coaching": coaching(session_id=session["id"]),
+            **self.header({"kind": "session", "session_id": session["id"]}),
+            "session": data,
+            "coaching": self.coaching(session_id=session["id"]),
         }
 
-    # --- Scope: mashup (full or single letter) ---
-    if scope == "mashup":
-        record = resolve_mashup(records, handle, mashup_selector, tracker)
-        mid = record["manifest"]["id"]
-        state = mashup_state_summary(record, handle, tracker)
-        report = record.get("reports", {}).get(handle)
-        letters_all = [p["letter"] for p in record["manifest"]["problems"]]
-        filter_letter = None
-        if problem_ref is not None:
-            letter = str(problem_ref).strip().upper()
-            if letter not in letters_all:
-                raise NotFoundError(f"mashup {mid} has no problem {letter!r} (letters: {', '.join(letters_all)})")
-            filter_letter = letter
-        target_letters = [filter_letter] if filter_letter else letters_all
-
-        m_notes = [{"at": n["at"], "letter": n["letter"], "type": "note", "text": n["text"], "confidence": n.get("confidence"),
-                    "correct": n.get("correct"), "number": number}
-                   for number, n in enumerate(notebook.mashup_notes(mid), 1) if filter_letter in (None, n["letter"])]
-        m_hints = [shown.hint(h) for h in hints.find_hints(hint_store, handle, mashup_id=mid, letter=filter_letter)]
-        later = mreport.upsolves(record, report, tracker) if report and report.get("finished") else {"letters": {}, "events": []}
-        sources = mashup.source_problems(record, tracker.by_code)
-
-        # Build per-letter spoiler-safe problem entries
-        problems_out = {}
-        for letter in target_letters:
-            prob_report = report["problems"].get(letter) if report else None
-            solved_in_contest = bool(prob_report and prob_report.get("solved"))
-            upsolve_info = later["letters"].get(letter)
-            upsolved = bool(upsolve_info and upsolve_info.get("solved_at") is not None)
-            finished = bool(report and report.get("finished"))
-            # Original problem identity stays blind unless finished AND --show-details (or --show-topics for tags only)
-            is_blind = not (finished and show_details)
-            letter_hints = [h for h in m_hints if h["target"].get("letter") == letter]
-            entry = {
-                "letter": letter,
-                "gym_problem_url": (f"https://codeforces.com/gym/{record['contest_id']}/problem/{letter}"
-                                    if record.get("contest_id") else None),
-                "solved_in_contest": solved_in_contest if report else None,
-                "ac_elapsed_seconds": (prob_report["solved_at"] - report["started_at"]
-                                       if report and prob_report and prob_report.get("solved_at") is not None else None),
-                "since_previous_ac_seconds": mreport.own_gap(report, letter) if report else None,
-                "rejected": prob_report.get("rejected") if prob_report else None,
-                "attempts": prob_report.get("attempts") if prob_report else None,
-                "upsolve": upsolve_info,
-                "hints": [hints.public_hint(h, show_details=show_details, blind=is_blind) for h in letter_hints],
-            }
-            if finished and (show_details or show_topics):
-                orig = sources.get(letter)
-                if show_details:
-                    entry["original"] = sanitize_problem(orig, show_details=True, show_topics=show_topics)
-                elif show_topics and orig:
-                    entry["tags"] = list(orig.get("tags", []))
-            if include_statement:
-                orig_for_lookup = sources.get(letter) if (finished and show_details) else None
-                stmt = artifacts.statement_for_mashup(env["cache_dir"], mid, letter,
-                                                      gym_id=record.get("contest_id"), original=orig_for_lookup)
-                entry["statement"] = artifacts.public_statement(stmt, blind=is_blind) if stmt else None
-                if stmt is None:
-                    unavailable.append({"component": f"statement:{letter}",
-                                        "reason": f"no cached statement for mashup {mid} letter {letter}",
-                                        "recovery": "capture from the Gym page with gitgud-statement.user.js or `gitgud statement save`"})
-            if include_code:
-                stems = (f"{mid}/{letter}", f"{record['contest_id']}{letter}" if record.get("contest_id") else letter, letter)
-                closed_at = (report["started_at"] + report["duration_seconds"]) if (report and report.get("finished")) else None
-                entry["code"] = artifacts.code_context(
-                    env["data_dir"], handle, {"kind": "mashup", "mashup_id": mid, "letter": letter},
-                    code_dir=env.get("code_dir"), code_file=env.get("code_file"),
-                    stems=stems, default_ok=bool(report and not report.get("finished")),
-                    blind=is_blind, protected=env.get("protected", ()), closed_at=closed_at,
-                )
-            problems_out[letter] = entry
-
-        # Contest & upsolve timelines
-        contest_timeline = []
-        upsolve_timeline = []
-        if report:
-            start = report["started_at"]
-            end = start + report["duration_seconds"]
-            for s in report.get("submissions", []):
-                if filter_letter and s["letter"] != filter_letter:
-                    continue
-                contest_timeline.append({"at": s["at"], "elapsed_seconds": s["at"] - start, "letter": s["letter"],
-                                         "type": "submission", "verdict": notes.verdict_label(s.get("verdict")),
-                                         "submission_id": s.get("id")})
-            for n in m_notes:
-                if n["at"] < end:
-                    contest_timeline.append({**n, "elapsed_seconds": n["at"] - start})
-                else:
-                    upsolve_timeline.append({**n, "since_end_seconds": n["at"] - end})
-            for h in m_hints:
-                ev = {"at": h["created_at"], "letter": h["target"]["letter"], "type": "hint",
-                      "id": h["id"], "level": h["level"], "category": h["category"],
-                      "phase": h["phase"], "text": h["text"], "evaluation": h.get("evaluation")}
-                if h["created_at"] < end:
-                    ev["elapsed_seconds"] = h["created_at"] - start
-                    contest_timeline.append(ev)
-                else:
-                    ev["since_end_seconds"] = h["created_at"] - end
-                    upsolve_timeline.append(ev)
-            for s in later.get("events", []):
-                if filter_letter and s["letter"] != filter_letter:
-                    continue
-                upsolve_timeline.append({"at": s["at"], "since_end_seconds": s["at"] - end, "letter": s["letter"],
-                                         "type": "submission", "source": s.get("source"),
-                                         "verdict": notes.verdict_label(s.get("verdict")), "submission_id": s.get("id")})
-            contest_timeline.sort(key=lambda r: r["at"])
-            upsolve_timeline.sort(key=lambda r: r["at"])
-        else:
-            unavailable.append({"component": "mashup_report",
-                                "reason": "mashup has no synced participation report yet",
-                                "recovery": "pass --refresh or run `gitgud mashup report` after starting/finishing"})
-            contest_timeline += m_notes
-            for h in m_hints:
-                contest_timeline.append({"at": h["created_at"], "letter": h["target"]["letter"], "type": "hint",
-                                         "id": h["id"], "level": h["level"], "category": h["category"],
-                                         "phase": h["phase"], "text": h["text"], "evaluation": h.get("evaluation")})
-            contest_timeline.sort(key=lambda r: r["at"])
-
-        benchmark_out = None
-        if include_benchmark and report and report.get("finished") and not report.get("pending"):
-            open_ls = [l for l in state["open_letters"]]
-            benchmark_out = mashup_benchmark_data(record, report, handle, env["benchmark_range"],
-                                                  env["contest_data"], show_details, open_ls)
-            if filter_letter and benchmark_out:
-                benchmark_out["letters"] = {k: v for k, v in benchmark_out["letters"].items() if k == filter_letter}
-            if benchmark_out is None:
-                unavailable.append({"component": "benchmark",
-                                    "reason": "original round standings not cached locally",
-                                    "recovery": "pass --refresh or run `gitgud mashup report` online"})
-
-        return {
-            **make_header({"kind": "mashup", "selector": mashup_selector, "mashup_id": mid, "letter": filter_letter},
-                          mashup_synced_at=state["synced_at"]),
-            "mashup": {
-                **state,
-                "mode": report.get("mode") if report else None,
-                "problems": problems_out,
-                "contest_timeline": contest_timeline,
-                "upsolve_timeline": upsolve_timeline,
-                "benchmark": benchmark_out,
-                "participants": report.get("participants", []) if report and len(report.get("participants", [])) > 1 else [],
-            },
-            # Where the overview has them, too: a newer mashup may be the one that the user means.
-            "mashups": {"pointers": {k: v for k, v in classify_mashups(records, handle, tracker).items() if k in POINTERS}},
-            "coaching": coaching(objectives=True, mashup_id=mid),
-        }
-
-    # --- Scope: single problem ---
-    if scope == "problem":
-        cid, index = problem_ref
-        code_str = f"{cid}{index}"
-        enriched = tracker.enrich(tracker.problem_by_code(cid, index))
+    def problem(self, contest_id, index):
+        tracker, code = self.tracker, f"{contest_id}{index}"
+        enriched = tracker.enrich(tracker.problem_by_code(contest_id, index))
         identity = tracker.identify(enriched)
-        matching_sessions = [tracker.live_session(s) for s in tracker.sessions_on(enriched)]
+        sessions = [tracker.live_session(s) for s in tracker.sessions_on(enriched)]
         # Whoever asks about a problem must not learn that it is a letter still to be solved in some mashup.
         mashup_refs, still_open = [], set()
-        for r in records:
-            rep = r.get("reports", {}).get(handle)
-            finished = bool(rep and rep.get("finished"))
-            open_now = mreport.open_letters(r, rep, tracker) if finished else None
-            for letter, sp in mashup.source_problems(r, tracker.by_code).items():
-                if tracker.identify(sp) != identity:
+        for r in self.records:
+            report = r["reports"].get(self.handle)
+            finished = bool(report and report["finished"])
+            open_now = mreport.open_letters(r, report, tracker) if finished else None
+            for letter, source in mashup.source_problems(r, tracker.by_code).items():
+                if tracker.identify(source) != identity:
                     continue
-                if show_details or finished and letter not in open_now:
+                if self.options.show_details or finished and letter not in open_now:
                     mashup_refs.append({"mashup_id": r["manifest"]["id"], "letter": letter, "finished": finished})
                 else:
-                    still_open.add(r.get("contest_id"))
+                    still_open.add(r["contest_id"])
         subs = sorted((s for s in tracker.submissions.values()
                        if training.solo(s) and tracker.identify(s["problem"]) == identity
                        and not ("mashupId" in s and s["mashupId"] in still_open)),
                       key=lambda s: (s["creationTimeSeconds"], s.get("id", 0)))
-        hint_record = hints.mine(hint_store, handle)
-        prob_hints = hints.for_problem(hint_record["hints"], enriched, tracker.identify)
-        serialized_sessions = [serialize_session(s, notebook, tracker, hint_store, handle,
-                                                 show_details=show_details, show_topics=show_topics,
-                                                 include_timeline=True, include_statement=False,
-                                                 include_code=False, env=env) for s in matching_sessions]
-        stmt_out = None
-        if include_statement:
-            stmt = artifacts.statement_for_problem(env["cache_dir"], cid, index)
-            stmt_out = artifacts.public_statement(stmt) if stmt else None
-            if stmt is None:
-                unavailable.append({"component": "statement", "reason": f"no cached statement for {code_str}",
-                                    "recovery": "capture with gitgud-statement.user.js or `gitgud statement save`"})
-        code_out = None
-        if include_code:
-            latest = matching_sessions[-1] if matching_sessions else {}
-            is_active = any(s["status"] == "active" for s in matching_sessions)
-            code_out = artifacts.code_context(
-                env["data_dir"], handle, {"kind": "problem", "problem": {"contestId": cid, "index": index}},
-                code_dir=env.get("code_dir"), code_file=env.get("code_file"),
-                stems=(code_str,), default_ok=is_active, protected=env.get("protected", ()),
-                belongs=artifacts.problem_targets(enriched, {s["id"] for s in matching_sessions}, tracker.identify),
-                opened_at=latest.get("started_at"), closed_at=latest.get("solved_at") or latest.get("ended_at"),
-            )
+        attached = {}
+        if self.options.include_statement:
+            statement = artifacts.statement_for_problem(self.cache_dir, contest_id, index)
+            attached["statement"] = artifacts.public_statement(statement) if statement else None
+            if statement is None:
+                self.missing("statement", f"no cached statement for {code}", CAPTURE)
+        if self.options.include_code:
+            latest = sessions[-1] if sessions else {}
+            attached["code"] = self.code_context(
+                {"kind": "problem", "problem": {"contestId": contest_id, "index": index}},
+                stems=(code,), default_ok=any(s["status"] == "active" for s in sessions),
+                belongs=artifacts.problem_targets(enriched, {s["id"] for s in sessions}, tracker.identify),
+                opened_at=latest.get("started_at"), closed_at=latest.get("solved_at") or latest.get("ended_at"))
         return {
-            **make_header({"kind": "problem", "problem": code_str}),
-            "problem": sanitize_problem(enriched, show_details, show_topics),
+            **self.header({"kind": "problem", "problem": code}),
+            "problem": self.public_problem(enriched),
             "solved": identity in tracker.first_accepts(),
-            "sessions": serialized_sessions,
-            "submissions": [sanitize_submission(s, show_details, show_topics) for s in subs],
-            "hints": [hints.public_hint(h, show_details=show_details) for h in prob_hints],
+            "sessions": [self.session_data(s) for s in sessions],
+            "submissions": [sanitize_submission(s, **self.reveal) for s in subs],
+            "hints": [hints.public_hint(h, show_details=self.options.show_details)
+                      for h in hints.for_problem(self.hint_record["hints"], enriched, tracker.identify)],
             "mashups": mashup_refs,
-            **({"statement": stmt_out} if include_statement else {}),
-            **({"code": code_out} if include_code else {}),
-            "coaching": coaching(problem=code_str),
+            **attached,
+            "coaching": self.coaching(problem=code),
         }
 
-    # --- Scope: single contest, virtual or live ---
-    if scope in ("vc", "live"):
-        kind = "live" if scope == "live" else "virtual"
-        rep = next((r for r in virtual.saved_reports(tracker.data, kind) if contest_id in ("latest", r["contestId"])), None)
-        mine, wanted = contest_notes.ContestNotes(notebook, kind), None if contest_id == "latest" else contest_id
+    # --- A mashup, or one letter of it ---
+
+    def mashup(self, selector, letter=None):
+        record = resolve_mashup(self.records, self.handle, selector, self.tracker)
+        mid, report = record["manifest"]["id"], record["reports"].get(self.handle)
+        state = mashup_state_summary(record, self.handle, self.tracker)
+        finished = bool(report and report["finished"])
+        letters = [p["letter"] for p in record["manifest"]["problems"]]
+        if letter is not None:
+            letter = letter.strip().upper()
+            if letter not in letters:
+                raise NotFoundError(f"mashup {mid} has no problem {letter!r} (letters: {', '.join(letters)})")
+            letters = [letter]
+        found_notes = [{"at": n["at"], "letter": n["letter"], "type": "note", "text": n["text"], "confidence": n.get("confidence"),
+                        "correct": n.get("correct"), "number": number}
+                       for number, n in enumerate(self.notebook.mashup_notes(mid), 1) if n["letter"] in letters]
+        found_hints = [self.shown.hint(h) for h in hints.find_hints(self.hint_store, self.handle, mashup_id=mid, letter=letter)]
+        later = mreport.upsolves(record, report, self.tracker) if finished else {"letters": {}, "events": []}
+        problems = {name: self.mashup_letter(record, report, name, later["letters"].get(name), found_hints) for name in letters}
+        if report is None:
+            self.missing("mashup_report", "mashup has no synced participation report yet",
+                         "pass --refresh or run `gitgud mashup report` after starting/finishing")
+        during, after = mashup_timelines(report, later["events"], found_notes, found_hints, letters)
+        benchmark = None
+        if self.options.benchmark and finished and not report["pending"]:
+            benchmark = mashup_benchmark_data(record, report, self.handle, self.options.benchmark_range, self.contest_data,
+                                              self.options.show_details, state["open_letters"])
+            if benchmark is None:
+                self.missing("benchmark", "original round standings not cached locally", "pass --refresh or run `gitgud mashup report` online")
+            else:
+                benchmark["letters"] = {name: benchmark["letters"][name] for name in letters}
+        participants = report["participants"] if report else []
+        return {
+            **self.header({"kind": "mashup", "selector": selector, "mashup_id": mid, "letter": letter}, state["synced_at"]),
+            "mashup": {
+                **state,
+                "mode": report["mode"] if report else None,
+                "problems": problems,
+                "contest_timeline": during,
+                "upsolve_timeline": after,
+                "benchmark": benchmark,
+                "participants": participants if len(participants) > 1 else [],
+            },
+            # Where the overview has them, too: a newer mashup may be the one that the user means.
+            "mashups": {"pointers": {k: v for k, v in classify_mashups(self.records, self.handle, self.tracker).items() if k in POINTERS}},
+            "coaching": self.coaching(objectives=True, mashup_id=mid),
+        }
+
+    def mashup_letter(self, record, report, letter, upsolve, found_hints):
+        """One letter. Which problem it is stays hidden until the contest is over and --show-details asks (its tags: --show-topics)."""
+        mid, gym, finished = record["manifest"]["id"], record["contest_id"], bool(report and report["finished"])
+        blind = not (finished and self.options.show_details)
+        original = mashup.source_problems(record, self.tracker.by_code).get(letter)
+        result = report["problems"].get(letter) if report else None
+        solved_at = result and result.get("solved_at")
+        entry = {
+            "letter": letter,
+            "gym_problem_url": f"https://codeforces.com/gym/{gym}/problem/{letter}" if gym else None,
+            "solved_in_contest": bool(result and result.get("solved")) if report else None,
+            "ac_elapsed_seconds": solved_at - report["started_at"] if solved_at is not None else None,
+            "since_previous_ac_seconds": mreport.own_gap(report, letter) if report else None,
+            "rejected": result.get("rejected") if result else None,
+            "attempts": result.get("attempts") if result else None,
+            "upsolve": upsolve,
+            "hints": [hints.public_hint(h, show_details=self.options.show_details, blind=blind) for h in found_hints
+                      if h["target"]["letter"] == letter],
+        }
+        if not blind:
+            entry["original"] = self.public_problem(original)
+        elif finished and self.options.show_topics and original:
+            entry["tags"] = list(original.get("tags", []))
+        if self.options.include_statement:
+            statement = artifacts.statement_for_mashup(self.cache_dir, mid, letter, gym_id=gym, original=None if blind else original)
+            entry["statement"] = artifacts.public_statement(statement, blind=blind) if statement else None
+            if statement is None:
+                self.missing(f"statement:{letter}", f"no cached statement for mashup {mid} letter {letter}",
+                             "capture from the Gym page with gitgud-statement.user.js or `gitgud statement save`")
+        if self.options.include_code:
+            entry["code"] = self.code_context(
+                {"kind": "mashup", "mashup_id": mid, "letter": letter},
+                stems=(f"{mid}/{letter}", f"{gym}{letter}" if gym else letter, letter), default_ok=bool(report and not finished),
+                blind=blind, closed_at=report["started_at"] + report["duration_seconds"] if finished else None)
+        return entry
+
+    # --- A contest, virtual or live ---
+
+    def contest(self, scope, wanted):
+        """`wanted`: a contest ID or "latest". Notes on a contest without a saved report are shown, too, and what is newer than what
+        is shown is always mentioned."""
+        tracker, kind = self.tracker, "live" if scope == "live" else "virtual"
+        report = next((r for r in virtual.saved_reports(tracker.data, kind) if wanted in ("latest", r["contestId"])), None)
+        mine, wanted = contest_notes.ContestNotes(self.notebook, kind), None if wanted == "latest" else wanted
         newest, synced = mine.without_report(tracker, wanted), virtual.participations(tracker, kind, wanted)
-        if rep is None and newest is None:
-            which = f"this {kind} contest ({contest_id})"
+        if report is None and newest is None:
+            which = f"this {kind} contest ({wanted})"
             if wanted is None:
                 which = f"your latest {kind} contest ({synced[0][0]})" if synced else f"any {kind} contest (latest)"
             raise NotFoundError(f"no saved report of {which}; refresh it first")
-        contest_id = rep["contestId"] if rep else newest["contest_id"]
-        found = contest_notes.evidence(notebook, tracker, kind, contest_id, rep, hints.mine(hint_store, handle)["hints"])
+        contest_id = report["contestId"] if report else newest["contest_id"]
+        found = contest_notes.evidence(self.notebook, tracker, kind, contest_id, report, self.hint_record["hints"])
         shown_at = found["note_timing"]["started_at"]
         # Later notes must not go unmentioned: on this contest, played again since, or on another one. Without a report, nor must
         # a later participation, because then what is shown is only the latest one with notes.
         later = [(start, contest_id) for start in mine.noted_starts(tracker, contest_id)]
         if newest and newest["contest_id"] != contest_id:
             later.append((newest["started_at"], newest["contest_id"]))
-        if rep is None:
+        if report is None:
             later += [(start, cid) for cid, start, _, _ in synced]
         start, cid = max(later, default=(shown_at, contest_id))
         if start > shown_at:
-            unavailable.append({"component": f"contest_report:{cid}",
-                                "reason": f"{mine.label(cid)}, {date_label(start)}, is later than what is shown here and has no saved report",
-                                "recovery": f"pass --refresh; `{mine.command} notes {cid}` shows any notes on it"})
-        if rep is None:
-            unavailable.append({"component": "contest_report", "reason": f"no saved report of {mine.label(contest_id)}, only the notes on it",
-                                "recovery": f"pass --refresh or run `{mine.command} {contest_id}` once there is a submission"})
+            self.missing(f"contest_report:{cid}",
+                         f"{mine.label(cid)}, {date_label(start)}, is later than what is shown here and has no saved report",
+                         f"pass --refresh; `{mine.command} notes {cid}` shows any notes on it")
+        if report is None:
+            self.missing("contest_report", f"no saved report of {mine.label(contest_id)}, only the notes on it",
+                         f"pass --refresh or run `{mine.command} {contest_id}` once there is a submission")
             # None, not []: nobody has checked yet which problems the user had seen.
-            rep = {"contestId": contest_id, "name": tracker.contests.get(contest_id, {}).get("name"), "prior_exposure": None,
-                   "started_at": shown_at if found["note_timing"]["source"] == "official" else None}
+            report = {"contestId": contest_id, "name": tracker.contests.get(contest_id, {}).get("name"), "prior_exposure": None,
+                      "started_at": shown_at if found["note_timing"]["source"] == "official" else None}
         if found["unassigned_notes"]:
-            unavailable.append({"component": "contest_notes",
-                                "reason": f"{notes.plural(len(found['unassigned_notes']), 'note')} on this contest can't be tied to a participation (unassigned_notes)",
-                                "recovery": "pass --refresh if the contest was played again since the last sync"})
+            self.missing("contest_notes", f"{notes.plural(len(found['unassigned_notes']), 'note')} on this contest can't be tied to a "
+                         "participation (unassigned_notes)", "pass --refresh if the contest was played again since the last sync")
         baseline = tracker.data.get("baseline", {})
         history = baseline.get("rating_history", [])
-        probs = []
-        for pr in found["problems"]:
-            probs.append({
-                "problem": sanitize_problem(pr["problem"], show_details, show_topics),
-                "status": pr.get("status"),
-                "attempts": pr.get("attempts"),
-                "failed_attempts": pr.get("failed_attempts"),
-                "first_submission_at": pr.get("first_submission_at"),
-                "solved_elapsed_seconds": pr.get("solved_elapsed_seconds"),
-                "points": pr.get("points"),
-                "note_count": pr["note_count"],
-                "upsolve": pr["upsolve"],
-            })
+        problems = [{"problem": self.public_problem(p["problem"]),
+                     **{field: p.get(field) for field in ("status", "attempts", "failed_attempts", "first_submission_at",
+                                                          "solved_elapsed_seconds", "points", "note_count", "upsolve")}}
+                    for p in found["problems"]]
         return {
-            **make_header({"kind": scope, "contest_id": contest_id}),
+            **self.header({"kind": scope, "contest_id": contest_id}),
             f"{kind}_contest": {
-                "contest_id": rep["contestId"], "name": rep["name"],
-                "started_at": rep["started_at"], "started_at_iso": iso_utc(rep["started_at"]),
-                "duration_seconds": rep.get("duration_seconds"), "finished": rep.get("finished"),
-                "score": rep.get("score"), "penalty": rep.get("penalty"), "scoring_validated": rep.get("scoring_validated"),
-                **(virtual.live_fields(rep) if scope == "live" else {}),
-                "rank": rep.get("rank"), "field_size": rep.get("field_size"),
-                "performance": rep.get("performance"), "prior_exposure": rep.get("prior_exposure", []),
-                **found, "problems": probs, "notes": rep.get("notes", []),  # `notes` are gitgud's remarks, not the user's
+                "contest_id": report["contestId"], "name": report["name"],
+                "started_at": report["started_at"], "started_at_iso": iso_utc(report["started_at"]),
+                **{field: report.get(field) for field in ("duration_seconds", "finished", "score", "penalty", "scoring_validated")},
+                **(virtual.live_fields(report) if scope == "live" else {}),
+                **{field: report.get(field) for field in ("rank", "field_size", "performance")},
+                "prior_exposure": report.get("prior_exposure", []),
+                **found, "problems": problems, "notes": report.get("notes", []),  # `notes` are gitgud's remarks, not the user's
             },
             "baseline": {**baseline, "rated_contests": len(history), "rating_history": history[-BASELINE_CONTESTS:]},
-            **({"live_vs_virtual": virtual.live_vs_virtual(tracker.data, now)} if scope == "live" else {}),
-            "coaching": coaching(**{f"{scope}_id": contest_id}),
+            **({"live_vs_virtual": virtual.live_vs_virtual(tracker.data, self.now)} if scope == "live" else {}),
+            "coaching": self.coaching(**{f"{scope}_id": contest_id}),
         }
 
-    # --- Default Scope: compact longitudinal overview ---
-    cutoff = now - days * DAY if days else None
-    window_sessions = [s for s in base_sessions if cutoff is None or s.get("ended_at", now) >= cutoff]
-    counts = Counter(s["status"] for s in window_sessions)
-    completed = [s for s in window_sessions if s["status"] == "solved"]
-    open_times = [s["elapsed_seconds"] for s in completed if s.get("elapsed_seconds") is not None]
-    spent_times = [s["spent_seconds"] for s in completed if "spent_seconds" in s]
-    finished_n = counts["solved"] + counts["given_up"]
-    felt_counts = Counter(s["felt"] for s in completed if "felt" in s)
-    assist_stats = hints.assistance_stats(window_sessions, hint_store, handle, tracker.identify)
+    # --- Everything of the last days, in short ---
 
-    # Confidence calibration from practice notes in window
-    note_attempts = notes.attempts(notebook, tracker, days, hints=hints.mine(hint_store, handle)["hints"])
-    cal_rows = [{"bucket": label, "graded": n, "avg_confidence": round(avg, 1) if avg is not None else None,
-                 "accuracy": round(acc, 4) if acc is not None else None}
-                for label, n, avg, acc in notes.calibration(note_attempts)]
+    def overview(self):
+        tracker, limit = self.tracker, self.options.limit
+        cutoff = self.now - self.options.days * DAY if self.options.days else float("-inf")
+        info = classify_mashups(self.records, self.handle, tracker)
+        # Virtual and live are separate lists, because only a live one has stakes.
+        contests = {kind: [contest_summary(r, kind) for r in virtual.saved_reports(tracker.data, kind) if r["started_at"] >= cutoff][:limit]
+                    for kind in virtual.KINDS}
+        coaching = None
+        if self.coach_store is not None:
+            coaching = coach.coaching_summary(self.coach_store, self.handle, *self.finished, self.now, self.user.get("created_at"),
+                                              *(coach.played_contests(virtual.saved_reports(tracker.data, kind)) for kind in ("virtual", "live")))
+        return {
+            **self.header({"kind": "overview", "days": self.options.days, "limit": limit}),
+            "active_problem": self.active_problem(),
+            "mashups": {
+                "pointers": {k: info[k] for k in POINTERS},
+                "total": len(info["summaries"]),
+                "recent": [m for m in info["summaries"] if m["created_at"] >= cutoff][:limit],
+            },
+            "practice": self.practice_summary(cutoff),
+            "virtual_contests": contests["virtual"],
+            "live_contests": contests["live"],
+            "live_vs_virtual": virtual.live_vs_virtual(tracker.data, self.now),
+            "contest_calibration": self.contest_calibration(),
+            "smart_topics": self.smart_topics(),
+            "coaching": coaching,
+        }
 
-    # Ideas written on contests and mashups: how many are still ungraded goes with it, since failed ones are easily left out
-    rated = contest_notes.rated_notes(notebook, tracker, mashup.contest_ends(records, handle), days)
-    contest_cal = {where: [{"bucket": label, "graded": n, "ungraded": left, "avg_confidence": round(avg, 1) if n else None,
-                            "accuracy": round(acc, 4) if n else None} for label, n, avg, acc, left in rows]
-                   for where, rows in notes.contest_calibration(rated).items()}
-
-    recent_sessions = [
-        serialize_session(s, notebook, tracker, hint_store, handle, show_details=show_details,
-                          show_topics=show_topics, include_timeline=False)
-        for s in sorted(window_sessions, key=lambda s: s.get("started_at", 0), reverse=True)[:limit]
-    ]
-
-    # Active problem compact summary
-    active = env["user"].get("active")
-    active_out = None
-    if active:
+    def active_problem(self):
+        active = self.user.get("active")
+        if not active:
+            return None
         sid = active.get("session_id")
-        active_session = next((tracker.live_session(s) for s in tracker.data["sessions"] if s["id"] == sid), None)
-        active_out = {
+        session = next((self.tracker.live_session(s) for s in self.tracker.data["sessions"] if s["id"] == sid), None)
+        given = hints.of_session(self.hint_record["hints"], session, self.tracker.identify) if session else []
+        return {
             "session_id": sid,
-            "problem": sanitize_problem(tracker.enrich(active), show_details, show_topics),
+            "problem": self.public_problem(self.tracker.enrich(active)),
             "picked_at": active.get("picked_at"),
-            "elapsed_open_seconds": now - active["picked_at"] if active.get("picked_at") else None,
+            "elapsed_open_seconds": self.now - active["picked_at"] if active.get("picked_at") else None,
             "profile": active.get("profile"),
             "chosen": bool(active.get("chosen")),
-            "note_count": len((notebook.sessions.get(sid) or {}).get("notes", [])) if sid else 0,
-            "hint_count": len(hints.of_session(hints.mine(hint_store, handle)["hints"], active_session, tracker.identify))
-                          if active_session else 0,
-            "attempts": active_session.get("attempts", 0) if active_session else 0,
+            "note_count": len((self.notebook.sessions.get(sid) or {}).get("notes", [])) if sid else 0,
+            "hint_count": len(given),
+            "attempts": session.get("attempts", 0) if session else 0,
         }
 
-    # Mashups pointers + recent summaries
-    mashup_info = classify_mashups(records, handle, tracker)
-    recent_mashups = [m for m in mashup_info["summaries"] if cutoff is None or m["created_at"] >= cutoff][:limit]
-
-    # Recent contests: virtual and live are separate lists, because only a live one has stakes
-    recent_contests = {kind: [
-        {"contest_id": r["contestId"], "name": r["name"], "started_at": r["started_at"],
-         "started_at_iso": iso_utc(r["started_at"]), "finished": r.get("finished"),
-         "solved": sum(1 for p in r.get("problems", []) if p.get("status") == "solved"),
-         "total_problems": len(r.get("problems", [])), "score": r.get("score"), "penalty": r.get("penalty"),
-         "performance": r.get("performance"), "prior_exposure": r.get("prior_exposure", []),
-         **(virtual.live_fields(r) if kind == "live" else {})}
-        for r in virtual.saved_reports(tracker.data, kind) if cutoff is None or r["started_at"] >= cutoff
-    ][:limit] for kind in virtual.KINDS}
-
-    # --smart topic priorities, only with show_topics: attempts on a letter that is still open count in
-    # them, and with a small sample the list is that problem's tags. None says that they were left out.
-    topics_out = None
-    if show_topics:
-        profile = tracker.topic_profile(env["min_rating"], env["max_rating"], env["training_window"])
-        ranked_topics = sorted(profile.items(), key=lambda item: (-item[1]["priority"], item[0]))[:training.TOPICS_SHOWN]
-        topics_out = [{"topic": t, "priority": round(info["priority"], 3), "observations": info["evidence"]}
-                      for t, info in ranked_topics]
-
-    return {
-        **make_header({"kind": "overview", "days": days, "limit": limit}),
-        "active_problem": active_out,
-        "mashups": {
-            "pointers": {k: mashup_info[k] for k in POINTERS},
-            "total": len(mashup_info["summaries"]),
-            "recent": recent_mashups,
-        },
-        "practice": {
-            "sessions_in_window": len(window_sessions),
+    def practice_summary(self, cutoff):
+        sessions = [s for s in self.practice if s.get("ended_at", self.now) >= cutoff]
+        counts = Counter(s["status"] for s in sessions)
+        completed = [s for s in sessions if s["status"] == "solved"]
+        open_times = [s["elapsed_seconds"] for s in completed if s.get("elapsed_seconds") is not None]
+        spent_times = [s["spent_seconds"] for s in completed if "spent_seconds" in s]
+        finished = counts["solved"] + counts["given_up"]
+        felt = Counter(s["felt"] for s in completed if "felt" in s)
+        attempts = notes.attempts(self.notebook, self.tracker, self.options.days, hints=self.hint_record["hints"])
+        recent = sorted(sessions, key=lambda s: s.get("started_at", 0), reverse=True)[:self.options.limit]
+        return {
+            "sessions_in_window": len(sessions),
             "counts": {k: counts[k] for k in ("solved", "given_up", "replaced", "active", "logged")},
-            "completion_rate": round(counts["solved"] / finished_n, 4) if finished_n else None,
+            "completion_rate": round(counts["solved"] / finished, 4) if finished else None,
             "median_open_seconds": statistics.median(open_times) if open_times else None,
             "median_reported_seconds": statistics.median(spent_times) if spent_times else None,
-            "felt": {f: felt_counts[f] for f in training.FEELINGS},
-            "assistance": assist_stats,
-            "confidence_calibration": cal_rows,
-            "recent_sessions": recent_sessions,
-        },
-        "virtual_contests": recent_contests["virtual"],
-        "live_contests": recent_contests["live"],
-        "live_vs_virtual": virtual.live_vs_virtual(tracker.data, now),
-        "contest_calibration": contest_cal,
-        "smart_topics": topics_out,
-        "coaching": coach.coaching_summary(coach_store, handle, fin_sessions, fin_mashups, now, env["user"].get("created_at"),
-                                           coach.played_contests(virtual.saved_reports(tracker.data, "virtual")),
-                                           coach.played_contests(virtual.saved_reports(tracker.data, "live")))
-                    if include_coaching else None,
-    }
+            "felt": {f: felt[f] for f in training.FEELINGS},
+            "assistance": hints.assistance_stats(sessions, self.hint_store, self.handle, self.tracker.identify),
+            "confidence_calibration": [{"bucket": label, "graded": n, "avg_confidence": rounded(avg, 1), "accuracy": rounded(acc)}
+                                       for label, n, avg, acc in notes.calibration(attempts)],
+            "recent_sessions": [self.session_data(s, timeline=False) for s in recent],
+        }
+
+    def contest_calibration(self):
+        """Ideas written on contests and mashups: how many are still ungraded goes with it, since failed ones are easily left out."""
+        rated = contest_notes.rated_notes(self.notebook, self.tracker, mashup.contest_ends(self.records, self.handle), self.options.days)
+        return {where: [{"bucket": label, "graded": n, "ungraded": left, "avg_confidence": rounded(avg, 1) if n else None,
+                         "accuracy": rounded(acc) if n else None} for label, n, avg, acc, left in rows]
+                for where, rows in notes.contest_calibration(rated).items()}
+
+    def smart_topics(self):
+        """--smart priorities, only with show_topics: attempts on a letter that is still open count in them, and with a small sample
+        the list is that problem's tags. None says that they were left out."""
+        if not self.options.show_topics:
+            return None
+        profile = self.tracker.topic_profile(self.options.min_rating, self.options.max_rating, self.options.training_window)
+        ranked = sorted(profile.items(), key=lambda item: (-item[1]["priority"], item[0]))[:training.TOPICS_SHOWN]
+        return [{"topic": t, "priority": round(info["priority"], 3), "observations": info["evidence"]} for t, info in ranked]
+
+
+def contest_summary(report, kind):
+    problems = report.get("problems", [])
+    return {"contest_id": report["contestId"], "name": report["name"], "started_at": report["started_at"],
+            "started_at_iso": iso_utc(report["started_at"]), "finished": report.get("finished"),
+            "solved": sum(p.get("status") == "solved" for p in problems), "total_problems": len(problems),
+            "score": report.get("score"), "penalty": report.get("penalty"),
+            "performance": report.get("performance"), "prior_exposure": report.get("prior_exposure", []),
+            **(virtual.live_fields(report) if kind == "live" else {})}
+
+
+def mashup_timelines(report, upsolve_events, found_notes, found_hints, letters):
+    """(events of the contest, events after it), oldest first. Without a report nobody knows when it ended: everything is in the first."""
+    more = found_notes + [{"at": h["created_at"], "letter": h["target"]["letter"], "type": "hint",
+                           **{field: h.get(field) for field in ("id", "level", "category", "phase", "text", "evaluation")}}
+                          for h in found_hints]
+    if report is None:
+        return sorted(more, key=lambda e: e["at"]), []
+    start, end = report["started_at"], report["started_at"] + report["duration_seconds"]
+
+    def submissions(events, field, since, source=False):
+        return [{"at": s["at"], field: s["at"] - since, "letter": s["letter"], "type": "submission",
+                 **({"source": s["source"]} if source else {}), "verdict": notes.verdict_label(s.get("verdict")), "submission_id": s.get("id")}
+                for s in events if s["letter"] in letters]
+
+    during = submissions(report["submissions"], "elapsed_seconds", start)
+    during += [{**e, "elapsed_seconds": e["at"] - start} for e in more if e["at"] < end]
+    after = [{**e, "since_end_seconds": e["at"] - end} for e in more if e["at"] >= end]
+    after += submissions(upsolve_events, "since_end_seconds", end, source=True)
+    return sorted(during, key=lambda e: e["at"]), sorted(after, key=lambda e: e["at"])
 
 
 # --- Document rendering (built from the exact same dict!) -----------------------
@@ -963,129 +877,126 @@ def exposure_label(report):
     return f"{', '.join(map(str, seen))} attempted before" if seen else "none"
 
 
+def or_dash(value, label=str):
+    return "—" if value is None else label(value)
+
+
+def solved_cell(m):
+    return or_dash(m["solved_count"], lambda count: f"{count}/{m['problem_count']}")
+
+
+def problem_title(p):
+    return f"{p['contestId']}{p['index']} · {p.get('name', '')}"
+
+
 def digest_document(data, terminal=False):
     """Render any digest dict as a gitgud_render document (Markdown or terminal)."""
-    scope = data["scope"]
-    fresh = data["freshness"]
-    doc = [title(f"gitgud digest · {data['handle']} · {scope['kind']}")]
-    fresh_fields = [("Freshness", f"{fresh['mode']} ({date_label(fresh['generated_at'])})")]
+    scope, fresh = data["scope"], data["freshness"]
+    facts = [("Freshness", f"{fresh['mode']} ({date_label(fresh['generated_at'])})")]
     if fresh["submissions_age_seconds"] is not None:
-        fresh_fields.append(("Submissions sync", f"{duration_label(fresh['submissions_age_seconds'])} ago"))
+        facts.append(("Submissions sync", f"{duration_label(fresh['submissions_age_seconds'])} ago"))
     if fresh["stale_warnings"]:
-        fresh_fields.append(("Warnings", "; ".join(fresh["stale_warnings"])))
+        facts.append(("Warnings", "; ".join(fresh["stale_warnings"])))
     if fresh["unavailable"]:
-        fresh_fields.append(("Unavailable", "; ".join(f"{u['component']}: {u['reason']}" for u in fresh["unavailable"])))
+        facts.append(("Unavailable", "; ".join(f"{u['component']}: {u['reason']}" for u in fresh["unavailable"])))
     if data["coaching"] is None:
-        fresh_fields.append(("Coaching", "left out (--no-coaching); `gitgud coach` shows it"))
-    doc.append(fields(fresh_fields))
+        facts.append(("Coaching", "left out (--no-coaching); `gitgud coach` shows it"))
+    blocks = {"overview": overview_blocks, "current": session_blocks, "session": session_blocks, "mashup": mashup_blocks,
+              "problem": problem_blocks, "vc": contest_blocks, "live": contest_blocks}[scope["kind"]]
+    return [title(f"gitgud digest · {data['handle']} · {scope['kind']}"), fields(facts), *blocks(data)]
 
-    kind = scope["kind"]
-    if kind == "overview":
-        if data["active_problem"]:
-            ap = data["active_problem"]
-            p = ap["problem"]
-            doc += [heading("Active problem"),
-                    fields([("Problem", f"{p['contestId']}{p['index']} · {p.get('name', '')}"),
-                            ("Open", duration_label(ap["elapsed_open_seconds"]) + " (including breaks)"),
-                            ("Notes / Hints", f"{ap['note_count']} notes · {ap['hint_count']} hints")])]
-        ptrs = data["mashups"]["pointers"]
-        doc += [heading("Mashups"),
-                fields([("Latest generated", ptrs["latest_generated"] or "none"),
-                        ("Latest started", ptrs["latest_started"] or "none"),
-                        ("Latest finished", ptrs["latest_finished"] or "none"),
-                        ("Upsolving", ", ".join(ptrs["currently_upsolving"]) or "none")])]
-        if data["mashups"]["recent"]:
-            doc.append(table([("ID", "<"), ("Preset", "<"), ("State", "<"), ("Solved", ">"), ("Open", "<")],
-                             [[m["local_id"], m["preset"] or "—",
-                               "finished" if m["finished"] else ("started" if m["started"] else "generated"),
-                               f"{m['solved_count']}/{m['problem_count']}" if m["solved_count"] is not None else "—",
-                               ",".join(m["open_letters"]) or "—"] for m in data["mashups"]["recent"]]))
-        pr = data["practice"]
-        a = pr["assistance"]
-        doc += [heading("Practice summary"),
-                fields([("Sessions", f"{pr['sessions_in_window']} ({pr['counts']['solved']} solved, {pr['counts']['given_up']} given up)"),
-                        ("Completion rate", f"{100 * pr['completion_rate']:.0f}%" if pr["completion_rate"] is not None else "—"),
-                        ("Median time", f"reported {duration_label(pr['median_reported_seconds'])} · open {duration_label(pr['median_open_seconds'])} (incl. breaks)"),
-                        ("Assistance", f"{a['independent']} independent · {a['no_recorded_assistance']} no recorded · {a['assisted']} assisted · {a['unknown']} unknown")])]
-        if pr["recent_sessions"]:
-            doc.append(table([("Session", "<"), ("Problem", "<"), ("Status", "<"), ("Reported", ">"), ("Assist", "<")],
-                             [[s["session_id"][:8], f"{s['problem']['contestId']}{s['problem']['index']}",
-                               s["status"], duration_label(s["spent_seconds"]) if s["spent_seconds"] is not None else "—",
-                               s["assistance"]["status"]] for s in pr["recent_sessions"]]))
-        if data["live_contests"]:
-            doc += [heading("Recent live contests"),
-                    table([("Contest", ">"), ("Solved", ">"), ("Perf", ">"), ("Rating", "<"), ("Name", "<")],
-                          [[str(v["contest_id"]), f"{v['solved']}/{v['total_problems']}",
-                            f"{v['performance']['bound']}{v['performance']['rating']}" if v.get("performance") else "—",
-                            virtual.rating_label(v), v["name"]] for v in data["live_contests"]]),
-                    *virtual.comparison_blocks(data["live_vs_virtual"])]
-        if data["virtual_contests"]:
-            doc += [heading("Recent virtual contests"),
-                    table([("Contest", ">"), ("Solved", ">"), ("Perf", ">"), ("Prior exposure", "<"), ("Name", "<")],
-                          [[str(v["contest_id"]), f"{v['solved']}/{v['total_problems']}",
-                            f"{v['performance']['bound']}{v['performance']['rating']}" if v.get("performance") else "—",
-                            exposure_label(v), v["name"]] for v in data["virtual_contests"]])]
-        if data["smart_topics"]:
-            doc += [heading("Weak topics (--smart)"),
-                    table([("Topic", "<"), ("Priority", ">"), ("Obs", ">")],
-                          [[t["topic"], f"{t['priority']:.2f}", str(t["observations"])] for t in data["smart_topics"]])]
-        if data["coaching"] is not None:
-            doc += [heading("Coaching"), *coach.summary_document(data["coaching"])[1:]]
-        return doc
 
-    if kind in ("current", "session"):
-        s = data["session"]
-        p = s["problem"]
-        doc += [heading(f"{p['contestId']}{p['index']} · {p.get('name', '')}"),
-                fields([("Session", s["session_id"]), ("Status", s["status"]),
-                        ("Open", duration_label(s["elapsed_open_seconds"]) + " (including breaks)"),
-                        ("Reported", duration_label(s["spent_seconds"]) if s["spent_seconds"] is not None else "—"),
-                        ("Assistance", s["assistance"]["status"])])]
-        if s.get("timeline"):
-            doc += [heading("Timeline", 3),
-                    table([("Min", ">"), ("Type", "<"), ("Detail", "<")],
-                          [[str(ev.get("minute", "—")), ev["type"],
-                            ev.get("text") or ev.get("verdict") or ""] for ev in s["timeline"]])]
-        return doc + attachment_blocks(s)
-
-    if kind == "mashup":
-        m = data["mashup"]
-        doc += [heading(f"Mashup {m['local_id']} ({m['preset']})"),
-                fields([("Gym", str(m["contest_id"] or "unattached")),
-                        ("State", "finished" if m["finished"] else ("in progress" if m["started"] else "generated")),
-                        ("Solved", f"{m['solved_count']}/{m['problem_count']}" if m["solved_count"] is not None else "—"),
-                        ("Open letters", ", ".join(m["open_letters"]) or "none")])]
-        rows = []
-        for letter, info in m["problems"].items():
-            ac = duration_label(info["ac_elapsed_seconds"]) if info["ac_elapsed_seconds"] is not None else "—"
-            up = "upsolved" if info.get("upsolve") and info["upsolve"].get("solved_at") else "—"
-            rows.append([letter, "solved" if info["solved_in_contest"] else ("unsolved" if info["solved_in_contest"] is False else "—"),
-                         ac, str(info["rejected"]) if info["rejected"] is not None else "—", up, str(len(info["hints"]))])
-        doc.append(table([("Letter", "<"), ("Result", "<"), ("AC", ">"), ("Rej", ">"), ("Upsolve", "<"), ("Hints", ">")], rows))
-        if m["contest_timeline"]:
-            doc += [heading("Contest timeline", 3), mashup_events(m["contest_timeline"], "Elapsed", "elapsed_seconds")]
-        if m["upsolve_timeline"]:
-            doc += [heading("Upsolve timeline", 3), mashup_events(m["upsolve_timeline"], "Since end", "since_end_seconds")]
-        return doc + [block for letter, info in m["problems"].items() for block in attachment_blocks(info, f"{letter}: ")]
-
-    if kind == "problem":
-        p = data["problem"]
-        doc += [heading(f"{p['contestId']}{p['index']} · {p.get('name', '')}"),
-                fields([("Solved", "yes" if data["solved"] else "no"),
-                        ("Sessions", str(len(data["sessions"]))), ("Submissions", str(len(data["submissions"]))),
-                        ("Hints", str(len(data["hints"])))])]
-        return doc + attachment_blocks(data)
-
-    if kind in ("vc", "live"):
-        vc = data["live_contest" if kind == "live" else "virtual_contest"]
-        perf = vc.get("performance")
-        doc += [heading(f"{'Live' if kind == 'live' else 'Virtual'} contest {vc['contest_id']}" + (f" · {vc['name']}" if vc["name"] else "")),
-                fields([("Performance", f"{perf['bound']}{perf['rating']}" if perf else "unavailable"),
-                        ("Score / Penalty", f"{vc['score']} / {vc['penalty']}" if vc["score"] is not None else "unavailable"),
-                        *([("Rating", virtual.rating_label(vc))] if kind == "live" else []),
-                        ("Prior exposure", exposure_label(vc))])]
-        doc += virtual.comparison_blocks(data["live_vs_virtual"]) if kind == "live" else []
-        doc += [items(vc["notes"], style="dim")] if vc["notes"] else []
-        return doc + contest_notes.blocks(vc, "live" if kind == "live" else "virtual", vc["contest_id"])
-
+def overview_blocks(data):
+    doc, active, pointers = [], data["active_problem"], data["mashups"]["pointers"]
+    if active:
+        doc += [heading("Active problem"),
+                fields([("Problem", problem_title(active["problem"])),
+                        ("Open", duration_label(active["elapsed_open_seconds"]) + " (including breaks)"),
+                        ("Notes / Hints", f"{active['note_count']} notes · {active['hint_count']} hints")])]
+    doc += [heading("Mashups"),
+            fields([("Latest generated", pointers["latest_generated"] or "none"),
+                    ("Latest started", pointers["latest_started"] or "none"),
+                    ("Latest finished", pointers["latest_finished"] or "none"),
+                    ("Upsolving", ", ".join(pointers["currently_upsolving"]) or "none")])]
+    if data["mashups"]["recent"]:
+        doc.append(table([("ID", "<"), ("Preset", "<"), ("State", "<"), ("Solved", ">"), ("Open", "<")],
+                         [[m["local_id"], m["preset"] or "—",
+                           "finished" if m["finished"] else ("started" if m["started"] else "generated"),
+                           solved_cell(m), ",".join(m["open_letters"]) or "—"] for m in data["mashups"]["recent"]]))
+    practice = data["practice"]
+    helped = practice["assistance"]
+    doc += [heading("Practice summary"),
+            fields([("Sessions", f"{practice['sessions_in_window']} ({practice['counts']['solved']} solved, {practice['counts']['given_up']} given up)"),
+                    ("Completion rate", or_dash(practice["completion_rate"], lambda rate: f"{100 * rate:.0f}%")),
+                    ("Median time", f"reported {duration_label(practice['median_reported_seconds'])} · open {duration_label(practice['median_open_seconds'])} (incl. breaks)"),
+                    ("Assistance", f"{helped['independent']} independent · {helped['no_recorded_assistance']} no recorded · {helped['assisted']} assisted · {helped['unknown']} unknown")])]
+    if practice["recent_sessions"]:
+        doc.append(table([("Session", "<"), ("Problem", "<"), ("Status", "<"), ("Reported", ">"), ("Assist", "<")],
+                         [[s["session_id"][:8], f"{s['problem']['contestId']}{s['problem']['index']}", s["status"],
+                           or_dash(s["spent_seconds"], duration_label), s["assistance"]["status"]] for s in practice["recent_sessions"]]))
+    for name, label, extra, cell in (("live_contests", "Recent live contests", "Rating", virtual.rating_label),
+                                     ("virtual_contests", "Recent virtual contests", "Prior exposure", exposure_label)):
+        if data[name]:
+            doc += [heading(label), table([("Contest", ">"), ("Solved", ">"), ("Perf", ">"), (extra, "<"), ("Name", "<")],
+                                          [[str(v["contest_id"]), f"{v['solved']}/{v['total_problems']}",
+                                            virtual.performance_label(v) or "—", cell(v), v["name"]] for v in data[name]])]
+            doc += virtual.comparison_blocks(data["live_vs_virtual"]) if name == "live_contests" else []
+    if data["smart_topics"]:
+        doc += [heading("Weak topics (--smart)"),
+                table([("Topic", "<"), ("Priority", ">"), ("Obs", ">")],
+                      [[t["topic"], f"{t['priority']:.2f}", str(t["observations"])] for t in data["smart_topics"]])]
+    if data["coaching"] is not None:
+        doc += [heading("Coaching"), *coach.summary_document(data["coaching"])[1:]]
     return doc
+
+
+def session_blocks(data):
+    s = data["session"]
+    doc = [heading(problem_title(s["problem"])),
+           fields([("Session", s["session_id"]), ("Status", s["status"]),
+                   ("Open", duration_label(s["elapsed_open_seconds"]) + " (including breaks)"),
+                   ("Reported", or_dash(s["spent_seconds"], duration_label)),
+                   ("Assistance", s["assistance"]["status"])])]
+    if s["timeline"]:
+        doc += [heading("Timeline", 3),
+                table([("Min", ">"), ("Type", "<"), ("Detail", "<")],
+                      [[str(e.get("minute", "—")), e["type"], e.get("text") or e.get("verdict") or ""] for e in s["timeline"]])]
+    return doc + attachment_blocks(s)
+
+
+def mashup_blocks(data):
+    m = data["mashup"]
+    results = {True: "solved", False: "unsolved", None: "—"}
+    doc = [heading(f"Mashup {m['local_id']} ({m['preset']})"),
+           fields([("Gym", str(m["contest_id"] or "unattached")),
+                   ("State", "finished" if m["finished"] else ("in progress" if m["started"] else "generated")),
+                   ("Solved", solved_cell(m)), ("Open letters", ", ".join(m["open_letters"]) or "none")]),
+           table([("Letter", "<"), ("Result", "<"), ("AC", ">"), ("Rej", ">"), ("Upsolve", "<"), ("Hints", ">")],
+                 [[letter, results[info["solved_in_contest"]], or_dash(info["ac_elapsed_seconds"], duration_label),
+                   or_dash(info["rejected"]), "upsolved" if info["upsolve"] and info["upsolve"]["solved_at"] else "—",
+                   str(len(info["hints"]))] for letter, info in m["problems"].items()])]
+    if m["contest_timeline"]:
+        doc += [heading("Contest timeline", 3), mashup_events(m["contest_timeline"], "Elapsed", "elapsed_seconds")]
+    if m["upsolve_timeline"]:
+        doc += [heading("Upsolve timeline", 3), mashup_events(m["upsolve_timeline"], "Since end", "since_end_seconds")]
+    return doc + [block for letter, info in m["problems"].items() for block in attachment_blocks(info, f"{letter}: ")]
+
+
+def problem_blocks(data):
+    return [heading(problem_title(data["problem"])),
+            fields([("Solved", "yes" if data["solved"] else "no"),
+                    ("Sessions", str(len(data["sessions"]))), ("Submissions", str(len(data["submissions"]))),
+                    ("Hints", str(len(data["hints"])))]), *attachment_blocks(data)]
+
+
+def contest_blocks(data):
+    live = data["scope"]["kind"] == "live"
+    contest = data["live_contest" if live else "virtual_contest"]
+    doc = [heading(f"{'Live' if live else 'Virtual'} contest {contest['contest_id']}" + (f" · {contest['name']}" if contest["name"] else "")),
+           fields([("Performance", virtual.performance_label(contest) or "unavailable"),
+                   ("Score / Penalty", f"{contest['score']} / {contest['penalty']}" if contest["score"] is not None else "unavailable"),
+                   *([("Rating", virtual.rating_label(contest))] if live else []),
+                   ("Prior exposure", exposure_label(contest))])]
+    doc += virtual.comparison_blocks(data["live_vs_virtual"]) if live else []
+    doc += [items(contest["notes"], style="dim")] if contest["notes"] else []
+    return doc + contest_notes.blocks(contest, "live" if live else "virtual", contest["contest_id"])

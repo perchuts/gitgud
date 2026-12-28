@@ -29,7 +29,7 @@ import secrets
 from collections import defaultdict
 
 from gitgud_render import Span, fields, heading, items, para, table, title
-from gitgud_training import (DAY, GitgudError, NotFoundError, ValidationError, date_label, update_json_file)
+from gitgud_training import DAY, MIN_ID_PREFIX, GitgudError, NotFoundError, ValidationError, date_label, update_json_file
 
 STORE_VERSION = 1
 REVIEW_SCOPES = ("problem", "session", "mashup", "vc", "live", "period", "general")
@@ -40,7 +40,6 @@ CONFIDENCE_LEVELS = ("low", "medium", "high")
 HYPOTHESIS_STATUSES = ("open", "refuted", "outdated")
 EVIDENCE_FIELDS = {"supporting": "supporting_refs", "contradicting": "contradicting_refs", "inconclusive": "inconclusive_refs"}
 EVENT_KINDS = ("mashup", "session", "vc", "live", "problem")
-MIN_ID_PREFIX = 6               # a shorter prefix of a mashup or session ID isn't taken for it
 OBJECTIVE_STATUSES = ("proposed", "active", "completed", "abandoned", "superseded")
 CLOSED_STATUSES = ("completed", "abandoned", "superseded")
 HORIZON_KINDS = ("mashups", "sessions", "days", "date")

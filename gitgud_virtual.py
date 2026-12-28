@@ -310,7 +310,7 @@ def report_document(report, baseline, show_topics=False, show_details=False, ter
                 f"Solved {solved}/{len(report['problems'])} · {score}")]
     perf = report.get("performance")
     if perf:
-        facts = [("Performance", f"{perf['bound']}{perf['rating']} (Elo expected-rank model; rank {report['rank']:g} "
+        facts = [("Performance", f"{performance_label(report)} (Elo expected-rank model; rank {report['rank']:g} "
                                  f"in a field of {report['field_size']} rated opponents)")]
         change = report.get("rating_change")
         if change:
@@ -427,6 +427,12 @@ def live_fields(report):
             "official_rank": report.get("official_rank"), "rating_change": report.get("rating_change")}
 
 
+def performance_label(report):
+    """e.g. "~2150", "" without an estimate."""
+    perf = report.get("performance")
+    return f"{perf['bound']}{perf['rating']}" if perf else ""
+
+
 def rating_label(fields_of_live):
     change = fields_of_live["rating_change"]
     if change:
@@ -444,9 +450,8 @@ def history_document(data, kind="virtual", now=0):
                             f" after a {kind} contest."])]
     rows = []
     for report in reports:
-        perf = report.get("performance")
         rows.append([str(report["contestId"]), date_label(report["started_at"]),
-                     f"{perf['bound']}{perf['rating']}" if perf else Span("unavailable", "dim"), *([rating_label(live_fields(report))] if live else []), report["name"]])
+                     performance_label(report) or Span("unavailable", "dim"), *([rating_label(live_fields(report))] if live else []), report["name"]])
     doc.append(table([("Contest", ">"), ("Started", "<"), ("Performance", ">"), *([("Rating", "<")] if live else []), ("Round", "<")], rows))
     return doc + (comparison_blocks(live_vs_virtual(data, now)) if live else [])
 

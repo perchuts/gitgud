@@ -113,17 +113,13 @@ def mashup_practice(args, history, sync):
     online gitgud command) and syncs the public history only when `sync(that log)` is true, never
     with --offline. The cached catalog is enough to match shared Div. 1/2 copies, so it is only
     downloaded when missing or with --refresh-catalog."""
-    cached = core.load_json(core.CATALOG_CACHE)
-    problemset, contests = cached.get("problemset") or {"problems": []}, cached.get("contests", [])
+    catalog, _, tracker = core.cached_tracker(args.handle)
     records = history.for_handle(args.handle)
-    contest_by_id = core.index_contests(contests)
-    user = core.load_user(core.load_cache()[0], args.handle)
-    tracker = training.Tracker(user["training"], problemset["problems"], contest_by_id,
-                               lambda p: core.problem_identity(p, contest_by_id), core.now_ts())
     mashup.apply_history(tracker, records, args.handle)
     if args.offline or not sync(tracker):
         return tracker
-    if not cached.get("problemset") or not contests or args.refresh_catalog:
+    problemset, contests = catalog.get("problemset"), catalog.get("contests")
+    if not problemset or not contests or args.refresh_catalog:
         problemset, contests = core.load_catalog(not args.no_progress, refresh=args.refresh_catalog)
     cache, read, _, tracker = core.sync_tracker(args, args.handle, problemset, core.index_contests(contests), records)
     core.save_cache(cache, read)

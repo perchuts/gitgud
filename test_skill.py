@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import gitgud
+import gitgud_core
 import gitgud_skill as skill
 import gitgud_training as training
 
@@ -49,7 +50,7 @@ class SkillTests(unittest.TestCase):
             "CONTEST_ID": "1975", "ID": "obj_1234567890ab", "FILE": "/tmp/sol.cpp",
             "LETTER": "D", "L": "D", "D": "D",
         }
-        with patch.object(gitgud, "CONFIG_FILE", str(self.home / "empty_config")):
+        with patch.object(gitgud_core, "CONFIG_FILE", str(self.home / "empty_config")):
             for path in files:
                 text = path.read_text(encoding="utf-8")
                 # Match commands in fenced bash blocks or inline backticks starting with `gitgud `
@@ -232,7 +233,7 @@ class SkillTests(unittest.TestCase):
         # Step 1: Practice session 1 active
         training.save_json(user_cache, {
             "tester": {
-                "last_checked": t0, "submission_format": gitgud.SUBMISSION_FORMAT,
+                "last_checked": t0, "submission_format": gitgud_core.SUBMISSION_FORMAT,
                 "active": {**prob1, "picked_at": t0, "session_id": "sess_001"},
                 "suggestions": [],
                 "training": {
@@ -366,7 +367,7 @@ class SkillTests(unittest.TestCase):
             "updated_at": t0, "contests": [{"id": 1817, "name": "Codeforces Round 869 (Div. 1)", "startTimeSeconds": t0 - 86400}],
             "problemset": {"problems": problems, "problemStatistics": []}})
         training.save_json(self.home / "k" / "gitgud" / "solved_cache.json", {"tester": {
-            "created_at": t0, "last_checked": t0, "submission_format": gitgud.SUBMISSION_FORMAT, "active": None, "suggestions": [],
+            "created_at": t0, "last_checked": t0, "submission_format": gitgud_core.SUBMISSION_FORMAT, "active": None, "suggestions": [],
             "training": {"submissions": {}, "virtual_reports": {}, "sessions": [
                 {"id": f"sess_00{n}", "problem": p, "started_at": t0 + n * 10000, "ended_at": t0 + n * 10000 + 3000, "status": "solved",
                  "elapsed_seconds": 3000, "attempts": 1, "failed_attempts": 0} for n, p in enumerate(problems, 1)]}}})

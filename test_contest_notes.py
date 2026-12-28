@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import gitgud
+import gitgud_core
 import gitgud_mashup as mashup
 import gitgud_training as training
 from test_training import START, make_problem, make_standings, make_submission
@@ -34,9 +35,9 @@ class ContestNotesCase(unittest.TestCase):
         self.parallel = []  # IDs of contests with the problems of ROUND, at the same time
         for name, value in (("CONFIG_FILE", self.root / "config"), ("NOTES_FILE", self.notes_path), ("USER_CACHE", self.user_path),
                             ("CATALOG_CACHE", self.root / "cache" / "catalog_cache.json")):
-            self.patch(gitgud, name, str(value))
-        self.patch(gitgud, "now_ts", side_effect=lambda: self.now)
-        self.api = self.patch(gitgud, "get_json", side_effect=self.answer)
+            self.patch(gitgud_core, name, str(value))
+        self.patch(gitgud_core, "now_ts", side_effect=lambda: self.now)
+        self.api = self.patch(gitgud_core, "get_json", side_effect=self.answer)
 
     def patch(self, *args, **options):
         patcher = patch.object(*args, **options)
@@ -398,7 +399,7 @@ class ReportTests(PlayedCase):
         self.gitgud(2 * HOUR + 700, "vc", "note", "C", "it was parity", "80")
         self.gitgud(2 * HOUR + 700, "vc", "grade", "2+", "7+")
         (report, *others), cache = results()
-        user, tracker = cache["tester"], gitgud.offline_tracker("tester")
+        user, tracker = cache["tester"], gitgud_core.offline_tracker("tester")
         (saved,) = user["training"]["virtual_reports"].values()
         self.assertTrue(saved["performance"] and saved["prior_exposure"], "there is something to change")
         notebook = json.loads(self.notes_path.read_text(encoding="utf-8"))["tester"]

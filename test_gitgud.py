@@ -11,6 +11,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import gitgud
+import gitgud_cli
+import gitgud_core
 import gitgud_notes
 
 
@@ -29,7 +31,7 @@ def problem(contest_id, index, name=TITLE, rating=2300):
 
 
 def submission(p, timestamp=ROUND_START + 100, verdict="OK", identifier=None):
-    return {"id": identifier or f"{gitgud.problem_key(p)}:{timestamp}", "problem": p,
+    return {"id": identifier or f"{gitgud_core.problem_key(p)}:{timestamp}", "problem": p,
             "creationTimeSeconds": timestamp, "verdict": verdict}
 
 
@@ -50,7 +52,7 @@ class GitgudTests(unittest.TestCase):
             ("CONFIG_FILE", str(Path(directory.name) / "config")),
             ("NOTES_FILE", str(Path(directory.name) / "data" / "notes.json")),
         ):
-            patcher = patch.object(gitgud, name, value)
+            patcher = patch.object(gitgud_core, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -66,7 +68,7 @@ class GitgudTests(unittest.TestCase):
             problem(1700, "B", "One more task"),
         ]
         self.submissions = []
-        api = patch.object(gitgud, "get_json", side_effect=self.api_response)
+        api = patch.object(gitgud_core, "get_json", side_effect=self.api_response)
         self.api = api.start()
         self.addCleanup(api.stop)
         self.save_catalog()
@@ -78,7 +80,7 @@ class GitgudTests(unittest.TestCase):
 
     def save_catalog(self):
         self.catalog_path.write_text(json.dumps({
-            "updated_at": gitgud.now_ts(),
+            "updated_at": gitgud_core.now_ts(),
             "contests": self.contests,
             "problemset": {
                 "problems": self.problems,
@@ -190,17 +192,17 @@ class GitgudTests(unittest.TestCase):
             with self.subTest(field=changed_field):
                 contests = copy.deepcopy(self.contests)
                 contests[1][changed_field] = changed_value
-                lookup = gitgud.index_contests(contests)
+                lookup = gitgud_core.index_contests(contests)
                 self.assertEqual(
-                    gitgud.problem_identity(problem(1693, "C"), lookup)
-                    == gitgud.problem_identity(problem(1694, "E"), lookup), same)
-        lookup = gitgud.index_contests(self.contests)
+                    gitgud_core.problem_identity(problem(1693, "C"), lookup)
+                    == gitgud_core.problem_identity(problem(1694, "E"), lookup), same)
+        lookup = gitgud_core.index_contests(self.contests)
         # 1700 ran alone: there, equal titles are subproblems (C1 and C2 of the ABBYY Cups).
-        self.assertNotEqual(gitgud.problem_identity(problem(1700, "C1"), lookup),
-                            gitgud.problem_identity(problem(1700, "C2"), lookup))
+        self.assertNotEqual(gitgud_core.problem_identity(problem(1700, "C1"), lookup),
+                            gitgud_core.problem_identity(problem(1700, "C2"), lookup))
         self.assertNotEqual(
-            gitgud.problem_identity(problem(1693, "C", "Task (Easy Version)"), lookup),
-            gitgud.problem_identity(problem(1694, "E", "Task (Hard Version)"), lookup),
+            gitgud_core.problem_identity(problem(1693, "C", "Task (Easy Version)"), lookup),
+            gitgud_core.problem_identity(problem(1694, "E", "Task (Hard Version)"), lookup),
         )
 
     def test_contest_divisions(self):
@@ -219,7 +221,7 @@ class GitgudTests(unittest.TestCase):
         }
         for name, expected in cases.items():
             with self.subTest(name=name):
-                self.assertEqual(gitgud.contest_divisions(name), expected)
+                self.assertEqual(gitgud_core.contest_divisions(name), expected)
 
     def test_global_rounds_are_combined_rounds(self):
         self.contests.append({"id": 1800, "name": "Codeforces Global Round 26", "startTimeSeconds": ROUND_START})
@@ -235,18 +237,18 @@ class GitgudTests(unittest.TestCase):
                 self.assertIn("No unsolved", self.run_cli("--divs", divs))
 
     def test_config_file_supplies_defaults_that_flags_override(self):
-        Path(gitgud.CONFIG_FILE).write_text("# my defaults\n--handle tester\n--divs 2 --show-details\n")
+        Path(gitgud_core.CONFIG_FILE).write_text("# my defaults\n--handle tester\n--divs 2 --show-details\n")
         args = gitgud.parse_args(["--divs", "1"])
         self.assertEqual((args.handle, args.divs, args.show_details), ("tester", {"1"}, True))
-        Path(gitgud.CONFIG_FILE).unlink()
+        Path(gitgud_core.CONFIG_FILE).unlink()
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             gitgud.parse_args([])  # --handle is required without a config
 
     def test_config_opens_new_file_without_a_handle_or_sync(self):
         path = self.cache_path.parent / "my settings" / "gitgud" / "config"
-        with patch.object(gitgud, "CONFIG_FILE", str(path)), \
+        with patch.object(gitgud_core, "CONFIG_FILE", str(path)), \
                 patch.dict(os.environ, VISUAL='"my editor" --wait', EDITOR="ignored"), \
-                patch("gitgud.subprocess.run") as launch:
+                patch("gitgud_cli.subprocess.run") as launch:
             launch.return_value.returncode = 0
             gitgud.main(["config"])
             launch.assert_called_once_with(["my editor", "--wait", str(path)])
@@ -256,10 +258,10 @@ class GitgudTests(unittest.TestCase):
 
     def test_config_can_show_and_edit_a_broken_profile_verbatim(self):
         text = '# settings\n[test]\n--divs "unfinished'
-        path = Path(gitgud.CONFIG_FILE)
+        path = Path(gitgud_core.CONFIG_FILE)
         path.write_text(text)
         with patch.dict(os.environ, VISUAL="", EDITOR="code --wait"), \
-                patch("gitgud.subprocess.run") as launch:
+                patch("gitgud_cli.subprocess.run") as launch:
             launch.return_value.returncode = 0
             with redirect_stdout(io.StringIO()) as output:
                 gitgud.main(["config", "--show"])
@@ -273,21 +275,21 @@ class GitgudTests(unittest.TestCase):
     def test_config_read_only_options_do_not_create_a_file(self):
         with redirect_stdout(io.StringIO()) as output:
             gitgud.main(["config", "--path"])
-        self.assertEqual(output.getvalue(), f"{gitgud.CONFIG_FILE}\n")
+        self.assertEqual(output.getvalue(), f"{gitgud_core.CONFIG_FILE}\n")
         with self.assertRaisesRegex(SystemExit, "gitgud config"):
             gitgud.main(["config", "--show"])
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             gitgud.main(["config", "--path", "--show"])
-        self.assertFalse(Path(gitgud.CONFIG_FILE).exists())
+        self.assertFalse(Path(gitgud_core.CONFIG_FILE).exists())
         self.api.assert_not_called()
 
     def test_config_editor_fallback_and_errors(self):
-        with patch.dict(os.environ, VISUAL="", EDITOR=""), patch("gitgud.shutil.which", return_value=None), \
-                patch("gitgud.subprocess.run") as launch:
+        with patch.dict(os.environ, VISUAL="", EDITOR=""), patch("gitgud_cli.shutil.which", return_value=None), \
+                patch("gitgud_cli.subprocess.run") as launch:
             launch.return_value.returncode = 2
             with self.assertRaisesRegex(SystemExit, "exited with status 2"):
                 gitgud.main(["config"])
-            launch.assert_called_once_with(["vi", gitgud.CONFIG_FILE])
+            launch.assert_called_once_with(["vi", gitgud_core.CONFIG_FILE])
             launch.side_effect = FileNotFoundError()
             with self.assertRaisesRegex(SystemExit, "VISUAL or EDITOR"):
                 gitgud.main(["config"])
@@ -305,7 +307,7 @@ class GitgudTests(unittest.TestCase):
         }
         for name, expected in cases.items():
             with self.subTest(name=name):
-                self.assertEqual(gitgud.round_categories(name), expected)
+                self.assertEqual(gitgud_core.round_categories(name), expected)
 
     def test_divs_picks_plain_educational_and_combined_rounds_separately(self):
         self.contests += [
@@ -326,7 +328,7 @@ class GitgudTests(unittest.TestCase):
         self.assertIn("Unsolved problems matching your filters: 3", self.run_cli("show"))  # the default
 
     def test_config_profiles_switch_filters(self):
-        Path(gitgud.CONFIG_FILE).write_text(
+        Path(gitgud_core.CONFIG_FILE).write_text(
             "--handle tester --show-details\n"
             "--min-rating 2000  # general default\n"
             "[speed]  # light training\n"
@@ -344,16 +346,16 @@ class GitgudTests(unittest.TestCase):
         self.assertIn("speed, challenge", err.getvalue())
 
     def test_config_can_name_a_default_profile_that_the_command_line_overrides(self):
-        Path(gitgud.CONFIG_FILE).write_text("--handle tester --profile challenge\n[challenge]\n--min-rating 2300\n"
+        Path(gitgud_core.CONFIG_FILE).write_text("--handle tester --profile challenge\n[challenge]\n--min-rating 2300\n"
                                             "[speed]\n--min-rating 1800\n")
         self.assertEqual(gitgud.parse_args([]).min_rating, 2300)
         self.assertEqual(gitgud.parse_args(["--profile", "speed"]).min_rating, 1800)
-        Path(gitgud.CONFIG_FILE).write_text("--handle tester\n[a]\n--profile b\n[b]\n")
+        Path(gitgud_core.CONFIG_FILE).write_text("--handle tester\n[a]\n--profile b\n[b]\n")
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             gitgud.parse_args(["--profile", "a"])
 
     def test_the_profile_that_picked_a_problem_is_saved_and_shown(self):
-        Path(gitgud.CONFIG_FILE).write_text("[speed]\n--min-rating 2000\n")
+        Path(gitgud_core.CONFIG_FILE).write_text("[speed]\n--min-rating 2000\n")
         self.run_cli("--profile", "speed")
         user = self.user()
         session = user["training"]["sessions"][0]
@@ -394,7 +396,7 @@ class GitgudTests(unittest.TestCase):
             submission(problem(1700, "Y", "Recent task 2"), 1790000000 - 1),
             submission(problem(1694, "E")),
         ]
-        with patch.object(gitgud, "SUBMISSION_PAGE_SIZE", 2):
+        with patch.object(gitgud_core, "SUBMISSION_PAGE_SIZE", 2):
             self.run_cli("show")
             self.assertEqual(self.api.call_count, 2)
             self.assertEqual(self.user()["last_checked"], 1790000000)
@@ -423,7 +425,7 @@ class GitgudTests(unittest.TestCase):
         self.assertIn("2022", output)
         self.assertIn("2300", output)
         self.assertIn("2400", output)
-        with patch.object(gitgud, "now_ts", return_value=ROUND_START + 150 + 86400):
+        with patch.object(gitgud_core, "now_ts", return_value=ROUND_START + 150 + 86400):
             output = self.run_cli("solved", "--days", "1")
         self.assertIn("Solved problems (last 1 days): 1", output)
         self.assertIsNone(self.user()["active"], "reports must not pick a problem")
@@ -432,7 +434,7 @@ class GitgudTests(unittest.TestCase):
         old, new = (submission(self.problems[i], ROUND_START + 100 * i, "WRONG_ANSWER", i) for i in (1, 2))
         self.save_user(last_checked=ROUND_START + 200, training={"submissions": {"1": old, "2": new}})
         self.submissions = [{**new, "passedTestCount": 4}, {**old, "passedTestCount": 0}]
-        with patch.object(gitgud, "SUBMISSION_PAGE_SIZE", 1):
+        with patch.object(gitgud_core, "SUBMISSION_PAGE_SIZE", 1):
             self.run_cli("stats")
             stored = self.user()["training"]["submissions"]
             self.assertEqual([stored[i]["passedTestCount"] for i in "12"], [0, 4])
@@ -454,11 +456,11 @@ class GitgudTests(unittest.TestCase):
 
     def test_training_lifecycle_survives_disk_round_trips_without_selecting_during_stats(self):
         start = ROUND_START + 1000
-        with patch.object(gitgud, "now_ts", return_value=start):
+        with patch.object(gitgud_core, "now_ts", return_value=start):
             self.run_cli()
         active = self.user()["active"]
         self.submissions = [submission(active, timestamp=start + 600)]
-        with patch.object(gitgud, "now_ts", return_value=start + 1800):
+        with patch.object(gitgud_core, "now_ts", return_value=start + 1800):
             output = self.run_cli("stats")
         user = self.user()
         self.assertIsNone(user["active"])
@@ -501,25 +503,25 @@ class GitgudTests(unittest.TestCase):
 
     def test_duration_formats(self):
         for raw, seconds in (("45m", 2700), ("2h", 7200), ("1h30m", 5400), ("1D", 86400), ("90", 5400)):
-            self.assertEqual(gitgud.parse_duration(raw), seconds)
+            self.assertEqual(gitgud_cli.parse_duration(raw), seconds)
         for raw in ("0", "0m", "", "abc", "30s", "1.5h", "-5", "m"):
             with self.subTest(raw=raw), self.assertRaises(argparse.ArgumentTypeError):
-                gitgud.parse_duration(raw)
+                gitgud_cli.parse_duration(raw)
 
     def test_done_needs_an_accepted_submission_and_records_time_and_feeling(self):
         start = ROUND_START + 1000
-        with patch.object(gitgud, "now_ts", return_value=start):
+        with patch.object(gitgud_core, "now_ts", return_value=start):
             self.run_cli()
         active = self.user()["active"]
         name = f"{active['contestId']}{active['index']}"
-        with patch.object(gitgud, "now_ts", return_value=start + 600):
+        with patch.object(gitgud_core, "now_ts", return_value=start + 600):
             output = self.run_cli("done", "40m", "hard")
         self.assertIn(f"No Accepted submission on {name} yet", output)
         self.assertEqual(self.user()["active"]["index"], active["index"])
         self.assertNotIn("felt", self.user()["training"]["sessions"][0])
 
         self.submissions = [submission(active, timestamp=start + 7200)]
-        with patch.object(gitgud, "now_ts", return_value=start + 8000):
+        with patch.object(gitgud_core, "now_ts", return_value=start + 8000):
             output = self.run_cli("done", "hard", "40m")
         self.assertIn(f"Solved {name} after 2h 0m open", output)
         self.assertIn(f"Recorded 40m 0s of work and felt hard on {name}", output)
@@ -527,7 +529,7 @@ class GitgudTests(unittest.TestCase):
         self.assertNotIn("2300", output)
         self.assertIsNone(self.user()["active"])
 
-        with patch.object(gitgud, "now_ts", return_value=start + 9000):
+        with patch.object(gitgud_core, "now_ts", return_value=start + 9000):
             output = self.run_cli("done", "ok")  # a later report overwrites
             self.assertIn(f"Recorded felt ok on {name}", output)
             self.assertIn("Not recorded", self.run_cli("done", "3h"))
@@ -543,9 +545,9 @@ class GitgudTests(unittest.TestCase):
 
     def test_give_up_records_time_on_the_problem_given_up(self):
         start = ROUND_START + 1000
-        with patch.object(gitgud, "now_ts", return_value=start):
+        with patch.object(gitgud_core, "now_ts", return_value=start):
             self.run_cli()
-        with patch.object(gitgud, "now_ts", return_value=start + 9000):
+        with patch.object(gitgud_core, "now_ts", return_value=start + 9000):
             output = self.run_cli("give-up", "1h")
         self.assertIn("Recorded 1h 0m of work on", output)
         self.assertIn("given up", output)
@@ -577,15 +579,15 @@ class GitgudTests(unittest.TestCase):
                         gitgud.parse_args(["--handle", "tester", flag])
                 finally:
                     self.assertIn(hint, errors.getvalue())
-        Path(gitgud.CONFIG_FILE).write_text("--handle tester --force-new\n")
+        Path(gitgud_core.CONFIG_FILE).write_text("--handle tester --force-new\n")
         with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
             gitgud.parse_args(["show"])
         self.assertIn("gitgud skip", errors.getvalue())
 
     def test_config_options_work_with_every_command(self):
-        Path(gitgud.CONFIG_FILE).write_text("--handle tester --smart --divs 1 --count 2\n")
+        Path(gitgud_core.CONFIG_FILE).write_text("--handle tester --smart --divs 1 --count 2\n")
         required = {"log": ["1700A"], "start": ["1700A"]}  # positional arguments a command can't do without
-        for command in gitgud.COMMANDS:
+        for command in gitgud_cli.COMMANDS:
             with self.subTest(command=command):
                 self.assertEqual(gitgud.parse_args([command, *required.get(command, [])]).command, command)
         self.assertEqual(gitgud.parse_args([]).command, "next")
@@ -639,11 +641,11 @@ class GitgudTests(unittest.TestCase):
     # --- practice notes ---
 
     def notes_file(self):
-        return json.loads(Path(gitgud.NOTES_FILE).read_text())["tester"]["sessions"]
+        return json.loads(Path(gitgud_core.NOTES_FILE).read_text())["tester"]["sessions"]
 
     def run_at(self, minutes, *args):
         """run_cli with the clock `minutes` after ROUND_START (when self.active() was picked)."""
-        with patch.object(gitgud, "now_ts", return_value=ROUND_START + minutes * 60):
+        with patch.object(gitgud_core, "now_ts", return_value=ROUND_START + minutes * 60):
             return self.run_cli(*args)
 
     def start_active(self):
@@ -656,7 +658,7 @@ class GitgudTests(unittest.TestCase):
         session_id = self.start_active()
         cache = self.cache_path.read_bytes()
         self.api.reset_mock()
-        with patch.object(gitgud, "now_ts", return_value=ROUND_START + 500):
+        with patch.object(gitgud_core, "now_ts", return_value=ROUND_START + 500):
             output = self.run_cli("note", "Maybe greedy  by\ndeadline", "60%")
         self.assertEqual(output, "Note 1 on 1693C at 8m (60% confident).\n")
         self.assertEqual(self.run_at(15, "note", "Found counterexample for n=4"), "Note 2 on 1693C at 15m.\n")
@@ -673,7 +675,7 @@ class GitgudTests(unittest.TestCase):
 
     def test_note_needs_an_active_problem_and_one_quoted_text(self):
         self.assertIn("No active problem to take notes on", self.run_cli("note", "an idea"))
-        self.assertFalse(Path(gitgud.NOTES_FILE).exists())
+        self.assertFalse(Path(gitgud_core.NOTES_FILE).exists())
         for args in (("note", "maybe", "greedy", "60"), ("note", "idea", "150"), ("note", "idea", "high"),
                      ("note", " "), ("--note-reminder", "-1"), ("notes", "--max-break", "-1"),
                      ("notes", "--format", "pdf")):
@@ -700,7 +702,7 @@ class GitgudTests(unittest.TestCase):
                               (23, ("--notes", "--note-reminder", "30")), (23, ("show", "--notes"))):
             with self.subTest(minutes=minutes, args=args):
                 self.assertNotIn("gitgud note", self.run_at(minutes, *args))
-        Path(gitgud.CONFIG_FILE).write_text("--handle tester --notes --note-reminder 20\n")
+        Path(gitgud_core.CONFIG_FILE).write_text("--handle tester --notes --note-reminder 20\n")
         self.assertIn("21 min in.", self.run_at(21))
         self.run_at(22, "note", "first thought")
         self.assertNotIn("gitgud note", self.run_at(40))
@@ -761,7 +763,7 @@ class GitgudTests(unittest.TestCase):
         with patch("builtins.input", side_effect=AssertionError("nothing may be asked")):
             # --notes, but stdout is not a terminal: done behaves as without --notes
             self.assertEqual(self.run_at(71, "done", "--notes"), "No active problem; run `gitgud` for one.\n")
-        self.assertFalse(Path(gitgud.NOTES_FILE).exists())
+        self.assertFalse(Path(gitgud_core.NOTES_FILE).exists())
 
     def test_done_reaches_the_last_solve_until_the_next_problem_has_submissions(self):
         self.problems = self.problems[:2]
@@ -924,31 +926,31 @@ class GitgudTests(unittest.TestCase):
 
     def test_an_unreadable_notes_file_is_reported_and_never_overwritten(self):
         self.start_active()
-        Path(gitgud.NOTES_FILE).parent.mkdir(parents=True, exist_ok=True)
-        Path(gitgud.NOTES_FILE).write_text("{not json")
+        Path(gitgud_core.NOTES_FILE).parent.mkdir(parents=True, exist_ok=True)
+        Path(gitgud_core.NOTES_FILE).write_text("{not json")
         with self.assertRaises(SystemExit) as raised:
             self.run_cli("note", "idea")
         self.assertIn("can't read your notes", str(raised.exception.code))
-        self.assertEqual(Path(gitgud.NOTES_FILE).read_text(), "{not json")
+        self.assertEqual(Path(gitgud_core.NOTES_FILE).read_text(), "{not json")
 
 
 class ApiTests(unittest.TestCase):
     def test_requests_are_spaced_without_delaying_first_or_already_spaced_call(self):
-        with patch.object(gitgud, "_last_api_request_at", None):
-            with patch.object(gitgud.time, "monotonic", side_effect=[100, 100.5, 102, 105, 105]):
-                with patch.object(gitgud.time, "sleep") as sleep, patch.object(gitgud.requests, "get") as get:
+        with patch.object(gitgud_core, "_last_api_request_at", None):
+            with patch.object(gitgud_core.time, "monotonic", side_effect=[100, 100.5, 102, 105, 105]):
+                with patch.object(gitgud_core.time, "sleep") as sleep, patch.object(gitgud_core.requests, "get") as get:
                     get.return_value.json.return_value = {"status": "OK", "result": []}
                     for method in ("problemset.problems", "contest.list", "user.status"):
-                        self.assertEqual(gitgud.get_json(method), [])
+                        self.assertEqual(gitgud_core.get_json(method), [])
                     sleep.assert_called_once_with(1.5)
                     self.assertEqual(get.call_count, 3)
 
     def test_failed_status_reports_codeforces_comment(self):
-        with patch.object(gitgud, "_last_api_request_at", None), patch.object(gitgud.requests, "get") as get:
+        with patch.object(gitgud_core, "_last_api_request_at", None), patch.object(gitgud_core.requests, "get") as get:
             get.return_value.status_code = 400
             get.return_value.json.return_value = {"status": "FAILED", "comment": "handle: not found"}
             with self.assertRaisesRegex(RuntimeError, "handle: not found"):
-                gitgud.get_json("user.status")
+                gitgud_core.get_json("user.status")
 
 
 if __name__ == "__main__":

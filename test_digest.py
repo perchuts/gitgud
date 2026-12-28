@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import gitgud
+import gitgud_core
 import gitgud_artifacts as artifacts
 import gitgud_coach as coach
 import gitgud_digest as digest
@@ -33,7 +34,7 @@ class DigestTests(unittest.TestCase):
             ("CONFIG_FILE", str(self.config_path)),
             ("NOTES_FILE", str(self.notes_path)),
         ):
-            p = patch.object(gitgud, name, value)
+            p = patch.object(gitgud_core, name, value)
             p.start()
             self.addCleanup(p.stop)
 
@@ -59,7 +60,7 @@ class DigestTests(unittest.TestCase):
         training.save_json(self.cache_path, {
             "tester": {
                 "last_checked": self.now - 1000,
-                "submission_format": gitgud.SUBMISSION_FORMAT,
+                "submission_format": gitgud_core.SUBMISSION_FORMAT,
                 "active": {**self.problems[0], "picked_at": self.now - 1800, "session_id": self.active_sid},
                 "suggestions": [],
                 "training": {
@@ -135,7 +136,7 @@ class DigestTests(unittest.TestCase):
     def run_cli(self, argv):
         out, err = io.StringIO(), io.StringIO()
         code = 0
-        with patch.object(gitgud, "now_ts", return_value=self.now), redirect_stdout(out), redirect_stderr(err):
+        with patch.object(gitgud_core, "now_ts", return_value=self.now), redirect_stdout(out), redirect_stderr(err):
             try:
                 gitgud.main(argv)
             except SystemExit as exc:
@@ -236,7 +237,7 @@ class DigestTests(unittest.TestCase):
         ac_sub = {"id": 999, "contestId": 1817, "creationTimeSeconds": self.now - 10, "verdict": "OK",
                   "passedTestCount": 20, "problem": self.problems[0],
                   "author": {"participantType": "PRACTICE", "members": [{"handle": "tester"}]}}
-        with patch.object(gitgud, "get_json", return_value=[ac_sub]):
+        with patch.object(gitgud_core, "get_json", return_value=[ac_sub]):
             code, out, err = self.run_cli(["digest", "--current", "--refresh", "--handle", "tester", "--format", "json"])
         self.assertEqual(code, 0, err)
         data = json.loads(out)
@@ -282,7 +283,7 @@ class DigestTests(unittest.TestCase):
             if isinstance(answers[method], Exception):
                 raise answers[method]
             return answers[method]
-        return patch.object(gitgud, "get_json", side_effect=respond), start
+        return patch.object(gitgud_core, "get_json", side_effect=respond), start
 
     def test_refreshing_a_contest_saves_its_report_and_closes_nothing(self):
         api, start = self.contest_api()
@@ -394,7 +395,7 @@ class DigestTests(unittest.TestCase):
                                                            "session_id": self.active_sid}),
                                           u["training"]["sessions"][0].update(status="active"),
                                           u["training"]["submissions"].pop("7", None)))
-                with patch.object(gitgud, "get_json", side_effect=api):
+                with patch.object(gitgud_core, "get_json", side_effect=api):
                     self.run_cli([*argv, "--handle", "tester", "--no-progress"])
                 user = self.user()
                 self.assertIsNone(user["active"])
@@ -402,7 +403,7 @@ class DigestTests(unittest.TestCase):
                 self.assertIn("7", user["training"]["submissions"], "and the sync itself is kept")
 
     def test_two_runs_that_pick_at_once_leave_one_active_problem(self):
-        cache, read = gitgud.load_cache()
+        cache, read = gitgud_core.load_cache()
         for user, sid in ((cache["tester"], "mine"),):
             user["active"] = {**self.problems[1], "picked_at": self.now, "session_id": sid}
             user["training"]["sessions"][0].update(status="given_up", ended_at=self.now)
@@ -412,7 +413,7 @@ class DigestTests(unittest.TestCase):
             user["active"] = {**self.problems[2], "picked_at": self.now, "session_id": "theirs"}
             user["training"]["sessions"].append({"id": "theirs", "problem": self.problems[2], "started_at": self.now, "status": "active"})
         self.edit_user(other)
-        gitgud.save_cache(cache, read)
+        gitgud_core.save_cache(cache, read)
         user = self.user()
         self.assertEqual(user["active"]["session_id"], "mine")
         self.assertEqual({s["id"]: s["status"] for s in user["training"]["sessions"]},
@@ -452,7 +453,7 @@ class DigestTests(unittest.TestCase):
     def test_freshness_is_when_gitgud_synced_not_when_the_user_submitted(self):
         self.edit_user(lambda u: u.update(last_checked=self.now - 3 * 86400))
         self.assertIn("doesn't say when", self.json_cli("digest")["freshness"]["stale_warnings"][0])
-        with patch.object(gitgud, "get_json", return_value=[]):
+        with patch.object(gitgud_core, "get_json", return_value=[]):
             self.assertEqual(self.json_cli("digest", "--refresh")["freshness"]["submissions_age_seconds"], 0)
         cached = self.json_cli("digest")["freshness"]
         self.assertEqual((cached["submissions_age_seconds"], cached["stale_warnings"]), (0, []))
@@ -460,7 +461,7 @@ class DigestTests(unittest.TestCase):
 
     def test_current_digest_counts_submissions_synced_by_the_same_run(self):
         new = [self.submission(3, "OK", 60), self.submission(2, "WRONG_ANSWER", 300)]
-        with patch.object(gitgud, "get_json", return_value=new):
+        with patch.object(gitgud_core, "get_json", return_value=new):
             session = self.json_cli("digest", "--current", "--refresh")["session"]
         self.assertEqual((session["attempts"], session["failed_attempts"], session["ac_minute"]), (3, 2, 29))
         self.assertEqual(session["status"], "active", "a digest still closes nothing")
@@ -491,23 +492,23 @@ class DigestTests(unittest.TestCase):
     def test_refresh_finds_the_contest_just_played_behind_one_never_started(self):
         self.edit_mashups(lambda m: m[self.m_fin_id].update(reports={}, contest_id=None))
         calls = []
-        with patch.object(gitgud, "get_json", return_value=[]), \
-                patch.object(gitgud, "private_api", return_value=self.native_api(calls)):
+        with patch.object(gitgud_core, "get_json", return_value=[]), \
+                patch.object(gitgud_core, "private_api", return_value=self.native_api(calls)):
             data = self.json_cli("digest", "--mashup", "latest-finished", "--refresh", "--no-benchmark")
         self.assertEqual((data["mashup"]["local_id"], data["mashup"]["contest_id"]), (self.m_fin_id, 555001))
         self.assertEqual(calls.count("contest.list"), 1, "one request for the Gym list, however many are missing")
         self.assertEqual([u["component"] for u in data["freshness"]["unavailable"]], [f"mashup_sync:{self.m_gen_id}"])
 
     def test_refresh_fetches_a_finished_mashup_again_for_its_upsolves(self):
-        with patch.object(gitgud, "get_json", return_value=[]), \
-                patch.object(gitgud, "private_api", return_value=self.native_api([], solved=True)):
+        with patch.object(gitgud_core, "get_json", return_value=[]), \
+                patch.object(gitgud_core, "private_api", return_value=self.native_api([], solved=True)):
             data = self.json_cli("digest", "--mashup", self.m_fin_id, "--refresh", "--no-benchmark")
         self.assertEqual(data["mashup"]["synced_at"], self.now)
         self.assertEqual(data["mashup"]["upsolved_letters"], ["B"])
 
     def test_a_failed_mashup_sync_shows_the_saved_result_and_says_so(self):
-        with patch.object(gitgud, "get_json", return_value=[]), \
-                patch.object(gitgud, "private_api", return_value=self.native_api([], fail=("contest.standings",))):
+        with patch.object(gitgud_core, "get_json", return_value=[]), \
+                patch.object(gitgud_core, "private_api", return_value=self.native_api([], fail=("contest.standings",))):
             data = self.json_cli("digest", "--mashup", self.m_fin_id, "--refresh", "--no-benchmark")
         self.assertEqual(data["mashup"]["solved_count"], 1)
         self.assertIn("showing the results saved", data["freshness"]["unavailable"][0]["reason"])
@@ -519,9 +520,9 @@ class DigestTests(unittest.TestCase):
         training.save_json(old, {"tester": self.user()})
         before = old.read_bytes()
         env = {**os.environ, "HOME": str(home), "XDG_CACHE_HOME": str(xdg)}
-        script = ("import gitgud\nc, read = gitgud.load_cache()\nprint(len(c['tester']['training']['sessions']))\n"
-                  "c['tester']['active'] = None\ngitgud.save_cache(c, read)\n"
-                  "print(gitgud.load_cache()[0]['tester']['active'], gitgud.USER_CACHE)")
+        script = ("import gitgud_core\nc, read = gitgud_core.load_cache()\nprint(len(c['tester']['training']['sessions']))\n"
+                  "c['tester']['active'] = None\ngitgud_core.save_cache(c, read)\n"
+                  "print(gitgud_core.load_cache()[0]['tester']['active'], gitgud_core.USER_CACHE)")
         out = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True,
                              cwd=Path(gitgud.__file__).parent, check=True).stdout.split()
         self.assertEqual(out, ["1", "None", str(xdg / "gitgud" / "solved_cache.json")])
@@ -531,7 +532,7 @@ class DigestTests(unittest.TestCase):
 
     def leak_review(self):
         """What an agent that had seen the details may have saved."""
-        coach.add_review(gitgud.coaching_file(), "tester", {
+        coach.add_review(gitgud_core.coaching_file(), "tester", {
             "scope": {"kind": "mashup", "mashup_id": self.m_fin_id}, "summary": "Never opened 1975E (Chain Queries).",
             "refs": [{"kind": "mashup", "id": self.m_fin_id},
                      {"kind": "problem", "id": "1975E", "name": "Chain Queries", "rating": 2100, "tags": ["data structures"],
@@ -539,7 +540,7 @@ class DigestTests(unittest.TestCase):
                      {"kind": "session", "id": "s", "rating": 2100}],
             "facts": [{"text": "B had no submission", "evidence": {"contestId": 1975, "index": "E", "rating": 2100}}],
             "interpretations": [{"text": "Skipped chain queries", "tags": ["triage"]}]}, self.now)
-        coach.add_review(gitgud.coaching_file(), "tester", {
+        coach.add_review(gitgud_core.coaching_file(), "tester", {
             "scope": {"kind": "problem", "problem": "1817C"}, "summary": "Own practice.",
             "refs": [{"kind": "problem", "id": "1817C", "rating": 2400}]}, self.now + 1)
 
@@ -559,7 +560,7 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(self.json_cli("coach", "history", "--problem", "1975E")["reviews"], [],
                          "or looking the problem up would tell which letter it is")
         # A command that changes a record shows all of it, also what another agent saved in it before.
-        objective, _ = coach.add_objective(gitgud.coaching_file(), "tester", {
+        objective, _ = coach.add_objective(gitgud_core.coaching_file(), "tester", {
             "title": "x", "intervention": "y", "relevant_refs": [{"kind": "problem", "id": "1975E", "rating": 2100}]}, self.now)
         updated = json.dumps(self.json_cli("coach", "objective", "update", objective["id"], "--title", "z"))
         self.assertEqual([s for s in secrets if s in updated], [])
@@ -568,7 +569,7 @@ class DigestTests(unittest.TestCase):
 
     def test_codes_written_with_a_cf_prefix_follow_the_spoiler_rules(self):
         forms = ("CF1975E", "cf1975e", "CF 1975E", "CF-1975E", "Cf1975/E", "cf_1975_E")  # the last: a statement's key
-        coach.add_review(gitgud.coaching_file(), "tester", {
+        coach.add_review(gitgud_core.coaching_file(), "tester", {
             "scope": {"kind": "mashup", "mashup_id": self.m_fin_id}, "summary": "Never opened " + ", ".join(forms) + ".",
             "refs": [{"kind": "mashup", "id": self.m_fin_id}, *({"kind": "problem", "id": form} for form in forms)],
             "facts": [{"text": f"({form}) had no submission", "evidence": form} for form in forms],
@@ -626,11 +627,11 @@ class DigestTests(unittest.TestCase):
         own, too: then only the mashup a record is about, here named just by its evidence, says that it is letter B."""
         self.edit_user(lambda u: u["training"]["submissions"].update({"5": self.submission(5, "WRONG_ANSWER", 50, self.problems[2])}))
         secret = {"kind": "problem", "id": "1975E", "name": "Chain Queries", "rating": 2100, "tags": ["data structures"]}
-        first, _ = coach.add_review(gitgud.coaching_file(), "tester", {
+        first, _ = coach.add_review(gitgud_core.coaching_file(), "tester", {
             "scope": "period", "summary": "Two weeks", "interpretations": [
                 {"text": "Avoids 1975E-like problems", "tags": ["selection"], "supporting_refs": [{"kind": "mashup", "id": self.m_fin_id}, secret]}]},
             self.now - 60)
-        coach.add_review(gitgud.coaching_file(), "tester", {
+        coach.add_review(gitgud_core.coaching_file(), "tester", {
             "scope": "general", "summary": "Later", "interpretations": [
                 {"text": "Opened Chain Queries at once", "hypothesis": first["id"] + "#1", "status": "refuted",
                  "contradicting_refs": [{"kind": "mashup", "id": self.m_fin_id[:8]}, secret], "inconclusive_refs": [secret]}]}, self.now)
@@ -666,7 +667,7 @@ class DigestTests(unittest.TestCase):
 
     def test_a_review_of_the_live_round_is_not_evidence_from_the_virtual_one(self):
         for kind in ("live", "vc"):
-            coach.add_review(gitgud.coaching_file(), "tester", {
+            coach.add_review(gitgud_core.coaching_file(), "tester", {
                 "scope": {"kind": kind, "contest_id": 1975}, "summary": f"about the {kind}", "facts": ["The user said they felt nervous."],
                 "interpretations": [{"text": "x", "tags": ["pressure"], "supporting_refs": [{"kind": kind, "id": 1975}]}]}, self.now - 60)
         pattern = self.json_cli("coach", "patterns")["patterns"][0]
@@ -683,10 +684,10 @@ class DigestTests(unittest.TestCase):
         for scope in ({"kind": "session", "session_id": self.active_sid}, {"kind": "problem", "problem": "1817C"},
                       {"kind": "mashup", "mashup_id": self.m_fin_id}, {"kind": "vc", "contest_id": 1975},
                       {"kind": "live", "contest_id": 1975}):
-            coach.add_review(gitgud.coaching_file(), "tester", {
+            coach.add_review(gitgud_core.coaching_file(), "tester", {
                 "scope": scope, "summary": "DIAGNOSIS", "recommendations": ["DIAGNOSIS"],
                 "interpretations": [{"text": "DIAGNOSIS", "tags": ["triage"]}]}, self.now - 60)
-        coach.add_objective(gitgud.coaching_file(), "tester", {"title": "DIAGNOSIS", "intervention": "DIAGNOSIS", "status": "active",
+        coach.add_objective(gitgud_core.coaching_file(), "tester", {"title": "DIAGNOSIS", "intervention": "DIAGNOSIS", "status": "active",
                                                                "agreed_by_user": True}, self.now - 50)
         for argv in (["note", "MY NOTE", "70"], ["hint", "record", "--level", "1", "--text", "RECORDED HINT"],
                      ["mashup", "note", "B", "LETTER NOTE", "--id", self.m_fin_id]):
@@ -720,10 +721,10 @@ class DigestTests(unittest.TestCase):
         self.assertIsNone(self.json_cli("digest", "--no-coaching")["smart_topics"])
 
     def test_no_coaching_does_not_even_read_the_coaching_file(self):
-        gitgud.coaching_file().write_text("{damaged", encoding="utf-8")
+        gitgud_core.coaching_file().write_text("{damaged", encoding="utf-8")
         self.json_cli("digest", code=1)
         self.assertIsNone(self.json_cli("digest", "--no-coaching")["coaching"])
-        self.assertEqual(gitgud.coaching_file().read_text(encoding="utf-8"), "{damaged")
+        self.assertEqual(gitgud_core.coaching_file().read_text(encoding="utf-8"), "{damaged")
 
     # --- hints, targets and code ---
 
@@ -770,7 +771,7 @@ class DigestTests(unittest.TestCase):
                 self.edit_user(lambda u: (u.update(active={**self.problems[0], "picked_at": self.now - 1800, "session_id": self.active_sid}),
                                           u["training"]["sessions"][0].update(status="active"),
                                           u["training"]["sessions"][0].pop("ended_at", None)))
-                with patch.object(gitgud, "get_json", return_value=[self.submission(9, "OK", 600)]):
+                with patch.object(gitgud_core, "get_json", return_value=[self.submission(9, "OK", 600)]):
                     self.run_cli(["done", "--code-file", code, "--handle", "tester", "--no-progress"])
                 self.assertEqual(self.user()["training"]["sessions"][0]["status"], "solved")
                 self.assertEqual(len(self.json_cli("code", "list")["snapshots"]), kept)
@@ -781,7 +782,7 @@ class DigestTests(unittest.TestCase):
         self.json_cli("code", "link", self.source("x.cpp", "int main() {\n\tint marker;\n}\n"))
         self.json_cli("code", "link", self.source("b.cpp", "int letter_b;\n"), "--mashup", self.m_fin_id, "--problem", "B")
         for key, body in (("cf_1817_C", "BODY"), (f"mashup_{self.m_fin_id}_B", "LETTERBODY")):
-            artifacts.save_statement(gitgud.cache_dir(), key, artifacts.parse_capture({
+            artifacts.save_statement(gitgud_core.cache_dir(), key, artifacts.parse_capture({
                 "v": 1, "kind": "gitgud-statement", "statement_markdown": body, "input_spec": "INPUTSPEC",
                 "samples": [{"input": "SAMPLE", "output": "o"}]}), "file", self.now)
         include = ("--include-code", "--include-statement")
@@ -812,7 +813,7 @@ class DigestTests(unittest.TestCase):
         # A target given as JSON can come without the problem: it is added while the session is known.
         by_id = self.source("hint.json", json.dumps({"level": 1, "text": "by ID", "target": {"kind": "session", "session_id": self.active_sid}}))
         self.assertEqual(self.json_cli("hint", "record", "--json-file", by_id)["hint"]["target"]["problem"]["index"], "C")
-        hints.record_hint(gitgud.hints_file(), "tester", {
+        hints.record_hint(gitgud_core.hints_file(), "tester", {
             "level": 1, "text": "no problem named", "target": {"kind": "session", "session_id": "gone"}}, self.now)
         for cleared in (False, True):  # the hints outlive the practice cache
             with self.subTest(cleared=cleared):

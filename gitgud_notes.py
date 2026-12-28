@@ -241,6 +241,41 @@ def ask_grades(notes):
     return ask_valid(f"Which conjectures were correct or incorrect? ({hint}) ", lambda raw: parse_grades(raw, len(notes)))
 
 
+def note_text(args):
+    """(text, confidence) from the command line, else asked for, as `gitgud note`, `gitgud mashup note` and
+    `gitgud vc note` all do. Says so and returns ("", None) when nothing was written."""
+    if args.text is not None:
+        return args.text, args.confidence
+    try:
+        text, confidence = ask_note()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        text, confidence = "", None
+    if not text:
+        print("Nothing recorded.")
+    return text, confidence
+
+
+def note_grades(raw, seen):
+    """{number: True / False / None} for the notes in `seen`: from `raw`, what a `grade` action was given, else asked for, once
+    they have been listed. Says so and returns {} when nothing was graded."""
+    if raw:
+        try:
+            return parse_grades(raw, len(seen))
+        except ValueError as error:
+            raise ValidationError(str(error)) from error
+    print("\nJudge the idea, not the code: one that was right but badly implemented is correct.")
+    try:
+        grades = ask_grades(seen)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        grades = SKIP
+    if grades is SKIP:
+        print("Nothing graded.")
+        return {}
+    return grades
+
+
 def ungraded(note):
     """An idea with a confidence that the user hasn't called correct or incorrect yet."""
     return note.get("confidence") is not None and note.get("correct") is None

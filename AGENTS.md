@@ -36,11 +36,12 @@ User docs: README.md. Only dependency: `requests` (the optional `gitgud_mcp.py` 
 
 ## Layout
 ```
-gitgud.py            CLI + orchestration: API calls (get_json), catalog cache, incremental
-                     submission sync, candidate filtering, division parsing, problem identity,
-                     picking, the problem block and `solved` documents, show_report (picks the
-                     report format). run() is the single flow every command goes through
-                     (`config`, `note` and `notes` leave it early in run_offline, before any sync).
+gitgud.py            run(), the single flow of the commands that sync (next, start, done, give-up, skip, log, show, stats, solved,
+                     topics, vc, live): picking, wrap-up, postmortem; and the notes commands.
+gitgud_core.py       What every command stands on: paths, caches, API calls (get_json), catalog, problem identity, sync_tracker.
+gitgud_cli.py        Commands, options, the config file. parse_args().
+gitgud_agent_cli.py  The commands AI agents use: digest, coach, hint, statement, code, skill, receiver.
+gitgud_mashup_cli.py `gitgud mashup`: what each action does.
 gitgud_training.py   Tracker: the stored submission log, practice sessions (active problem
                      lifecycle, `done` reports, closing messages, session_submissions), `stats` and
                      `topics` documents, --smart topic
@@ -104,7 +105,7 @@ test_digest.py       Structured digest scopes, mashup pointers, spoiler filterin
 test_skill.py        Skill installer, documented CLI command validation, cross-process workflows (an objective's life;
                      a later agent revising an earlier one's hypothesis).
 ```
-Dependency direction: gitgud.py -> gitgud_notes.py -> gitgud_training.py <- gitgud_virtual.py, and gitgud_contest_notes.py
+Dependency direction: gitgud.py -> *_cli.py -> gitgud_core.py -> gitgud_notes.py -> gitgud_training.py <- gitgud_virtual.py, and gitgud_contest_notes.py
 stands on the last three (used by gitgud.py and gitgud_digest.py); every
 module that builds output imports gitgud_render.py, which imports nothing of gitgud. The API function is
 passed into gitgud_virtual (not imported) so tests can mock it.

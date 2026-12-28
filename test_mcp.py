@@ -19,6 +19,7 @@ from unittest.mock import patch
 import requests
 
 import gitgud
+import gitgud_core
 import gitgud_mcp
 import gitgud_training as training
 import test_digest
@@ -46,7 +47,7 @@ class McpCase(unittest.TestCase):
                     "HTTPS_PROXY": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9", "NO_PROXY": ""}
         for name, value in (("CONFIG_FILE", str(self.config)), ("NOTES_FILE", str(self.data / "notes.json")),
                             ("USER_CACHE", str(self.cache / "solved_cache.json"))):
-            patcher = patch.object(gitgud, name, value)
+            patcher = patch.object(gitgud_core, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -222,16 +223,16 @@ class ReportTests(McpCase):
         self.assertTrue(report["cache"]["ok"])
 
     def test_network_probe_makes_one_request_and_never_quotes_the_url(self):
-        with patch.object(gitgud, "get_json", return_value=[{"handle": "Tester", "email": "x"}]) as call:
+        with patch.object(gitgud_core, "get_json", return_value=[{"handle": "Tester", "email": "x"}]) as call:
             self.assertEqual(gitgud_mcp.network_report(), {"ok": True})
         call.assert_called_once_with("user.info", {"handles": "Tester"})
         url = "https://codeforces.com/api/user.info?handles=Tester"
         for error, failure in ((requests.ConnectionError(url), "ConnectionError"), (requests.Timeout(url), "Timeout"),
                                (RuntimeError(url), "Codeforces answered with an error")):
-            with patch.object(gitgud, "get_json", side_effect=error):
+            with patch.object(gitgud_core, "get_json", side_effect=error):
                 self.assertEqual(gitgud_mcp.network_report(), {"ok": False, "failure": failure})
         self.config.unlink()
-        with patch.object(gitgud, "get_json") as call:
+        with patch.object(gitgud_core, "get_json") as call:
             self.assertFalse(gitgud_mcp.network_report()["ok"])
         call.assert_not_called()
 
@@ -248,12 +249,13 @@ FAKE_CLI = """
 import json, sys
 sys.path.insert(0, {repo!r})
 import gitgud
+import gitgud_core
 def respond(method, params=None, verbose=False):
     answer = json.load(open({answers!r}))[method if params.get("contestId") != 555001 else "gym " + method]
     if isinstance(answer, dict) and "error" in answer:
         raise RuntimeError(answer["error"])
     return answer
-gitgud.get_json = respond
+gitgud_core.get_json = respond
 gitgud.main()
 """
 SPOILERS = ("1975E", "Chain Queries", "data structures", "2100", "1975D", "Paint the Tree", "1817C", "Similar Polynomials")
@@ -323,7 +325,7 @@ class ReviewCase(McpCase):
         path.write_text(json.dumps({"user.status": [], "contest.list": [], **answers}), encoding="utf-8")
         script.write_text(FAKE_CLI.format(repo=str(SERVER.parent), answers=str(path)), encoding="utf-8")
         os.environ.update(GITGUD_CF_KEY="key-for-mock-api", GITGUD_CF_SECRET="not-a-real-secret")
-        for patcher in (patch.object(gitgud_mcp, "CLI", (sys.executable, str(script))), patch.object(gitgud, "API_REQUEST_INTERVAL_SECONDS", 0)):
+        for patcher in (patch.object(gitgud_mcp, "CLI", (sys.executable, str(script))), patch.object(gitgud_core, "API_REQUEST_INTERVAL_SECONDS", 0)):
             patcher.start()
             self.addCleanup(patcher.stop)
         catalog = json.loads((self.cache / "catalog_cache.json").read_text(encoding="utf-8"))
@@ -461,7 +463,7 @@ class ReviewTests(ReviewCase):
                 sleep.assert_not_called()
             with gitgud_mcp.paced():
                 pass
-        self.assertAlmostEqual(sleep.call_args.args[0], gitgud.API_REQUEST_INTERVAL_SECONDS, delta=.5)
+        self.assertAlmostEqual(sleep.call_args.args[0], gitgud_core.API_REQUEST_INTERVAL_SECONDS, delta=.5)
 
     # --- other practice than mashups ---
 

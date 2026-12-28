@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import gitgud
+import gitgud_core
 import gitgud_coach as coach
 from gitgud_training import GitgudError, NotFoundError, ValidationError
 
@@ -24,7 +25,7 @@ class CoachTests(unittest.TestCase):
             ("CONFIG_FILE", str(root / "config" / "config")),
             ("NOTES_FILE", str(root / "data" / "notes.json")),
         ):
-            p = patch.object(gitgud, name, value)
+            p = patch.object(gitgud_core, name, value)
             p.start()
             self.addCleanup(p.stop)
 

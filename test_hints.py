@@ -6,7 +6,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-import gitgud
+import gitgud_core
 import gitgud_hints as hints
 import gitgud_mashup_report as mreport
 import gitgud_notes as notes
@@ -27,7 +27,7 @@ class HintTests(unittest.TestCase):
             ("CONFIG_FILE", str(root / "config" / "config")),
             ("NOTES_FILE", str(root / "data" / "notes.json")),
         ):
-            p = patch.object(gitgud, name, value)
+            p = patch.object(gitgud_core, name, value)
             p.start()
             self.addCleanup(p.stop)
 

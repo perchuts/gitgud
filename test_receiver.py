@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import gitgud
+import gitgud_core
 import gitgud_artifacts as artifacts
 import gitgud_receiver as receiver
 from gitgud_training import GitgudError, NotFoundError, ValidationError, save_json
@@ -181,8 +182,8 @@ class ReceiverTests(unittest.TestCase):
 
     def cli(self, *argv, stdin=""):
         out, err, code = io.StringIO(), io.StringIO(), 0
-        with patch.object(gitgud, "CONFIG_FILE", str(self.config / "config")), patch.object(gitgud, "USER_CACHE", str(self.cache / "solved_cache.json")), \
-                patch.object(gitgud, "CATALOG_CACHE", str(self.cache / "catalog_cache.json")), patch.object(gitgud, "NOTES_FILE", str(self.root / "data" / "notes.json")), \
+        with patch.object(gitgud_core, "CONFIG_FILE", str(self.config / "config")), patch.object(gitgud_core, "USER_CACHE", str(self.cache / "solved_cache.json")), \
+                patch.object(gitgud_core, "CATALOG_CACHE", str(self.cache / "catalog_cache.json")), patch.object(gitgud_core, "NOTES_FILE", str(self.root / "data" / "notes.json")), \
                 patch.object(receiver, "systemctl", self.run_systemctl), patch.object(receiver, "check", lambda settings: None), \
                 patch("sys.stdin", io.StringIO(stdin)), redirect_stdout(out), redirect_stderr(err):
             try:

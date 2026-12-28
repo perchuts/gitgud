@@ -35,6 +35,7 @@ from pathlib import Path
 import requests
 
 import gitgud
+import gitgud_core
 import gitgud_coach as coach
 import gitgud_digest as digest
 import gitgud_hints as hints
@@ -109,7 +110,7 @@ def paced():
     global _last_network_use
     with NETWORK:
         if _last_network_use is not None:
-            time.sleep(max(0, gitgud.API_REQUEST_INTERVAL_SECONDS - (time.monotonic() - _last_network_use)))
+            time.sleep(max(0, gitgud_core.API_REQUEST_INTERVAL_SECONDS - (time.monotonic() - _last_network_use)))
         try:
             yield
         finally:
@@ -297,7 +298,7 @@ def folder_report(path):
 def ping_report():
     handle, disk_build = configured_handle(), source_build()
     report = {"build": BUILD, "disk_build": disk_build, "restart_required": disk_build != BUILD, "handle": handle,
-              "config": folder_report(Path(gitgud.CONFIG_FILE)), "data": folder_report(gitgud.data_dir()), "cache": folder_report(gitgud.cache_dir())}
+              "config": folder_report(Path(gitgud_core.CONFIG_FILE)), "data": folder_report(gitgud_core.data_dir()), "cache": folder_report(gitgud_core.cache_dir())}
     if handle is None:
         report["handle_problem"] = "no usable handle in the config; run `gitgud show` in a terminal to see why"
     return report
@@ -345,7 +346,7 @@ def probe_folder(root):
 
 
 def write_report():
-    return {"data": probe_folder(gitgud.data_dir()), "cache": probe_folder(gitgud.cache_dir())}
+    return {"data": probe_folder(gitgud_core.data_dir()), "cache": probe_folder(gitgud_core.cache_dir())}
 
 
 def network_report():
@@ -356,7 +357,7 @@ def network_report():
         return {"ok": False, "failure": "no usable handle in the config"}
     try:
         with paced():
-            gitgud.get_json("user.info", {"handles": handle})
+            gitgud_core.get_json("user.info", {"handles": handle})
     except requests.RequestException as error:
         cause = getattr(error.args[0], "reason", None) if error.args else None
         return {"ok": False, "failure": type(cause or error).__name__}

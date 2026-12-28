@@ -17,6 +17,8 @@ from unittest.mock import patch
 import requests
 
 import gitgud
+import gitgud_core
+import gitgud_mashup_cli
 import gitgud_mashup as mashup
 import gitgud_training as training
 
@@ -72,15 +74,15 @@ class MashupTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.patch(patch.multiple(gitgud, CONFIG_FILE=self.root / "config", USER_CACHE=self.root / "solved.json",
+        self.patch(patch.multiple(gitgud_core, CONFIG_FILE=self.root / "config", USER_CACHE=self.root / "solved.json",
                                   CATALOG_CACHE=self.root / "catalog.json", NOTES_FILE=self.root / "data/notes.json"))
         self.patch(patch.dict(os.environ, GITGUD_CF_KEY="key-for-mock-api", GITGUD_CF_SECRET="not-a-real-secret"))
         self.now = START - 86400
-        self.patch(patch.object(gitgud, "now_ts", side_effect=lambda: self.now))
-        self.browser = self.patch(patch.object(gitgud.webbrowser, "open", return_value=True))
-        self.api = self.patch(patch.object(gitgud, "get_json", side_effect=self.respond))
+        self.patch(patch.object(gitgud_core, "now_ts", side_effect=lambda: self.now))
+        self.browser = self.patch(patch.object(gitgud_mashup_cli.webbrowser, "open", return_value=True))
+        self.api = self.patch(patch.object(gitgud_core, "get_json", side_effect=self.respond))
         self.path = self.root / "data/mashups.json"
-        gitgud.CONFIG_FILE.write_text("--handle Tester\n--no-progress\n")
+        gitgud_core.CONFIG_FILE.write_text("--handle Tester\n--no-progress\n")
         self.contests = [contest(cid) for cid in range(501, 513)]
         self.problems = [problem(c["id"], rating=rating) for c, rating in
                          zip(self.contests, [1500, 1800, 2100, 2200, 2500, 2900] * 2)]
@@ -95,7 +97,7 @@ class MashupTests(unittest.TestCase):
 
     def save_catalog(self):
         stats = [{"contestId": p["contestId"], "index": p["index"], "solvedCount": 998877} for p in self.problems]
-        training.save_json(gitgud.CATALOG_CACHE, {"updated_at": self.now, "contests": self.contests,
+        training.save_json(gitgud_core.CATALOG_CACHE, {"updated_at": self.now, "contests": self.contests,
                                                 "problemset": {"problems": self.problems, "problemStatistics": stats}})
 
     def respond(self, method, params=None, verbose=False):
@@ -139,7 +141,7 @@ class MashupTests(unittest.TestCase):
         return self.latest()["reports"]["tester"]
 
     def user(self):
-        return gitgud.load_json(gitgud.USER_CACHE)["tester"]
+        return gitgud_core.load_json(gitgud_core.USER_CACHE)["tester"]
 
     def assert_blind(self, output):
         self.assertNotRegex(output, r"\b(998877|1500|2900)\b")
@@ -183,7 +185,7 @@ class MashupTests(unittest.TestCase):
 
         def browser(url, new):
             self.assertTrue(self.path.exists())
-            self.assertTrue(all(name not in os.environ for name in gitgud.AUTH_ENV))
+            self.assertTrue(all(name not in os.environ for name in gitgud_core.AUTH_ENV))
             links.append(url)
             return False
 
@@ -233,7 +235,7 @@ class MashupTests(unittest.TestCase):
         self.browser.assert_not_called()
 
     def test_custom_profile_and_overlapping_slots_keep_order(self):
-        gitgud.CONFIG_FILE.write_text("--handle Tester\n--define-preset small:52:2000-2100,1500-1500\n"
+        gitgud_core.CONFIG_FILE.write_text("--handle Tester\n--define-preset small:52:2000-2100,1500-1500\n"
                                       "--min-rating 3000 --max-rating 3200\n"
                                       "[fast]\n--preset small --duration 47 --no-preserve-unseen\n")
         self.run_mashup("--profile", "fast", "--no-open", "--duration", "43")
@@ -292,9 +294,9 @@ class MashupTests(unittest.TestCase):
         active = {**self.problems[3], "picked_at": ROUND, "session_id": "independent"}
         sessions = [{"problem": self.problems[4], "id": "skipped", "started_at": ROUND, "ended_at": ROUND + 20,
                      "status": "replaced"}]
-        training.save_json(gitgud.USER_CACHE, {"tester": {"active": active, "training": {"sessions": sessions}},
+        training.save_json(gitgud_core.USER_CACHE, {"tester": {"active": active, "training": {"sessions": sessions}},
                                               "peer": {"suggestions": [self.problems[5]]}})
-        training.save_json(gitgud.NOTES_FILE, {"peer": {"sessions": {"old": {"problem": self.problems[6]}}}})
+        training.save_json(gitgud_core.NOTES_FILE, {"peer": {"sessions": {"old": {"problem": self.problems[6]}}}})
         args = ["--handles", "tester,Peer,PEER", "--define-preset", "one:10:1700-1700", "--preset", "one"]
         self.run_mashup(*args)
         self.assertEqual(self.latest()["handles"], ["tester", "peer"])
@@ -320,7 +322,7 @@ class MashupTests(unittest.TestCase):
             output = self.cli("--min-rating", "1700", "--count", "2", *smart)
             self.assertLess(output.index("501D"), output.index("502C"))
             self.assertNotIn("501B", output)
-            gitgud.USER_CACHE.unlink()
+            gitgud_core.USER_CACHE.unlink()
         opts = ["--define-preset", "one:10:1700-1700", "--preset", "one", "--no-open"]
         self.run_mashup(*opts)
         self.assertEqual(self.latest()["originals"]["A"]["contestId"], 501)
@@ -333,7 +335,7 @@ class MashupTests(unittest.TestCase):
         self.problems = [problem(501, "B", name="Shared"), problem(801, "E", name="Shared")]
         self.save_catalog()
         self.run_mashup("--handles", "Peer", "--define-preset", "one:10:1700-1700", "--preset", "one", "--divs", "1")
-        gitgud.USER_CACHE.unlink()
+        gitgud_core.USER_CACHE.unlink()
         self.assertIn("No unsolved", self.cli("--min-rating", "1700", "--handle", "Peer", "--divs", "2"))
         self.assertIn("801E", self.cli("--min-rating", "1700", "--handle", "Other", "--divs", "2"))
 
@@ -385,7 +387,7 @@ class MashupTests(unittest.TestCase):
         (data / "config").write_text("--handle Tester --no-progress\n")
         cache = home / ".cache/gitgud"
         cache.mkdir(parents=True)
-        (cache / "catalog_cache.json").write_bytes(gitgud.CATALOG_CACHE.read_bytes())
+        (cache / "catalog_cache.json").write_bytes(gitgud_core.CATALOG_CACHE.read_bytes())
         training.save_json(data / "responses.json", {"contest.list": self.gyms, "contest.standings": self.standings,
                                                      "contest.status": self.native, "user.status": []})
         transfer = self.root / "blind.json"
@@ -395,9 +397,10 @@ import json
 import os
 from pathlib import Path
 import gitgud
-responses = json.loads(Path(gitgud.CONFIG_FILE).with_name("responses.json").read_text())
-gitgud.get_json = lambda method, params=None, verbose=False: responses[method]
-gitgud.now_ts = lambda: int(os.environ["TEST_NOW"])
+import gitgud_core
+responses = json.loads(Path(gitgud_core.CONFIG_FILE).with_name("responses.json").read_text())
+gitgud_core.get_json = lambda method, params=None, verbose=False: responses[method]
+gitgud_core.now_ts = lambda: int(os.environ["TEST_NOW"])
 gitgud.main()
 """
         def execute(*args, now=START + 9000):
@@ -615,7 +618,7 @@ gitgud.main()
         for s in self.native:
             if s["author"]["participantType"] == "VIRTUAL":
                 s["author"]["participantType"] = "CONTESTANT"
-        with patch.object(gitgud, "SUBMISSION_PAGE_SIZE", 3):
+        with patch.object(gitgud_core, "SUBMISSION_PAGE_SIZE", 3):
             self.run_mashup("report")
         self.assertEqual(self.saved_report()["score"], 437)
         shown = self.run_mashup("report")
@@ -667,7 +670,7 @@ gitgud.main()
         self.assertEqual(self.cli("topics", "--min-rating", "1000", "--max-rating", "3500"), topics)
         self.assertIn("Not logged", self.cli("log", code))
         self.assertEqual(self.path.read_bytes(), saved_bytes)
-        gitgud.USER_CACHE.unlink()
+        gitgud_core.USER_CACHE.unlink()
         self.histories["tester"] = self.histories["tester"][:1]
         self.assertEqual(self.cli("solved", "--refresh-solved-cache"), solved)
         self.assertEqual(self.cli("topics", "--min-rating", "1000", "--max-rating", "3500"), topics)
@@ -747,7 +750,7 @@ gitgud.main()
                 self.run_mashup("report")
             self.api.assert_not_called()
             training.save_json(self.root / "codeforces.json", {"key": "localkey", "secret": "localsecret"})
-            with patch.object(gitgud.secrets, "token_hex", return_value="abcdef"):
+            with patch.object(gitgud_core.secrets, "token_hex", return_value="abcdef"):
                 self.run_mashup("report")
             signed = self.api.call_args_list[0].args[1]
             self.assertEqual(signed["apiKey"], "localkey")
@@ -861,12 +864,12 @@ gitgud.main()
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 self.run_mashup(*args)
         self.api.assert_not_called()
-        store = json.loads(gitgud.NOTES_FILE.read_text())
+        store = json.loads(gitgud_core.NOTES_FILE.read_text())
         notes = store["tester"]["mashups"][record["manifest"]["id"]]
         self.assertEqual([(n["letter"], n["text"], n["confidence"]) for n in notes],
                          [("B", "trying greedy", 75), ("B", "found a counterexample", None), ("C", "sweep line?", 40)])
         notes.append({"at": START + 200, "letter": "A", "text": "from an older version"})
-        training.save_json(gitgud.NOTES_FILE, store)
+        training.save_json(gitgud_core.NOTES_FILE, store)
         self.now = START + 9000
         output = self.run_mashup("report")
         self.assertIn("| 2:00 | B | Note (75%) | trying greedy |", output)
@@ -887,7 +890,7 @@ gitgud.main()
         return record
 
     def grades(self, local_id):
-        return [n.get("correct") for n in json.loads(gitgud.NOTES_FILE.read_text())["tester"]["mashups"][local_id]]
+        return [n.get("correct") for n in json.loads(gitgud_core.NOTES_FILE.read_text())["tester"]["mashups"][local_id]]
 
     def exit_code(self, *args):
         with self.assertRaises(SystemExit) as stopped:
@@ -926,14 +929,14 @@ gitgud.main()
                      f"Graded on mashup {local_id}: 2 (B) incorrect, 3 (C) correct."):
             self.assertIn(part, shown)
         self.assertEqual(asked.call_args.args[0], "Which conjectures were correct or incorrect? (e.g. 1- 3+, Enter to skip) ")
-        before = gitgud.NOTES_FILE.read_bytes()
+        before = gitgud_core.NOTES_FILE.read_bytes()
         for typed in ([""], KeyboardInterrupt, EOFError):
             with self.subTest(typed), patch("builtins.input", side_effect=typed) as asked:
                 shown = self.run_mashup("grade")
                 self.assertIn("| B | Note (75%) | incorrect | trying greedy |", shown)
                 self.assertIn("Nothing graded.", shown)
                 self.assertIn("Enter keeps the grades above", asked.call_args.args[0])
-        self.assertEqual(gitgud.NOTES_FILE.read_bytes(), before)
+        self.assertEqual(gitgud_core.NOTES_FILE.read_bytes(), before)
         with patch("builtins.input", side_effect=[""]), patch.dict(os.environ, {"NO_COLOR": "1"}):
             self.assertRegex(self.cli("mashup", "grade", terminal=True), r"\n  2 +\S+ \S+ +B +Note \(75%\) +incorrect +trying greedy\n")
         self.api.assert_not_called()
@@ -956,12 +959,12 @@ gitgud.main()
         self.assertIn("2 (B) incorrect", self.run_mashup("grade", str(GYM), "2-"))
         self.assertIn("3 (C) correct", self.run_mashup("grade", "3+", "--id", older_id))
         self.assertEqual((self.grades(newer_id), self.grades(older_id)), ([False], [None, False, True, None, None]))
-        before = gitgud.NOTES_FILE.read_bytes()
+        before = gitgud_core.NOTES_FILE.read_bytes()
         self.assertIn("none of your mashups is known to be contest 1 in the Gym", self.exit_code("grade", "1", "2+"))
         for wrong in (["2+"], ["0+"], ["B+"], ["B", "1+"], ["1*"], ["1+", str(GYM)], [str(GYM), "1+", "--id", older_id], ["1+", "--format", "markdown"]):
             with self.subTest(wrong):
                 self.assertEqual(self.exit_code("grade", *wrong), 2)
-        self.assertEqual(gitgud.NOTES_FILE.read_bytes(), before)
+        self.assertEqual(gitgud_core.NOTES_FILE.read_bytes(), before)
         self.api.assert_not_called()
 
     def test_a_grade_never_lands_on_a_note_the_user_did_not_see(self):
@@ -969,9 +972,9 @@ gitgud.main()
 
         def another_terminal(change):
             def answer(question):
-                store = json.loads(gitgud.NOTES_FILE.read_text())
+                store = json.loads(gitgud_core.NOTES_FILE.read_text())
                 change(store["tester"]["mashups"][local_id])
-                training.save_json(gitgud.NOTES_FILE, store)
+                training.save_json(gitgud_core.NOTES_FILE, store)
                 return "2+"
             return patch("builtins.input", side_effect=answer)
 
@@ -1069,7 +1072,7 @@ gitgud.main()
         self.run_mashup("note", "B", "by its local ID", "--id", older_id)
         with patch("builtins.input", side_effect=["asked for", ""]):
             self.run_mashup("note", str(gym), "B")
-        notes = json.loads(gitgud.NOTES_FILE.read_text())["tester"]["mashups"]
+        notes = json.loads(gitgud_core.NOTES_FILE.read_text())["tester"]["mashups"]
         self.assertEqual({k: [n["text"] for n in v] for k, v in notes.items()},
                          {newer_id: ["on the new one"], older_id: ["it was parity", "by its local ID", "asked for"]})
         with self.assertRaisesRegex(SystemExit, "none of your mashups is known to be contest 1 in the Gym"):
@@ -1078,7 +1081,7 @@ gitgud.main()
                      ["note", str(gym), "Z", "x"], ["note", str(gym), "B", "not", "quoted", "60"]):
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 self.run_mashup(*args)
-        self.assertEqual(json.loads(gitgud.NOTES_FILE.read_text())["tester"]["mashups"], notes)
+        self.assertEqual(json.loads(gitgud_core.NOTES_FILE.read_text())["tester"]["mashups"], notes)
         self.api.assert_not_called()
         report = self.run_mashup("report", "--offline", "--no-benchmark", "--id", older_id)
         self.assertIn("it was parity", report.split("After the end, so")[1])
@@ -1158,7 +1161,7 @@ gitgud.main()
                 self.assertIn(f"\x1b[{code}m█\x1b[0m\x1b[2m as fast as you or faster", colored, "the legend matches")
             self.assertIn(f"  {'▓' * 24}  5/5", self.cli("mashup", "report", "--benchmark", "--bar-color", "none", terminal=True))
             self.save_catalog()
-            gitgud.CONFIG_FILE.write_text("--handle Tester --no-progress\n--bar-color ff8800\n")
+            gitgud_core.CONFIG_FILE.write_text("--handle Tester --no-progress\n--bar-color ff8800\n")
             self.assertRegex(self.cli("solved", terminal=True), r"\x1b\[38;2;255;136;0m█+\x1b\[0m")
         for wrong in ("blurple", "ff88", "ff88zz"):
             with self.subTest(wrong=wrong), self.assertRaises(SystemExit):
@@ -1266,7 +1269,7 @@ gitgud.main()
         candidates = [{**problem(510, "A"), "contest": "Div. 1"}, {**problem(510, "B"), "contest": "Div. 1"},
                       {**problem(511, "B"), "contest": "Div. 2"}]
         def choose(n, touched, seed):
-            return mashup.select(candidates, [(1700, 1700)] * n, training.key, gitgud.round_categories,
+            return mashup.select(candidates, [(1700, 1700)] * n, training.key, gitgud_core.round_categories,
                                  set(), touched, seed)
         self.assertEqual(len({p["contestId"] for p in choose(2, Counter(), 4)}), 2)
         self.assertEqual(len(choose(3, Counter({510: 1}), 4)), 3)
@@ -1282,12 +1285,12 @@ gitgud.main()
             self.assertEqual(chosen, [510, 512, 510])
 
     def test_a_shared_task_enters_the_draw_once_under_its_div1_code(self):
-        contests = gitgud.index_contests([contest(501, "1", 9, ROUND), contest(801, "2", 9, ROUND), contest(502, "1")])
+        contests = gitgud_core.index_contests([contest(501, "1", 9, ROUND), contest(801, "2", 9, ROUND), contest(502, "1")])
         candidates = [{**p, "contest": contests[p["contestId"]]["name"]}
                       for p in (problem(501, "A", name="Shared"), problem(801, "C", name="Shared"), problem(502, "B"))]
         def choose(touched, seed):
-            return mashup.select(candidates, [(1700, 1700)], lambda p: gitgud.problem_identity(p, contests),
-                                 gitgud.round_categories, set(), touched, seed)[0]["contestId"]
+            return mashup.select(candidates, [(1700, 1700)], lambda p: gitgud_core.problem_identity(p, contests),
+                                 gitgud_core.round_categories, set(), touched, seed)[0]["contestId"]
         sampled = Counter(choose(Counter(), seed) for seed in range(400))
         self.assertEqual(set(sampled), {501, 502})
         self.assertAlmostEqual(sampled[501], 200, delta=45)
@@ -1310,14 +1313,14 @@ gitgud.main()
                     self.run_mashup(*one)
                 # A version reserved for a mashup also keeps the other out of individual picks.
                 self.histories["tester"] = []
-                gitgud.USER_CACHE.unlink()
+                gitgud_core.USER_CACHE.unlink()
                 self.problems.append(problem(502, "A"))
                 self.save_catalog()
                 self.run_mashup(*two)
                 self.assertEqual({p["contestId"] for p in self.latest()["manifest"]["problems"]}, {501, 502})
                 self.assertIn("No unsolved", self.cli("--min-rating", "1700"))
                 self.path.unlink()
-                gitgud.USER_CACHE.unlink()
+                gitgud_core.USER_CACHE.unlink()
 
     def test_tasks_linked_by_a_later_version_are_merged(self):
         a, b, c = (problem(501, index, name=name) for index, name in

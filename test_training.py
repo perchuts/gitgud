@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import gitgud
+import gitgud_core
 import gitgud_render as render
 import gitgud_training as training
 import gitgud_virtual as virtual
@@ -26,14 +26,14 @@ def make_submission(identifier, elapsed, verdict="OK", p=None, mode="VIRTUAL", s
 
 
 def make_tracker():
-    contests = gitgud.index_contests([
+    contests = gitgud_core.index_contests([
         {"id": 100, "name": "Codeforces Round 100 (Div. 1)", "startTimeSeconds": START - 100000,
          "durationSeconds": 7200, "type": "CF", "phase": "FINISHED"},
         {"id": 101, "name": "Codeforces Round 100 (Div. 2)", "startTimeSeconds": START - 100000,
          "durationSeconds": 7200, "type": "CF", "phase": "FINISHED"},
     ])
     return training.Tracker({}, [make_problem(), make_problem("B"), make_problem("C")],
-                            contests, lambda p: gitgud.problem_identity(p, contests), START + 10000)
+                            contests, lambda p: gitgud_core.problem_identity(p, contests), START + 10000)
 
 
 def make_standings(contest_type="CF"):

@@ -1,5 +1,6 @@
 """`gitgud mashup`: what each action does, from generating a contest to reading its results."""
 import os
+import sys
 import webbrowser
 from collections import Counter
 from pathlib import Path
@@ -19,21 +20,64 @@ def generate_mashup(args, history):
     problemset, contests = core.load_catalog(not args.no_progress, refresh=args.refresh_catalog)
     contest_by_id = core.index_contests(contests)
     notebooks = notes.load_store(core.NOTES_FILE)
-    seen, touched = set(), Counter()
+    # `touched` only orders the rounds, and stays empty with --no-preserve-unseen. `exposures` is what each participant really knows.
+    seen, touched, exposures = set(), Counter(), {}
     for handle in args.participants:
         records = history.for_handle(handle)
         cache, read, user, tracker = core.sync_tracker(args, handle, problemset, contest_by_id, records)
         core.save_cache(cache, read)
         exposed, used, _ = mashup.exposure(user, tracker, records, notebooks.get(handle))
         seen.update(exposed)
+        exposures[handle] = used
         if args.preserve_unseen:
             touched.update(used)
-    bounds = min(lo for lo, _ in args.ranges), max(hi for _, hi in args.ranges)
+    margin = args.contiguous_tolerance if args.contiguous else 0
+    bounds = min(lo for lo, _ in args.ranges) - margin, max(hi for _, hi in args.ranges) + margin
     pool = core.build_candidates(problemset, contest_by_id, args, bounds)
-    record = mashup.generate(args, pool, tracker.identify, core.round_categories, seen, touched, core.now_ts())
+    divs, minimum = args.reserve_contests or (set(), 0)
+    reserve = core.reserve_contests(problemset, contest_by_id, divs, args.from_year, args.to_year) if minimum else set()
+    limits = mashup_limits(args, contest_by_id, tracker, exposures, reserve, minimum)
+    record = mashup.generate(args, pool, tracker.identify, core.round_categories, seen, touched, core.now_ts(), limits,
+                             {cid for cid, c in contest_by_id.items() if core.standalone_div2(c)})
     history.records.append(record)
-    history.save()  # a missing browser or interrupted tab must never cost the selection
+    # A missing browser or interrupted tab must never cost the selection, so it is saved before anything opens.
+    history.save((lambda: check_reserve(record, reserve, sorted(divs), minimum)) if minimum else None)
     return record
+
+
+def mashup_limits(args, contest_by_id, tracker, exposures, reserve, minimum):
+    """What --preserve-divs and --reserve-contests allow, given {participant: the contests they have touched}."""
+    scoped = bool(args.preserve_unseen and args.preserve_divs)
+    if not scoped and not minimum:
+        return mashup.NO_LIMITS
+    to_save, reserves = Counter(), []
+    saved = {cid for cid, c in contest_by_id.items() if core.round_categories(c["name"]) & args.preserve_divs} if scoped else set()
+    for handle, touched in exposures.items():
+        to_save.update(saved - touched)
+        if minimum:
+            untouched = reserve - touched
+            reserves.append((untouched, max(0, len(untouched) - minimum)))
+            if len(untouched) < minimum:
+                print(f"gitgud: warning: {handle} already has fewer untouched rounds than --reserve-contests keeps ({len(untouched)} of "
+                      f"{minimum}), so this mashup can't touch another one.", file=sys.stderr)
+    return mashup.Limits(mashup.contests_touched(tracker), reserves, to_save, scoped)
+
+
+def check_reserve(record, reserve, divs, minimum):
+    """Count the untouched rounds again before `record` is saved, from the files as they are now: another gitgud may have reserved,
+    picked or synced something since they were read. This is the count of the next run, not the prediction that the selection used."""
+    counts = {}
+    for handle in record["handles"]:
+        local = core.load_local(handle)
+        seen, before, _ = mashup.exposure(local.user, local.tracker, local.records, local.notebook.data)
+        after = mashup.exposure(local.user, local.tracker, [*local.records, record], local.notebook.data)[1]
+        before, after = len(reserve - before), len(reserve - after)
+        if (after < min(before, minimum)
+                or any(mashup.has_problem(p, seen, local.tracker.identify) for p in record["originals"].values())):
+            raise RuntimeError("your practice or mashups changed while this mashup was being chosen, and it no longer respects them or "
+                               "--reserve-contests. Nothing was saved: run the same command again.")
+        counts[handle] = {"before": before, "after": after}
+    record["parameters"]["reserve"] = {"divs": divs, "minimum": minimum, "untouched": counts}
 
 
 def import_mashup(path, handle, history):

@@ -290,6 +290,24 @@ def problem_identity(p, contest_by_id):
     return ("key", problem_key(p))
 
 
+def contest_year(contest):
+    return datetime.fromtimestamp(contest["startTimeSeconds"], timezone.utc).year
+
+
+def standalone_div2(contest):
+    """A plain Div. 2 round that ran alone, so the catalog has all its problems and none is from a harder division."""
+    return round_categories(contest["name"]) == {"2"} and not contest.get("parallel")
+
+
+def reserve_contests(problemset, contest_by_id, divs, from_year, to_year):
+    """The IDs of the rounds that --reserve-contests counts: finished, of these divisions and years, and with a problem that a mashup
+    could use, whatever its rating (new ones have none). The filters for picking problems (--divs, the preset) don't matter."""
+    playable = {p["contestId"] for p in problemset["problems"] if "contestId" in p and mashup.usable(p)}
+    return {cid for cid in playable & contest_by_id.keys() for contest in [contest_by_id[cid]]
+            if contest.get("phase", "FINISHED") == "FINISHED" and "startTimeSeconds" in contest
+            and from_year <= contest_year(contest) <= to_year and round_categories(contest["name"]) & divs}
+
+
 def solved_counts(problemset):
     return {(s["contestId"], s["index"]): s["solvedCount"] for s in problemset["problemStatistics"]}
 
@@ -303,7 +321,7 @@ def catalog_problem(p, contest, counts):
     if "rating" in p:
         problem["rating"] = p["rating"]
     if "startTimeSeconds" in contest:
-        problem["year"] = datetime.fromtimestamp(contest["startTimeSeconds"], timezone.utc).year
+        problem["year"] = contest_year(contest)
     return problem
 
 

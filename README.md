@@ -122,6 +122,66 @@ gitgud mashup resubmit --open             # open Gym ACs next to original proble
 
 Shared Div. 1/2 tasks and easy/hard versions (F1/F2) count as one task, so you never get two versions or one whose sibling you've seen.
 
+### Choosing which rounds to spend
+
+By default a mashup prefers rounds you have already touched, of any division. To practice on recent problems and still keep fresh rounds for full virtual contests:
+
+```bash
+gitgud mashup --preserve-divs 1,combined              # save fresh Div. 1 and combined rounds, use the others freely
+gitgud mashup --reserve-contests 1,combined:10        # never go below 10 untouched ones, whatever happens
+gitgud mashup --contiguous                            # consecutive problems of one round, like its C, D, E as A, B, C
+gitgud mashup --contiguous --contiguous-tolerance 100 # accept ratings 100 points off if no round fits exactly
+gitgud mashup --no-preserve-unseen --reserve-contests 1,combined:10   # no preference at all, only the limit
+```
+
+| | `--preserve-divs DIVS` | `--reserve-contests DIVS:N` |
+|---|---|---|
+| Kind | A preference: which untouched rounds are worth saving | A hard limit: untouched rounds that each participant always keeps |
+| If it can't be met | Touches as few of those rounds as possible | No mashup, and nothing is saved |
+| Turned off by | `--no-preserve-unseen`; `--no-preserve-divs` goes back to saving every division | Only `--no-reserve-contests` or `N` = 0, never `--no-preserve-unseen` |
+
+They work together and in config profiles, where the command line can undo them (also with `--no-contiguous`):
+
+```bash
+--define-preset speed:60:1400-1700,1700-2000,1900-2200
+--define-preset standard:105:1700-2000,1900-2300,2100-2500
+--define-preset extended:150:1700-2000,1900-2300,2100-2500,2400-2700
+
+[standard]
+--preset standard
+--from-year 2022 --to-year 2025
+--divs 1,2,combined
+--preserve-divs 1,combined
+--reserve-contests 1,combined:10
+```
+
+Then `gitgud mashup --profile standard` mixes rounds, and `gitgud mashup --profile standard --contiguous` takes a section of one.
+
+<details>
+<summary>What gives way first, and how the reserve counts</summary>
+
+**Never relaxed:** `--divs`, the years, the preset's ranges, what any participant has seen, and the reserve. If nothing is left, gitgud says so, saves nothing and doesn't open the browser. Among what is left, in this order:
+
+1. With `--contiguous`, sections whose ratings all fit exactly. Only if there are none, those within `--contiguous-tolerance`.
+2. With `--preserve-divs`, mashups that touch no round worth saving, then those that touch the fewest. This often means several problems of the same round. Without it, rounds you have touched.
+3. A weighted draw (`--seed` repeats it). A mixed mashup favors different rounds, Div. 1 and combined ones, and new topics. A contiguous one draws a round, where a Div. 2 round that ran alone weighs three times as much as any other, and then a section of it.
+
+So a mashup can still use up a round that `--preserve-divs` would save: when nothing else is possible, or when a section of it is the only exact fit. gitgud doesn't say so, because that would hint at where a problem comes from. Only `--reserve-contests` rules it out, at its floor. With a reserve, `mashups.json` has each participant's count before and after.
+
+**A contiguous section** follows the letters of the round, even if a later problem is easier. C1 and C2 are alternatives for C. A letter that is missing from the catalog, unrated, seen or out of range breaks the section: nothing is skipped or replaced. The catalog lists a task shared by two divisions only once, usually under Div. 1, so most Div. 2 sections come from rounds that ran alone.
+
+**The reserve** counts rounds, not problems:
+
+- It counts finished rounds of those divisions (the same types as `--divs`) that started from `--from-year` to `--to-year` (UTC) and have at least one ordinary programming problem in the catalog, rated or not. `--divs` and the preset don't change the count.
+- `1,combined:10` means 10 in total, not 10 of each. Only one reserve applies: a later one replaces it.
+- A round is untouched until you submit to, are suggested, start, take notes on or reserve in a mashup any of its problems, or a copy of one in another division. A reserved mashup counts even if you never play it.
+- Three problems of one round use up one round. A task that is in two reserved rounds uses up both. With `--handles`, each participant has their own count.
+- If you are already below N, gitgud warns you and only makes mashups that use up none.
+- It is counted again just before saving, in case another terminal reserved something meanwhile. Then you may be asked to run the command again.
+- If the catalog lists a shared task only under Div. 2, gitgud can't know that it touches the Div. 1 round. This is rare.
+
+</details>
+
 <details>
 <summary>One-time setup (Tampermonkey + optional API key for results)</summary>
 
@@ -413,6 +473,10 @@ Defaults can be saved in `~/.config/gitgud/config`; CLI flags override them.
 | `--preset NAME` | `trio` | Mashup preset (`trio`, `four`, or custom) |
 | `--duration MIN` | preset | Override mashup duration |
 | `--define-preset NAME:MIN:LOW-HIGH,...` | none | Define a custom mashup preset (repeatable) |
+| `--preserve-divs DIVS` / `--no-preserve-divs` | all | Which untouched rounds `--preserve-unseen` saves in mashups |
+| `--reserve-contests DIVS:N` / `--no-reserve-contests` | none | Hard limit: untouched rounds of these divisions that mashups always leave |
+| `--contiguous` / `--no-contiguous` | off | Mashups of consecutive problems of one round |
+| `--contiguous-tolerance N` | 0 | Rating points outside the preset's ranges that `--contiguous` accepts if nothing fits exactly |
 | `--benchmark-range LOW-HIGH` | 2300–2499 | Pre-contest rating band for mashup benchmarks |
 | `--show-details` / `--no-show-details` | off | Reveal ratings and solver counts |
 | `--show-topics` / `--no-show-topics` | off | Reveal tags and topic analysis |

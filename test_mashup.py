@@ -5,12 +5,14 @@ import hashlib
 import io
 import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
 import unittest
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -69,7 +71,9 @@ def result(points=0, at=None, rejected=0):
     return r
 
 
-class MashupTests(unittest.TestCase):
+class MashupCase(unittest.TestCase):
+    """A temporary user and catalog, and a mocked Codeforces. It has no tests of its own."""
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -178,6 +182,8 @@ class MashupTests(unittest.TestCase):
     def event(self, identifier, letter, elapsed, verdict="OK", start=START, mode="VIRTUAL", handle="tester"):
         return submission(identifier, problem(GYM, letter), verdict, handle, mode, start + elapsed, start)
 
+
+class MashupTests(MashupCase):
     # --- generation, profiles and transfer -----------------------------------
 
     def test_default_browser_transfer_does_not_leak_details_and_persists_first(self):
@@ -1328,6 +1334,570 @@ gitgud.main()
         tasks = mashup.group_tasks([a, b, c, problem(502, "C1", name="Old title")], training.key)
         self.assertEqual(len(set(tasks.values())), 2)
         self.assertEqual(tasks["501:C1"], tasks["501:E"])
+
+
+class SelectionTests(MashupCase):
+    """--preserve-divs, --contiguous and --reserve-contests: which problems a mashup may take."""
+
+    def world(self, contests, problems):
+        """Replace the catalog, and forget what earlier runs reserved."""
+        self.contests, self.problems = contests, problems
+        self.save_catalog()
+        self.forget()
+
+    def forget(self):
+        for path in (self.path, Path(gitgud_core.USER_CACHE)):
+            path.unlink(missing_ok=True)
+
+    def make(self, ranges, *args):
+        """Generate a mashup with a slot for each range. Returns the original codes, in order."""
+        self.output = self.run_mashup("--define-preset", f"test:60:{ranges}", "--preset", "test", "--no-open", *args)
+        return [f"{p['contestId']}{p['index']}" for p in self.latest()["originals"].values()]
+
+    def assert_refused(self, message, ranges, *args):
+        """No mashup: nothing is reserved and the browser stays closed."""
+        before = self.path.read_bytes() if self.path.exists() else None
+        with self.assertRaisesRegex(SystemExit, message) as refused:
+            self.run_mashup("--define-preset", f"test:60:{ranges}", "--preset", "test", *args)
+        self.assertEqual(self.path.read_bytes() if self.path.exists() else None, before)
+        self.browser.assert_not_called()
+        self.assertNotRegex(str(refused.exception), r"\b[5-9]\d\d\b|Round|Secret", "no codes, names or ratings")
+        return str(refused.exception)
+
+    def untouched(self, handle="tester"):
+        return self.latest()["parameters"]["reserve"]["untouched"][handle]
+
+    # --- options ---------------------------------------------------------------
+
+    def test_options_follow_the_config_and_can_be_reset(self):
+        gitgud_core.CONFIG_FILE.write_text(
+            "--handle Tester --no-progress\n--define-preset standard:105:1700-2000,1900-2300,2100-2500\n"
+            "--preserve-divs 1 --reserve-contests 1:5\n"
+            "[standard]\n--preset standard\n--from-year 2022 --to-year 2025\n--divs 1,2,combined\n"
+            "--preserve-divs 1,combined\n--reserve-contests 1,combined:10\n--contiguous --contiguous-tolerance 100\n")
+
+        def chosen(*args):
+            args = gitgud.parse_args(["mashup", *args])
+            return args.preserve_divs, args.reserve_contests, args.contiguous, args.contiguous_tolerance
+        self.assertEqual(chosen(), ({"1"}, ({"1"}, 5), False, 0))
+        standard = ["--profile", "standard"]
+        self.assertEqual(chosen(*standard), ({"1", "combined"}, ({"1", "combined"}, 10), True, 100))
+        self.assertEqual(chosen(*standard, "--reserve-contests", "Combined, 2:0", "--preserve-divs", "educational", "--contiguous-tolerance", "0"),
+                         ({"educational"}, ({"2", "combined"}, 0), True, 0))
+        self.assertEqual(chosen(*standard, "--no-contiguous", "--no-reserve-contests", "--no-preserve-divs"), (None, None, False, 100))
+        for command in (["stats"], ["solved"], ["next"], ["mashup", "--list"], ["mashup", "report", "--offline"], ["digest"], ["vc", "--list"]):
+            with self.subTest(command):
+                self.assertTrue(gitgud.parse_args([*command, *standard]).contiguous, "every command takes the config")
+        self.assertIn("No tracked sessions", self.cli("stats", *standard))
+        self.assertIn("No saved mashups", self.run_mashup("--list", *standard))
+
+    def test_malformed_options_are_refused(self):
+        for args in (["--reserve-contests", "1,combined"], ["--reserve-contests", "1:"], ["--reserve-contests", ":3"],
+                     ["--reserve-contests", "1:-1"], ["--reserve-contests", "1:2.5"], ["--reserve-contests", "5:1"],
+                     ["--reserve-contests", "1:2:3"], ["--reserve-contests", "1:²"], ["--reserve-contests", "all:3"],
+                     ["--preserve-divs", ""], ["--preserve-divs", "1,global"], ["--contiguous-tolerance", "-100"],
+                     ["--contiguous-tolerance", "ten"]):
+            with self.subTest(args), self.assertRaises(SystemExit) as refused:
+                self.run_mashup(*args)
+            self.assertEqual(refused.exception.code, 2)
+        self.api.assert_not_called()
+
+    def test_without_the_new_options_a_seed_chooses_what_it_always_did(self):
+        """The expected codes come from the version before these options existed."""
+        rng = random.Random(11)
+        names = ("Codeforces Round 1 (Div. 1)", "Codeforces Round 1 (Div. 2)", "Global Round 1")
+        candidates = [{"contestId": 600 + i % 12, "index": "ABCDEFGH"[i // 12], "rating": rng.randrange(1400, 2500, 100),
+                       "tags": rng.sample("abcdef", 2), "contest": names[i % 3]} for i in range(60)]
+        for touched, expected in (
+                (Counter(), ["606E 607B 602C 600C", "607D 604B 608B 602B", "600E 605A 609C 611C"]),
+                (Counter({602: 1, 604: 2, 605: 1, 607: 1}), ["604A 605B 602C 607A", "604E 602D 605C 607A", "604A 602A 605C 607A"]),
+                (Counter({603: 1}), ["603B 603A 603C 603D", "603B 603A 603C 603D", "603B 603C 603A 603E"])):
+            chosen = [mashup.select(candidates, mashup.PRESETS["four"][1], training.key, gitgud_core.round_categories, {("key", "600:A")},
+                                    touched, seed) for seed in range(3)]
+            self.assertEqual([" ".join(f"{p['contestId']}{p['index']}" for p in problems) for problems in chosen], expected)
+        self.run_mashup("--no-open", "--seed", "3")
+        parameters = self.latest()["parameters"]
+        self.assertEqual((parameters["mode"], parameters["preserve_divs"]), ("artificial", None))
+        self.assertNotIn("reserve", parameters)
+
+    # --- --preserve-divs ---------------------------------------------------------
+
+    def test_only_the_divisions_to_preserve_are_held_back(self):
+        educational = {**contest(504), "name": "Educational Codeforces Round 9 (Rated for Div. 2)"}
+        self.world([contest(501), contest(502), contest(503, "2"), educational], [problem(n) for n in (501, 502, 503, 504)])
+        self.histories["tester"] = [submission(1, problem(502, "A"))]
+
+        def drawn(*args):
+            found = Counter()
+            for seed in range(40):
+                self.forget()
+                found.update(self.make("1700-1700", "--seed", str(seed), *args))
+            return found
+        self.assertEqual(set(drawn()), {"502F1"}, "by default, touched rounds come first")
+        scoped = drawn("--preserve-divs", "1,combined")
+        self.assertEqual(set(scoped), {"502F1", "503F1", "504F1"}, "501 is saved, and the fresh ones compete with 502")
+        self.assertGreater(scoped["502F1"], scoped["503F1"], "Div. 1 rounds still weigh more")
+        self.assertIn("501F1", drawn("--preserve-divs", "1,combined", "--no-preserve-unseen"))
+        self.assertEqual(self.latest()["parameters"]["preserve_divs"], ["1", "combined"])
+
+    def test_a_copy_in_div2_does_not_get_around_the_preference_or_the_reserve(self):
+        self.world([contest(501), contest(801, "2", 501, ROUND + 501), contest(503, "2")],
+                   [problem(501, "B", name="Shared"), problem(801, "D", name="Shared"), problem(801, "E"), problem(503, "C", 1800)])
+        limited = (["--preserve-divs", "1"], ["--reserve-contests", "1:1"])
+        for option in limited:
+            for seed in range(8):
+                self.forget()
+                self.assertEqual(self.make("1700-1700", "--divs", "2", "--seed", str(seed), *option), ["801E"], "only in Div. 2: safe")
+        self.problems = [p for p in self.problems if p["index"] != "E"]
+        self.save_catalog()
+        self.forget()
+        self.assert_refused("reserve-contests", "1700-1700", "--divs", "2", *limited[1])
+        self.assertEqual(self.make("1700-1700", "--divs", "2", *limited[0]), ["801D"], "a preference gives way")
+
+    def test_a_safe_mashup_is_found_even_if_a_scarce_task_must_wait(self):
+        self.world([contest(501), contest(502, "2"), contest(503, "2")], [problem(501, rating=1800), problem(502, rating=1800), problem(503)])
+        for seed in range(12):
+            self.forget()
+            self.assertEqual(self.make("1600-1800,1800-1800", "--preserve-divs", "1", "--seed", str(seed)), ["503F1", "502F1"])
+
+    def test_without_a_safe_mashup_as_few_rounds_as_possible_are_touched(self):
+        self.world([contest(501), contest(502), contest(503), contest(504, "2")],
+                   [problem(501, "A"), problem(502, "A"), problem(502, "B", 1900), problem(503, "B", 1900), problem(504, "A"),
+                    problem(504, "C", 2100)])
+        for seed in range(12):
+            self.forget()
+            codes = self.make("1700-1700,1900-1900,2100-2100", "--preserve-divs", "1", "--seed", str(seed))
+            self.assertIn(codes, (["504A", "502B", "504C"], ["504A", "503B", "504C"]), "Div. 1 only where nothing else fits")
+        self.problems = [p for p in self.problems if (p["contestId"], p["index"]) != (504, "A")]
+        self.save_catalog()
+        for seed in range(12):
+            self.forget()
+            self.assertEqual(self.make("1700-1700,1900-1900,2100-2100", "--preserve-divs", "1", "--seed", str(seed)), ["502A", "502B", "504C"])
+
+    def test_a_round_that_one_participant_has_not_touched_is_still_saved(self):
+        self.world([contest(501), contest(502), contest(503)], [problem(501), problem(502)])
+        self.histories = {"tester": [submission(n, problem(n, "A")) for n in (501, 502)],
+                          "peer": [submission(1, problem(502, "A"), handle="Peer")]}
+        for seed in range(8):
+            self.forget()
+            self.assertEqual(self.make("1700-1700", "--preserve-divs", "1", "--handles", "Peer", "--seed", str(seed)), ["502F1"])
+        # When both would lose some round, the one that fewer of them lose goes first.
+        self.world(self.contests, [problem(501), problem(503)])
+        for seed in range(8):
+            self.forget()
+            self.assertEqual(self.make("1700-1700", "--preserve-divs", "1", "--handles", "Peer", "--seed", str(seed)), ["501F1"])
+
+    # --- --contiguous --------------------------------------------------------------
+
+    def round_of(self, cid, ratings, division="2"):
+        """A round from {index: rating}; None is an unrated problem."""
+        problems = [problem(cid, index, rating) for index, rating in ratings.items()]
+        for p in problems:
+            if p["rating"] is None:
+                del p["rating"]
+        return contest(cid, division), problems
+
+    def only(self, *made):
+        self.world([c for c, _ in made], [p for _, problems in made for p in problems])
+
+    CDE = "1700-2000,1500-1800,1900-2300"
+
+    def test_a_window_keeps_the_order_of_the_round(self):
+        self.only(self.round_of(501, {"A": 800, "B": 1200, "C": 1900, "D": 1600, "E": 2300, "F": 2700}))
+        codes = self.make(self.CDE, "--contiguous", "--duration", "77")
+        self.assertEqual(codes, ["501C", "501D", "501E"], "D is easier than C")
+        record = self.latest()
+        self.assertEqual([(p["letter"], p["index"]) for p in record["manifest"]["problems"]], [("A", "C"), ("B", "D"), ("C", "E")])
+        self.assertEqual(record["manifest"]["durationMinutes"], 77)
+        self.assertEqual(mashup.decode_manifest(mashup.encode_manifest(record["manifest"])), record["manifest"])
+        self.assertEqual(set(record["manifest"]), {"v", "id", "name", "durationMinutes", "problems"})
+        self.assertEqual({field: record["parameters"][field] for field in ("mode", "contiguous_tolerance", "applied_tolerance")},
+                         {"mode": "contiguous", "contiguous_tolerance": 0, "applied_tolerance": 0})
+        self.assertNotRegex(self.output, r"501|Round|Secret|1900")
+        self.assert_refused("consecutive unseen problems", self.CDE, "--contiguous")
+
+    def test_a_letter_that_cannot_be_used_breaks_the_window(self):
+        whole = {"C": 1900, "D": 1700, "E": 1700, "F": 2000}  # D, E, F fits, and so would C, E, F if D were skipped
+        self.only(self.round_of(501, whole))
+        self.assertEqual(self.make(self.CDE, "--contiguous"), ["501D", "501E", "501F"])
+        for name, ratings in (("missing", {k: v for k, v in whole.items() if k != "D"}), ("unrated", {**whole, "D": None}),
+                              ("out of range", {**whole, "D": 1300})):
+            with self.subTest(name):
+                self.only(self.round_of(501, ratings), self.round_of(502, {"D": 1700}))
+                self.assertIn("another preset", self.assert_refused("consecutive", self.CDE, "--contiguous"))
+        self.only(self.round_of(501, whole))
+        for handle in ("tester", "peer"):
+            with self.subTest("seen by " + handle):
+                self.forget()
+                self.histories = {handle: [submission(1, problem(501, "D", 1700), "WRONG_ANSWER", handle)]}
+                self.assert_refused("consecutive", self.CDE, "--contiguous", "--handles", "Peer")
+        # The catalog lists a shared task under Div. 1 only: its place in Div. 2 stays empty.
+        self.histories = {}
+        self.only(self.round_of(501, {"A": 1700, "B": 2100}, "1"), self.round_of(801, {"C": 1900, "E": 1900}))
+        self.contests[1]["startTimeSeconds"] = self.contests[0]["startTimeSeconds"]
+        self.save_catalog()
+        self.assert_refused("consecutive", self.CDE, "--contiguous")
+
+    def test_versions_are_alternatives_for_one_letter(self):
+        self.only(self.round_of(501, {"C1": 1700, "C2": 2000, "D1": 1300, "D2": 1700, "E": 1900}))
+        found = set()
+        for seed in range(12):
+            self.forget()
+            found.add(" ".join(self.make(self.CDE, "--contiguous", "--seed", str(seed))))
+        self.assertEqual(found, {"501C1 501D2 501E", "501C2 501D2 501E"}, "never both, and D1 doesn't fit")
+        self.forget()
+        self.histories["tester"] = [submission(1, problem(501, "D1", 1300))]
+        self.assert_refused("consecutive", self.CDE, "--contiguous")
+        # Some rounds give the versions of a task a letter each.
+        self.histories = {}
+        contests, problems = self.round_of(501, {"C": 1900, "D": 1700, "E": 1900, "F": 1700, "G": 2000})
+        problems[1]["name"], problems[2]["name"] = "Flip (Easy Version)", "Flip (Hard Version)"
+        self.only((contests, problems))
+        for seed in range(6):
+            self.forget()
+            self.assertEqual(self.make(self.CDE, "--contiguous", "--seed", str(seed)), ["501E", "501F", "501G"])
+
+    def test_windows_fit_exactly_unless_none_does(self):
+        near, exact = self.round_of(501, {"C": 2100, "D": 1500, "E": 2400}), self.round_of(502, {"A": 1700, "B": 1500, "C": 2300}, "1")
+        self.only(near, exact)
+        self.histories["tester"] = [submission(1, problem(501, "A", 800))]
+        for seed in range(6):
+            self.forget()
+            self.assertEqual(self.make(self.CDE, "--contiguous", "--contiguous-tolerance", "100", "--preserve-divs", "1", "--seed", str(seed)),
+                             ["502A", "502B", "502C"], "it fits, though it costs a Div. 1 round")
+        self.assertEqual(self.latest()["parameters"]["applied_tolerance"], 0)
+        self.only(near)
+        self.assert_refused("tolerance", self.CDE, "--contiguous")
+        self.assert_refused("tolerance", self.CDE, "--contiguous", "--contiguous-tolerance", "99")
+        self.assertEqual(self.make(self.CDE, "--contiguous", "--contiguous-tolerance", "100"), ["501C", "501D", "501E"])
+        self.assertEqual({k: v for k, v in self.latest()["parameters"].items() if "tolerance" in k},
+                         {"contiguous_tolerance": 100, "applied_tolerance": 100})
+        self.only(self.round_of(501, {"C": 2200, "D": 1600, "E": 2000}))
+        self.assert_refused("tolerance", self.CDE, "--contiguous", "--contiguous-tolerance", "100")
+        self.assert_refused("not enough distinct", "1700-1700,1700-1700", "--contiguous-tolerance", "900")
+
+    def test_the_draw_is_between_rounds_and_favors_standalone_div2(self):
+        def draws(standalone, *made):
+            contests = {c["id"]: c["name"] for c, _ in made}
+            candidates = [{**p, "contest": contests[p["contestId"]]} for _, problems in made for p in problems]
+            return Counter(mashup.select_contiguous(candidates, [(1700, 1700)] * 2, training.key, set(), Counter(), seed, mashup.NO_LIMITS, 0,
+                                                    standalone)[0][0]["contestId"] for seed in range(400))
+        many = self.round_of(501, {f"{letter}{n}": 1700 for letter in "ABCDEF" for n in (1, 2, 3)})
+        few = self.round_of(502, {"A": 1700, "B": 1700})
+        self.assertAlmostEqual(draws((), many, few)[501], 200, delta=45)
+        favored = draws({502}, many, few)
+        self.assertGreater(favored[502], 2 * favored[501])
+        self.assertGreater(favored[501], 0, "the others stay available")
+        contests = gitgud_core.index_contests([contest(501), contest(801, "2", 501, ROUND + 501), contest(502, "2"), contest(503, "1 + Div. 2")])
+        self.assertEqual([cid for cid, c in contests.items() if gitgud_core.standalone_div2(c)], [502])
+
+    def test_a_window_respects_preferences_and_reserve(self):
+        whole = {"C": 1900, "D": 1700, "E": 1900}
+        self.only(self.round_of(501, whole, "1"), self.round_of(502, whole, "1"), self.round_of(503, whole))
+        self.histories["tester"] = [submission(1, problem(502, "A"))]
+        found = {}
+        for name, args in (("default", []), ("scoped", ["--preserve-divs", "1"]), ("any", ["--no-preserve-unseen"]),
+                           ("reserve", ["--no-preserve-unseen", "--reserve-contests", "1:1"])):
+            found[name] = set()
+            for seed in range(25):
+                self.forget()
+                found[name].add(self.make(self.CDE, "--contiguous", "--seed", str(seed), *args)[0])
+        self.assertEqual(found, {"default": {"502C"}, "scoped": {"502C", "503C"}, "any": {"501C", "502C", "503C"}, "reserve": {"502C", "503C"}})
+        self.only(self.round_of(501, whole, "1"))
+        self.assertIn("untouched rounds", self.assert_refused("reserve-contests", self.CDE, "--contiguous", "--reserve-contests", "1:1"))
+        self.make(self.CDE, "--contiguous", "--reserve-contests", "1:1", "--no-reserve-contests")
+
+    # --- --reserve-contests -----------------------------------------------------------
+
+    def test_the_reserve_is_spent_down_to_its_floor_and_no_further(self):
+        """Nothing is ever submitted: the reservations alone count."""
+        self.world([contest(n) for n in range(501, 507)] + [contest(507, "2")],
+                   [problem(n) for n in range(501, 507)] + [problem(507, letter) for letter in "ABC"])
+        reserve = ["--reserve-contests", "1,combined:4", "--no-preserve-unseen"]
+        for before in (6, 5):
+            self.make("1700-1700", "--divs", "1", *reserve)
+            self.assertEqual(self.untouched(), {"before": before, "after": before - 1})
+        self.assert_refused("smaller reserve", "1700-1700", "--divs", "1", *reserve)
+        for seed in range(2):
+            self.assertEqual([c[:3] for c in self.make("1700-1700", "--seed", str(seed), *reserve)], ["507"], "the rest is unrestricted")
+            self.assertNotIn("warning", self.output)
+        self.assertEqual(self.untouched(), {"before": 4, "after": 4})
+        self.assertEqual(self.latest()["parameters"]["reserve"]["divs"], ["1", "combined"], "one total for both")
+        more = ["--reserve-contests", "1:5", "--no-preserve-unseen", "--no-progress"]
+        codes = self.make("1700-1700", *more)
+        self.assertEqual(codes[0][:3], "507", "below the floor, only what costs nothing")
+        self.assertIn("warning: tester already has fewer untouched rounds than --reserve-contests keeps (4 of 5)", self.output)
+        self.assertNotRegex(self.output, r"50\d|Codeforces Round|1700")
+        self.assert_refused("reserve-contests", "1700-1700", *more)
+        self.assertEqual(self.make("1700-1700", "--reserve-contests", "1:0")[0][-2:], "F1", "0 is no limit")
+        self.assertNotIn("reserve", self.latest()["parameters"])
+
+    def test_several_problems_of_a_round_cost_it_once_and_a_shared_one_costs_every_round(self):
+        self.world([contest(501), contest(502)], [problem(501, letter) for letter in "ABC"] + [problem(502, "A", 1800)])
+        self.assertEqual(sorted(self.make("1700-1700,1700-1700,1700-1700", "--reserve-contests", "1:1")), ["501A", "501B", "501C"])
+        self.assertEqual(self.untouched(), {"before": 2, "after": 1})
+        self.forget()
+        self.assert_refused("reserve", "1700-1700,1800-1800", "--reserve-contests", "1:1")  # each fits alone, both don't
+        shared = [contest(501), contest(801, "2", 501, ROUND + 501), contest(502)]
+        self.world(shared, [problem(501, "A", name="Shared"), problem(801, "C", name="Shared"), problem(502, "B", 1900)])
+        self.assert_refused("reserve", "1700-1700", "--reserve-contests", "1,2:2", "--divs", "2")
+        self.make("1700-1700", "--reserve-contests", "1,2:1", "--divs", "2")
+        self.assertEqual(self.untouched(), {"before": 3, "after": 1})
+        self.assertEqual(self.make("1900-1900", "--reserve-contests", "2:0", "--reserve-contests", "1:0"), ["502B"])
+
+    def test_which_rounds_the_reserve_counts(self):
+        new_year = 1672531200  # 2023-01-01 00:00 UTC
+        listed = {501: contest(501, at=new_year - 1), 502: contest(502, at=new_year), 503: contest(503, "1 + Div. 2"),
+                  504: contest(504, "2"), 505: {**contest(505), "phase": "CODING"}, 506: contest(506), 507: contest(507),
+                  508: {**contest(508), "phase": "FINISHED"}, 509: {**contest(509), "name": "Kotlin Heroes 3"}}
+        problems = [problem(n) for n in (501, 502, 503, 504, 505, 508, 509)] + [problem(507, "01")]  # 506 has none, 507 none to use
+        del problems[5]["rating"]
+        problemset, contests = {"problems": problems}, gitgud_core.index_contests(listed.values())
+
+        def counted(divs, first=2022, last=2025):
+            return gitgud_core.reserve_contests(problemset, contests, divs, first, last)
+        self.assertEqual(counted({"1", "combined"}), {501, 502, 503, 508})
+        self.assertEqual(counted({"1"}, 2023), {502, 508}, "years are UTC")
+        self.assertEqual(counted({"1"}, 2022, 2022), {501})
+        self.assertEqual(counted({"2"}), {504})
+
+    def test_everything_that_exposes_a_round_takes_it_out_of_the_reserve(self):
+        numbers = range(501, 508)
+        self.world([contest(n) for n in numbers] + [contest(801, "2", 501, ROUND + 501), contest(901, "2")],
+                   [problem(n, letter) for n in numbers for letter in "AB"] + [problem(901, "C")])
+        self.histories["tester"] = [submission(1, problem(801, "D", name=f"{NAME} 501 A"), "WRONG_ANSWER")]
+        old = {"problem": problem(502, "A"), "id": "s", "started_at": ROUND, "ended_at": ROUND + 9, "status": "replaced"}
+        training.save_json(gitgud_core.USER_CACHE, {"tester": {
+            "active": {**problem(503, "A"), "picked_at": ROUND, "session_id": "now"}, "suggestions": [problem(504, "A")],
+            "training": {"sessions": [old]}}})
+        training.save_json(gitgud_core.NOTES_FILE, {"tester": {"sessions": {"x": {"problem": problem(505, "A")}}}})
+        self.make("1700-1700", "--divs", "2", "--no-preserve-unseen", "--reserve-contests", "1:1")
+        self.assertEqual(self.untouched(), {"before": 2, "after": 2})
+
+    def test_each_participant_has_their_own_reserve(self):
+        self.world([contest(n) for n in (501, 502, 503)], [problem(n, rating=rating) for n, rating in ((501, 1700), (502, 1800), (503, 1900))])
+        self.histories = {"tester": [submission(1, problem(501, "A"))], "peer": [submission(2, problem(502, "A"), handle="Peer")]}
+        both = ["--handles", "Peer", "--reserve-contests", "1:1", "--no-preserve-unseen"]
+        # Together these touch two rounds, but only one that is new for each of them.
+        self.assertEqual(self.make("1700-1700,1800-1800", *both), ["501F1", "502F1"])
+        self.assertEqual((self.untouched("tester"), self.untouched("peer")), ({"before": 2, "after": 1},) * 2)
+        self.forget()
+        self.assertEqual(self.make("1700-1700,1900-1900", *both[2:]), ["501F1", "503F1"])
+        self.forget()
+        self.assert_refused("reserve", "1700-1700,1900-1900", *both)
+
+    def test_the_budget_needs_more_than_matching_and_greedy_choices(self):
+        # 502 is the only round that covers both slots, whatever looks better for the first.
+        self.world([contest(n) for n in range(501, 507)],
+                   [problem(n) for n in (501, 502, 503, 504)] + [problem(n, "G", 1900) for n in (502, 505, 506)])
+        for seed in range(10):
+            self.forget()
+            self.assertEqual(self.make("1700-1700,1900-1900", "--reserve-contests", "1:5", "--seed", str(seed)), ["502F1", "502G"])
+        self.problems = [p for p in self.problems if p["contestId"] != 502]
+        self.save_catalog()
+        self.forget()
+        self.assert_refused("reserve", "1700-1700,1900-1900", "--reserve-contests", "1:4")
+        self.assertEqual(len(self.make("1700-1700,1900-1900", "--reserve-contests", "1:3")), 2)
+
+    def test_the_copy_of_a_task_that_fits_the_budget_is_used(self):
+        """The hard version is Div. 1 material only; the easy one is also in the Div. 2 round, which must stay untouched."""
+        self.world([contest(501), contest(801, "2", 501, ROUND + 501), contest(502, "2")],
+                   [problem(501, "B1", name="Magic"), problem(501, "B2"), problem(801, "D", name="Magic")])
+        for seed in range(8):
+            self.forget()
+            self.assertEqual(self.make("1700-1700", "--reserve-contests", "2:1", "--seed", str(seed)), ["501B2"])
+
+        # In a mashup that has to touch a Div. 2 round anyway (504), the first slot still doesn't need to.
+        self.world([*self.contests, contest(504, "2")], [*self.problems, problem(504, "A"), problem(504, "B", 1900)])
+        for seed in range(12):
+            self.forget()
+            self.assertEqual(self.make("1700-1700,1900-1900", "--preserve-divs", "2", "--seed", str(seed)), ["501B2", "504B"])
+
+    def test_a_round_that_only_a_teammate_knows_still_counts_for_the_reserve(self):
+        self.world([contest(501), contest(502, "2")], [problem(501), problem(502)])
+        self.histories["peer"] = [submission(1, problem(501, "A"), handle="Peer")]
+        team = ["1700-1700", "--handles", "Peer"]
+        self.assertEqual(self.make(*team), ["501F1"], "touched rounds come first")
+        self.forget()
+        self.assertEqual(self.make(*team, "--reserve-contests", "1:1"), ["502F1"])
+        self.assertIn("warning: peer already has", self.output)
+
+    # --- other terminals ------------------------------------------------------------
+
+    def compete(self, change):
+        """Another terminal calls `change()` once this one has chosen its problems."""
+        real = mashup.generate
+
+        def generate(*args):
+            record = real(*args)
+            change()
+            return record
+        return patch.object(mashup, "generate", side_effect=generate)
+
+    def reserve_elsewhere(self, p):
+        history = mashup.History(self.path)
+        local_id = f"{p['contestId']:016x}"
+        manifest = {"v": 1, "id": local_id, "name": "gitgud " + local_id, "durationMinutes": 60,
+                    "problems": [{"letter": "A", "contestId": p["contestId"], "index": p["index"]}]}
+        history.import_manifest(manifest, "tester", self.now)
+        history.save()
+
+    def test_a_competing_reservation_cannot_break_the_floor(self):
+        self.world([contest(n) for n in (501, 502, 503)], [problem(501), problem(502, rating=1900), problem(503, rating=2100)])
+        args = ["1700-1700", "--reserve-contests", "1:2"]
+        with self.compete(lambda: self.reserve_elsewhere(problem(502, rating=1900))):
+            with self.assertRaisesRegex(SystemExit, "run the same command again"):
+                self.make(*args)
+        self.assertEqual([r["preset"] for r in self.records()], ["imported"], "only what the other one saved")
+        self.browser.assert_not_called()
+        self.forget()
+
+        def pick_elsewhere():
+            cache = gitgud_core.load_json(gitgud_core.USER_CACHE)
+            cache["tester"]["active"] = {**problem(503), "picked_at": self.now, "session_id": "other"}
+            training.save_json(gitgud_core.USER_CACHE, cache)
+        with self.compete(pick_elsewhere), self.assertRaisesRegex(SystemExit, "Nothing was saved"):
+            self.make(*args)
+        self.assertFalse(self.path.exists())
+
+    def test_a_competing_reservation_that_leaves_room_is_kept_next_to_this_one(self):
+        self.world([contest(n) for n in (501, 502, 503)], [problem(501), problem(502, rating=1900), problem(503, rating=2100)])
+        with self.compete(lambda: self.reserve_elsewhere(problem(502, rating=1900))):
+            self.assertEqual(self.make("1700-1700", "--reserve-contests", "1:1"), ["501F1"])
+        self.assertEqual([r["preset"] for r in self.records()], ["imported", "test"])
+        self.assertEqual(self.untouched(), {"before": 2, "after": 1}, "counted with the other one")
+        with self.compete(lambda: self.reserve_elsewhere(problem(503, "Z"))):
+            self.forget()
+            self.make("1700-1700")  # without a reserve nothing changes
+        self.assertEqual(len(self.records()), 2)
+
+    # --- all together -----------------------------------------------------------------
+
+    def test_all_three_from_a_profile_to_the_report(self):
+        four = {"B": 1500, "C": 1900, "D": 2000, "E": 2300}
+        self.only(self.round_of(501, four, "1"), self.round_of(502, four), self.round_of(503, {**four, "D": 2300}),
+                    self.round_of(504, {"A": 1500}, "1 + Div. 2"))
+        gitgud_core.CONFIG_FILE.write_text(
+            "--handle Tester\n--no-progress\n[all]\n--divs 1,2,combined\n--contiguous --preserve-divs 1,combined\n"
+            "--reserve-contests 1,combined:2\n")
+        record = self.prepare_native("--profile", "all")
+        self.assertEqual([p["index"] for p in record["originals"].values()], list("BCDE"))
+        self.assertEqual({p["contestId"] for p in record["originals"].values()}, {502})
+        self.assertEqual(record["parameters"]["reserve"], {"divs": ["1", "combined"], "minimum": 2, "untouched": {"tester": {"before": 2, "after": 2}}})
+        path = self.root / "export.json"
+        shown = [self.run_mashup(*args, "--profile", "all") for args in (["status"], ["--list"], ["export", str(path)], ["report", "--no-benchmark"])]
+        for output in shown:
+            self.assertNotRegex(output, r"\b50\d\b|Codeforces Round|Secret|\b(1500|1900|2300)\b|contiguous|reserve")
+        self.assertIn("Solved 2/4", shown[-1])
+        self.assertEqual(json.loads(path.read_text()), record["manifest"])
+        self.assertIn("Accepted solution", self.run_mashup("resubmit", "--profile", "all"))
+        self.save_catalog()
+        self.run_mashup("--profile", "all", "--no-contiguous", "--no-open", "--define-preset", "one:30:2300-2300", "--preset", "one")
+        self.assertEqual(self.latest()["parameters"]["mode"], "artificial")
+        self.assertEqual(self.latest()["originals"]["A"]["contestId"], 503)
+
+    def test_records_from_before_these_options_still_work(self):
+        record = self.prepare_native()
+        self.save_catalog()
+        for parameters in ({}, {k: v for k, v in record["parameters"].items() if k not in ("mode", "preserve_divs")}):
+            training.save_json(self.path, {"version": 1, "mashups": [{**record, "parameters": parameters}]})
+            self.assertIn("Solved 2/4", self.run_mashup("report", "--no-benchmark"))
+            self.assertIn("finished", self.run_mashup("status"))
+            count = len(self.problems)
+            self.run_mashup("--reserve-contests", "1:1", "--no-open", "--define-preset", "one:30:1500-2900", "--preset", "one")
+            self.assertEqual(self.untouched(), {"before": count - 4, "after": count - 5}, "their problems count as reserved")
+
+    def test_help_explains_the_preference_and_the_limit(self):
+        with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit):
+            gitgud.main(["mashup", "--help"])
+        for text in ("gitgud mashup --reserve-contests 1,combined:10 ", "--no-preserve-divs", "--no-contiguous", "--no-reserve-contests",
+                     "preference", "limit"):
+            self.assertIn(text, out.getvalue())
+
+    def test_small_random_catalogs_against_every_possible_mashup(self):
+        """Existence, limits and preferences, compared with an exhaustive search that counts with exposure() itself."""
+        outcomes = Counter()
+        for seed in range(260):
+            with self.subTest(seed):
+                outcomes[self.compare_with_every_mashup(random.Random(seed))] += 1
+        for mode in ("artificial", "contiguous"):
+            self.assertGreater(outcomes[mode, "found"], 25, outcomes)
+            self.assertGreater(outcomes[mode, "only the reserve forbids it"], 4, outcomes)
+
+    def compare_with_every_mashup(self, rng):
+        contests, problems = [], []
+        for n in range(rng.randint(2, 5)):
+            divisions = rng.choice([["1"], ["2"], ["1", "2"], ["1 + Div. 2"]])
+            made = [contest(501 + n + 100 * i, division, at=ROUND + n) for i, division in enumerate(divisions)]
+            contests += made
+            for c in made:
+                for letter in "ABCD"[:rng.randint(2, 4)]:
+                    if rng.random() < .1:
+                        continue
+                    for version in rng.choice([[""], [""], [""], ["1", "2"]]):
+                        name = f"task {n} {rng.randint(1, 5)}" if len(made) > 1 else None  # some are in both divisions
+                        name = f"Flip {n} (Version {letter})" if rng.random() < .1 else name
+                        problems.append(problem(c["id"], letter + version, rng.randrange(1600, 2100, 100), name))
+        contests = gitgud_core.index_contests(contests)
+        problemset = {"problems": problems, "problemStatistics": []}
+        ranges = [(low, low + rng.choice([0, 100, 200])) for low in (rng.randrange(1600, 2000, 100) for _ in range(rng.randint(2, 3)))]
+        contiguous, tolerance, scoped, minimum = rng.random() < .5, rng.choice([0, 100]), rng.random() < .5, rng.randint(0, 5)
+        args = gitgud.parse_args(["mashup", f"--define-preset=x:9:{','.join(f'{a}-{b}' for a, b in ranges)}", "--preset=x",
+                                  f"--divs={rng.choice(['1,2,combined', '2', '1,combined'])}", f"--seed={rng.randint(0, 99)}",
+                                  "--handles=peer", f"--contiguous-tolerance={tolerance}", f"--reserve-contests=1,combined:{minimum}",
+                                  *(["--contiguous"] if contiguous else []), *(["--preserve-divs=1,combined"] if scoped else [])])
+
+        # What each participant has seen, and what each problem would touch, both as exposure() says.
+        people, seen, liked = {}, set(), Counter()
+        for handle in args.participants:
+            user = {"suggestions": rng.sample(problems, min(len(problems), rng.randint(0, 2)))}
+            tracker = training.Tracker({}, problems, contests, lambda p: gitgud_core.problem_identity(p, contests), self.now)
+            exposed, people[handle], _ = mashup.exposure(user, tracker, [])
+            seen |= exposed
+            liked.update(people[handle])
+        codes = {training.key(p): p for p in problems}
+        touches = {code: mashup.exposure({"suggestions": [p]}, tracker, [])[1] for code, p in codes.items()}
+        reserve = gitgud_core.reserve_contests(problemset, contests, {"1", "combined"}, 2022, 2100)
+        to_save = {cid for cid in contests if gitgud_core.round_categories(contests[cid]["name"]) & {"1", "combined"}}
+        margin = tolerance if contiguous else 0
+        candidates = gitgud_core.build_candidates(problemset, contests, args, (min(a for a, _ in ranges) - margin, max(b for _, b in ranges) + margin))
+        free = [p for p in candidates if not mashup.has_problem(p, seen, tracker.identify)]
+        tasks = mashup.group_tasks(sorted(free, key=training.key), tracker.identify)
+
+        def every_mashup(margin):
+            for chosen in product(*([p for p in free if a - margin <= p["rating"] <= b + margin] for a, b in ranges)):
+                letters = [ord(p["index"][0]) for p in chosen]
+                if len({tasks[training.key(p)] for p in chosen}) == len(chosen) and (not contiguous or (
+                        len({p["contestId"] for p in chosen}) == 1 and letters == list(range(letters[0], letters[0] + len(letters))))):
+                    yield chosen
+
+        def touched(chosen):
+            return set().union(*(touches[training.key(p)] for p in chosen))
+
+        def within_reserve(chosen):
+            return all(len(touched(chosen) & (reserve - known)) <= max(0, len(reserve - known) - minimum) for known in people.values())
+
+        def losses(chosen):
+            return len({c for c in touched(chosen) & to_save if any(c not in known for known in people.values())})
+
+        applied, possible = 0, [c for c in every_mashup(0) if within_reserve(c)]
+        if not possible and margin:
+            applied, possible = margin, [c for c in every_mashup(margin) if within_reserve(c)]
+        with redirect_stderr(io.StringIO()):
+            limits = gitgud_mashup_cli.mashup_limits(args, contests, tracker, people, reserve if minimum else set(), minimum)
+        mode = "contiguous" if contiguous else "artificial"
+        try:
+            record = mashup.generate(args, candidates, tracker.identify, gitgud_core.round_categories, seen, liked, self.now, limits)
+        except RuntimeError as error:
+            self.assertEqual(possible, [])
+            self.assertEqual("--reserve-contests" in str(error), any(every_mashup(margin)), "the message says what stands in the way")
+            return mode, "only the reserve forbids it" if any(every_mashup(margin)) else "impossible"
+        chosen = tuple(record["originals"].values())
+        self.assertIn([training.key(p) for p in chosen], [[training.key(p) for p in c] for c in possible])
+        self.assertEqual(record["parameters"].get("applied_tolerance", 0), applied)
+        if scoped:
+            self.assertEqual(losses(chosen), min(map(losses, possible)))
+        return mode, "found"
 
 
 if __name__ == "__main__":

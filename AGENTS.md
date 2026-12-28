@@ -28,6 +28,7 @@ This file has what you could break without noticing. The reasons are in the docs
 | `gitgud_cli.py` | commands, options, config file, `parse_args` |
 | `gitgud_agent_cli.py` | digest, coach, hint, statement, code, skill, receiver |
 | `gitgud_mashup_cli.py`, `gitgud_mashup.py`, `gitgud_mashup_report.py` | mashup actions; selection, manifest, history; results, upsolves, benchmark |
+| `gitgud_assignment.py` | whether the slots of a mashup can be filled within limits on contests; imports nothing of gitgud |
 | `gitgud_training.py` | `Tracker` (submissions, sessions), --smart, stats, safe JSON files, shared helpers |
 | `gitgud_notes.py`, `gitgud_contest_notes.py` | practice notes, postmortem, calibration; notes on virtual and live contests |
 | `gitgud_virtual.py` | contest reports, scoring, performance estimate |
@@ -57,6 +58,11 @@ Which problem an open mashup letter is stays hidden, also in file names, links a
 
 **Problems.** Compare problems with `tracker.identify`, never by `contestId:index`: Div. 1 and Div. 2 share tasks. In a mashup, easy and
 hard versions are one task, too (`task_keys`). Automatic picks exclude reserved mashup problems and prefer rounds the user has touched.
+
+**Mashup selection.** Without `--preserve-divs`, `--contiguous` and `--reserve-contests`, a seed must keep choosing the same problems.
+- `--reserve-contests` is a hard limit per participant, on what `exposure()` says about the whole catalog. The `touched` counts are only
+  a preference, empty with `--no-preserve-unseen`: never derive the limit from them, or from candidates already filtered.
+- Choices are coupled through the contests they touch: ask `Assignment` after each pick, never pick first and reject at the end.
 
 **Practice.**
 - One active problem per handle. Only `next` picks and only `start` sets one. `digest --refresh` syncs without doing either.

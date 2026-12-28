@@ -13,10 +13,12 @@ import json
 import random
 import re
 import secrets
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from string import ascii_uppercase
+from typing import Callable, NamedTuple
 
+from gitgud_assignment import Assignment, can_fill
 from gitgud_render import table
 from gitgud_training import PENDING, date_label, file_lock, key, merge_changes, save_json
 
@@ -37,6 +39,7 @@ LEGACY_PRESETS = {
 # "(Easy Version)", "(Hard Version)", "(Version 2)" at the end of a title.
 VERSION_LABEL = re.compile(r"\s*\([^()]*\bversion\b[^()]*\)\s*$", re.IGNORECASE)
 PREFERRED_ROUND_WEIGHT = 3  # Div. 1 and combined rounds, before the topic overlap discount
+STANDALONE_DIV2_WEIGHT = 3  # --contiguous: Div. 2 rounds that ran without another division, against any other round
 ACTIONS = ("generate", "list", "status", "open", "export", "import", "manual", "attach",
            "note", "grade", "report", "resubmit")
 
@@ -60,7 +63,20 @@ def preset_definition(value):
     return parts[0], (int(parts[1]), ranges)
 
 
-def add_defaults(parser):
+def whole_number(value):
+    if not re.fullmatch("[0-9]+", value):
+        raise argparse.ArgumentTypeError(f"expected a whole number from 0 up, not {value!r}")
+    return int(value)
+
+
+def add_defaults(parser, parse_divs):
+    """The mashup options that the config file can hold, so that every command accepts them. `parse_divs` reads a list for --divs."""
+    def reserve(value):
+        divs, colon, minimum = value.rpartition(":")
+        if not colon:
+            raise argparse.ArgumentTypeError(f"expected DIVS:N, like 1,combined:10, not {value!r}")
+        return parse_divs(divs), whole_number(minimum)
+
     group = parser.add_argument_group("mashup defaults (also accepted in config profiles)")
     group.add_argument("--preset", default="trio", help="trio (default), four or a custom mashup preset")
     group.add_argument("--duration", type=int, metavar="MIN", help="override the mashup duration in minutes")
@@ -68,10 +84,37 @@ def add_defaults(parser):
                        metavar="NAME:MIN:LOW-HIGH,...", help="define an ordered mashup preset, repeatable")
     group.add_argument("--benchmark-range", type=rating_range, default="2300-2499", metavar="LOW-HIGH",
                        help="pre-contest ratings for the mashup report's comparison (default: 2300-2499)")
+    group.add_argument("--preserve-divs", type=parse_divs, metavar="DIVS",
+                       help="which untouched rounds --preserve-unseen saves in mashups, like 1,combined: the others are used as freely as "
+                            "touched ones. A preference (default: all of them, in favor of touched rounds)")
+    group.add_argument("--no-preserve-divs", dest="preserve_divs", action="store_const", const=None,
+                       help="back to the default --preserve-unseen")
+    group.add_argument("--contiguous", action=argparse.BooleanOptionalAction, default=False,
+                       help="take consecutive letters of one round, in their order, instead of mixing rounds (default: off)")
+    group.add_argument("--contiguous-tolerance", type=whole_number, default=0, metavar="N",
+                       help="with --contiguous, accept ratings up to N points outside the preset's ranges, only if nothing fits them "
+                            "exactly (default: 0)")
+    group.add_argument("--reserve-contests", type=reserve, metavar="DIVS:N",
+                       help="never leave a participant with fewer than N untouched rounds of these divisions together, between --from-year "
+                            "and --to-year, like 1,combined:10. A hard limit (default: none, also with N = 0)")
+    group.add_argument("--no-reserve-contests", dest="reserve_contests", action="store_const", const=None,
+                       help="remove that limit")
+
+
+CHOOSING_HELP = """choosing the problems:
+  gitgud mashup --preserve-divs 1,combined         save untouched Div. 1 and combined rounds if a complete mashup
+                                                   is possible without them, else touch as few as possible
+  gitgud mashup --reserve-contests 1,combined:10   never go below 10 untouched ones: rather no mashup at all
+  gitgud mashup --contiguous                       consecutive letters of one round, like its C, D, E as A, B, C
+  gitgud mashup --contiguous --contiguous-tolerance 100
+                                                   the same; ratings 100 points off are accepted if nothing fits exactly
+The first is a preference, which --no-preserve-unseen turns off. The second is a limit: only --no-reserve-contests or
+N = 0 removes it. All can go in a config profile; --no-contiguous, --no-preserve-divs and --no-reserve-contests undo them."""
 
 
 def add_options(parser):
     parser.usage = "%(prog)s [ACTION [ARGS...]] [options]"
+    parser.epilog = f"{CHOOSING_HELP}\n\n{parser.epilog}"
     parser.add_argument("action", nargs="?", choices=ACTIONS, default="generate",
                         help="generate (default), list, status, open, export FILE, import FILE, manual "
                              "(reveals codes), attach CONTEST_ID, note [CONTEST_ID] LETTER [TEXT [CONFIDENCE]], "
@@ -212,19 +255,31 @@ def group_tasks(problems, identify):
     return {key(p): tasks["key", key(p)] for p in problems}
 
 
+def exposed_keys(p, tracker):
+    """The task_keys() that seeing a problem gives away: the catalog lists a shared task under one division only, and its versions
+    with it."""
+    listed = tracker.catalog.get(tracker.identify(p), p)
+    return task_keys(p, tracker.identify) | task_keys(listed, tracker.identify)
+
+
+def contests_touched(tracker):
+    """A function: problem -> every contest that exposure() would call touched because of it. It knows the whole catalog, so filters
+    can't hide the Div. 1 round that a Div. 2 problem comes from."""
+    contests = defaultdict(set)
+    for p in tracker.by_code.values():
+        for k in task_keys(p, tracker.identify):
+            contests[k].add(p["contestId"])
+    return lambda p: {p["contestId"]}.union(*(contests[k] for k in exposed_keys(p, tracker) if k in contests))
+
+
 def exposure(user, tracker, records, notebook=None):
     """Include attempts even without a verdict, skipped suggestions, and all reserved letters."""
     seen, touched = set(), set()
 
-    def task(p):
-        """The catalog lists a shared task under one division only, and its versions with it."""
-        listed = tracker.catalog.get(tracker.identify(p), p)
-        return task_keys(p, tracker.identify) | task_keys(listed, tracker.identify)
-
     def mark(p):
         if p and "contestId" in p and "index" in p:
             p = tracker.by_code.get(key(p), p)
-            seen.update(task(p))
+            seen.update(exposed_keys(p, tracker))
             touched.add(p["contestId"])
 
     for s in tracker.submissions.values():
@@ -240,7 +295,7 @@ def exposure(user, tracker, records, notebook=None):
     for record in records:
         for p in source_problems(record, tracker.by_code).values():
             mark(p)
-            reserved.update(task(p))
+            reserved.update(exposed_keys(p, tracker))
     # A submission in Div. 2 can touch a Div. 1 round even when the catalog lists only Div. 1.
     for p in tracker.by_code.values():
         if has_problem(p, seen, tracker.identify):
@@ -252,36 +307,49 @@ def has_problem(problem, tasks, identify):
     return not tasks.isdisjoint(task_keys(problem, identify))
 
 
-def can_fill(pools, used):
-    """Bipartite matching avoids stranding a narrower slot when rating bands overlap.
-    A task has capacity one, even when both divisions or several versions are in the catalog."""
-    assigned = {}
+# --- Selection ----------------------------------------------------------------
 
-    def place(slot, visited):
-        for task in pools[slot]:
-            if task in used or task in visited:
-                continue
-            visited.add(task)
-            if task not in assigned or place(assigned[task], visited):
-                assigned[task] = slot
-                return True
-        return False
+class Limits(NamedTuple):
+    """Which untouched rounds a mashup may touch, by contest ID. One is touched by a problem of it or by a copy of one in another round.
+    Each participant's untouched rounds are their own. This is never derived from the counts that select() prefers rounds by."""
+    touches: Callable  # see contests_touched()
+    reserves: list     # --reserve-contests, a hard limit: (the rounds that one participant hasn't touched, how many of them may go) each
+    to_save: Counter   # --preserve-divs, a preference: {round: how many participants haven't touched it}
+    scoped: bool       # whether --preserve-divs applies, even if nothing is left to save
 
-    return all(place(slot, set()) for slot in range(len(pools)))
+    def costs(self, problems):
+        """{problem code: the rounds in these limits that it touches}"""
+        limited = set(self.to_save).union(*(rounds for rounds, _ in self.reserves))
+        return {key(p): self.touches(p) & limited for p in problems} if limited else {}
+
+    def sparing(self, pools, costs):
+        """(the Assignment that touches the fewest rounds to save, how many). Only for pools that can be filled within the reserves."""
+        for most in range(len(self.to_save) + 1):  # with all of them allowed it is no limit
+            plan = Assignment(pools, costs, [*self.reserves, (set(self.to_save), most)] if self.to_save else self.reserves)
+            if plan.possible():
+                return plan, most
 
 
-def select(candidates, ranges, identify, categories, seen, touched, seed):
+NO_LIMITS = Limits(lambda p: set(), [], Counter(), False)
+
+
+def usable(p):
+    """The creator only takes programming problems with an ordinary code."""
+    return p.get("type", "PROGRAMMING") == "PROGRAMMING" and bool(ORIGINAL_INDEX.fullmatch(p["index"]))
+
+
+def select(candidates, ranges, identify, categories, seen, touched, seed, limits=NO_LIMITS):
     """Choose in letter order, keeping only choices that admit a complete contest.
 
     Prefer already exposed rounds, then fresh sources within the mashup, then the rounds that
     most participants know. A weighted random order favors Div. 1 / combined rounds and new topics
     without hard-filtering either. Each task enters it once, however many copies or versions fit.
+
+    With --preserve-divs, only the rounds to save come last: whether any other is known no longer matters.
     """
     rng = random.Random(seed)
     pools = [{} for _ in ranges]
-    eligible = [p for p in sorted(candidates, key=key)
-                if p.get("type", "PROGRAMMING") == "PROGRAMMING" and ORIGINAL_INDEX.fullmatch(p["index"])
-                and not has_problem(p, seen, identify)]
+    eligible = [p for p in sorted(candidates, key=key) if usable(p) and not has_problem(p, seen, identify)]
     tasks = group_tasks(eligible, identify)
     for p in eligible:
         for pool, (low, high) in zip(pools, ranges):
@@ -290,7 +358,14 @@ def select(candidates, ranges, identify, categories, seen, touched, seed):
     if not can_fill(pools, set()):
         raise RuntimeError("not enough distinct unseen problems for every slot. "
                            "Try wider year/division filters or another preset.")
-    if touched:
+    costs = limits.costs(eligible)
+    plan = Assignment(pools, costs, limits.reserves)
+    if not plan.possible():
+        raise RuntimeError("no complete mashup leaves enough untouched rounds (--reserve-contests). "
+                           "Try wider year/division filters, another preset or a smaller reserve.")
+    if limits.scoped:
+        plan, _ = limits.sparing(pools, costs)
+    elif touched:
         # Check the whole assignment before ranking individual choices. Otherwise an early
         # letter can consume the last touched-round option for a later, narrower band.
         preferred = []
@@ -301,37 +376,105 @@ def select(candidates, ranges, identify, categories, seen, touched, seed):
                 if exposed:
                     tier[task] = exposed
             preferred.append(tier)
-        if can_fill(preferred, set()):
-            pools = preferred
-    selected, used, sources, topics = [], set(), set(), Counter()
+        preferred = Assignment(preferred, costs, limits.reserves)
+        if preferred.possible():
+            plan = preferred
+    selected, used, sources, topics, opened = [], set(), set(), Counter(), set()
 
     def preferred_round(p):
         return bool(categories(p["contest"]) & {"1", "combined"})
 
+    def exposes(p):
+        """The rounds to save that it touches, once for each participant they are new to."""
+        return sum(limits.to_save[c] for c in costs.get(key(p), set()) - opened)
+
+    def rank(p):
+        """Among the copies of a task, the better known round, then Div. 1, whose entrants the benchmark needs."""
+        return exposes(p), -touched[p["contestId"]], not preferred_round(p)
+
     def representative(codes):
-        """One problem per task. Between divisions, the better known round, then Div. 1, whose
-        entrants the benchmark needs. Between versions of one round, any."""
-        ranked = {code: (-touched[p["contestId"]], not preferred_round(p)) for code, p in codes.items()}
-        best = min(ranked.values())
-        return codes[rng.choice([code for code, rank in ranked.items() if rank == best])]
+        """One problem per task. Between versions of one round, any."""
+        best = min(map(rank, codes.values()))
+        return codes[rng.choice([code for code, p in codes.items() if rank(p) == best])]
 
     def priority(p):
         weight = PREFERRED_ROUND_WEIGHT if preferred_round(p) else 1
         overlap = sum(topics[t] for t in p.get("tags", []))
-        known = touched[p["contestId"]]
-        return (not known, p["contestId"] in sources, -known, rng.expovariate(weight / (1 + overlap)))
+        known = 0 if limits.scoped else touched[p["contestId"]]
+        return (exposes(p), not known, p["contestId"] in sources, -known, rng.expovariate(weight / (1 + overlap)))
 
-    for i, pool in enumerate(pools):
+    for i, pool in enumerate(plan.pools):
         choices = [representative(codes) for task, codes in pool.items() if task not in used]
-        for p in sorted(choices, key=priority):
-            task = tasks[key(p)]
-            if can_fill(pools[i + 1:], used | {task}):
+        for choice in sorted(choices, key=priority):
+            task = tasks[key(choice)]
+            # Copies can touch different rounds, so one of them may do where the representative doesn't.
+            p = next((p for p in [choice, *sorted(pool[task].values(), key=rank)]
+                      if plan.possible(i + 1, used | {task}, opened | costs.get(key(p), set()))), None)
+            if p:
                 used.add(task)
                 sources.add(p["contestId"])
                 topics.update(p.get("tags", []))
+                opened |= costs.get(key(p), set())
                 selected.append(p)
                 break
     return selected
+
+
+def select_contiguous(candidates, ranges, identify, seen, touched, seed, limits, tolerance, standalone):
+    """(problems, tolerance used): consecutive letters of one round, in their order, whatever their ratings do.
+
+    A letter is any version of that problem (C1 or C2) that nobody has seen and whose rating fits. Without one the window doesn't exist:
+    nothing is skipped or guessed from a parallel round. Windows that fit exactly come first, whatever they touch: the tolerance is
+    only for when there are none. Then come those that touch the fewest rounds to save (without --preserve-divs, those of the best
+    known rounds). The draw is between rounds, favoring `standalone` ones, and then between the windows of that round, so having many
+    versions gives no advantage.
+    """
+    rng = random.Random(seed)
+    eligible = [p for p in sorted(candidates, key=key) if usable(p) and not has_problem(p, seen, identify)]
+    tasks, costs = group_tasks(eligible, identify), limits.costs(eligible)
+    rounds = defaultdict(lambda: defaultdict(list))  # contest -> position of the letter -> its versions
+    for p in eligible:
+        rounds[p["contestId"]][ascii_uppercase.index(p["index"][0])].append(p)
+    windows, reserve_forbids = [], False  # (contest, plan, what it exposes)
+    for margin in dict.fromkeys((0, tolerance)):
+        for contest, letters in rounds.items():
+            for start in sorted(letters):
+                pools = []
+                for position, (low, high) in enumerate(ranges, start):
+                    pool = {}
+                    for p in letters.get(position, ()):
+                        if low - margin <= p["rating"] <= high + margin:
+                            pool.setdefault(tasks[key(p)], {})[key(p)] = p
+                    pools.append(pool)
+                if not can_fill(pools, set()):  # a letter is missing, or two of them are versions of one task
+                    continue
+                if not Assignment(pools, costs, limits.reserves).possible():
+                    reserve_forbids = True
+                    continue
+                plan, exposed = limits.sparing(pools, costs)
+                windows.append((contest, plan, (exposed, limits.to_save[contest]) if limits.scoped else -touched[contest]))
+        if windows:
+            break
+    else:
+        raise RuntimeError(f"no round has {len(ranges)} consecutive unseen problems that fit the preset"
+                           + (" and leaves enough untouched rounds (--reserve-contests)" if reserve_forbids else "")
+                           + ". Try wider years or divisions, a larger --contiguous-tolerance or another preset.")
+    best = min(exposed for _, _, exposed in windows)
+    by_contest = defaultdict(list)
+    for contest, plan, exposed in windows:
+        if exposed == best:
+            by_contest[contest].append(plan)
+    contests = sorted(by_contest)
+    contest = rng.choices(contests, [STANDALONE_DIV2_WEIGHT if c in standalone else 1 for c in contests])[0]
+    plan, selected, used, opened = rng.choice(by_contest[contest]), [], set(), set()
+    for i, pool in enumerate(plan.pools):
+        versions = [(task, p) for task, codes in pool.items() for p in codes.values()]
+        task, p = next((task, p) for task, p in rng.sample(versions, len(versions))
+                       if plan.possible(i + 1, used | {task}, opened | costs.get(key(p), set())))
+        used.add(task)
+        opened |= costs.get(key(p), set())
+        selected.append(p)
+    return selected, margin
 
 
 # --- Versioned wire format, deliberately smaller than the local record --------
@@ -377,9 +520,16 @@ def decode_manifest(text):
         raise ValueError("invalid gitgud mashup manifest (expected version 1)") from error
 
 
-def generate(args, candidates, identify, categories, seen, touched, now):
+def generate(args, candidates, identify, categories, seen, touched, now, limits=NO_LIMITS, standalone=()):
+    """A new record, not saved yet. `standalone` has the contests that --contiguous favors."""
     seed = args.seed if args.seed is not None else secrets.randbits(64)
-    problems = select(candidates, args.ranges, identify, categories, seen, touched, seed)
+    mode = {"mode": "contiguous" if args.contiguous else "artificial"}
+    if args.contiguous:
+        problems, applied = select_contiguous(candidates, args.ranges, identify, seen, touched, seed, limits,
+                                              args.contiguous_tolerance, standalone)
+        mode.update(contiguous_tolerance=args.contiguous_tolerance, applied_tolerance=applied)
+    else:
+        problems = select(candidates, args.ranges, identify, categories, seen, touched, seed, limits)
     local_id = secrets.token_hex(8)
     originals = dict(zip(ascii_uppercase, problems))
     manifest = validate_manifest({
@@ -390,7 +540,8 @@ def generate(args, candidates, identify, categories, seen, touched, now):
     return {"manifest": manifest, "created_at": now, "preset": args.preset, "seed": seed,
             "parameters": {"ranges": args.ranges, "from_year": args.from_year, "to_year": args.to_year,
                            "divs": sorted(args.divs), "preserve_unseen": args.preserve_unseen,
-                           "profile": args.profile},
+                           "preserve_divs": args.preserve_divs and sorted(args.preserve_divs),
+                           "profile": args.profile, **mode},
             "handles": args.participants, "originals": originals, "reports": {}, "contest_id": None}
 
 
@@ -421,11 +572,14 @@ class History:
         except (KeyError, TypeError, ValueError) as error:
             raise RuntimeError(f"can't read mashups in {self.path}. Fix or move the file before continuing.") from error
 
-    def save(self):
+    def save(self, check=None):
         """Write only what this process changed, over what the file says now: another gitgud may have
         attached, synced or generated a mashup since this one read it (see training.merge_changes).
-        Callers hold on to their records, so those stay the same objects in memory."""
+        Callers hold on to their records, so those stay the same objects in memory. `check()` runs with the
+        file locked, before anything is written, and raises if what it says now rules this change out."""
         with file_lock(self.path):
+            if check:
+                check()
             base = json.loads(self.base)
             disk = self.read() if self.path.exists() else base
             save_json(self.path, {"version": 1, "mashups": merge_changes(base, self.records, disk)})

@@ -29,5 +29,6 @@
 - If nothing needs an intervention, say so: going on as before is a valid recommendation.
 - Start from the active objectives, the recent workload, the time available and the next contests. Never boilerplate (*"do more DP and upsolve"*).
 - Respect the user's profiles, mashup presets (`trio`, `four`, their own) and `--smart` / `--preserve-unseen` settings.
+- To practice without spending rounds they keep for virtual contests: `gitgud mashup --preserve-divs 1,combined` (a preference) and `gitgud mashup --reserve-contests 1,combined:10` (a hard limit). `gitgud mashup --contiguous` takes consecutive problems of one round, without its easy start. If no mashup is possible, suggest wider years or divisions or another preset. Lowering the reserve is the user's decision.
 - **Don't pick unseen problems by hand** or list their ratings or tags. Recommend exact `gitgud` commands or settings.
 - Say what the session tests or trains, and how you will both know afterwards whether it worked.

@@ -241,7 +241,7 @@ def add_common_options(ap):
     picking.add_argument("--seed", type=int, help="random seed for reproducible picks")
     picking.add_argument("--preserve-unseen", action=argparse.BooleanOptionalAction, default=True,
                          help="prefer previously touched rounds for practice and mashups (default: on)")
-    mashup.add_defaults(ap)
+    mashup.add_defaults(ap, parse_divs)
 
     display = ap.add_argument_group("display")
     # Each has a --no-... form, so that a caller can insist on no spoilers whatever the config file says.
